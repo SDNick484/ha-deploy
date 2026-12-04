@@ -1,0 +1,49 @@
+#!/bin/sh
+# Stand-in for OpenRC's /sbin/rc-service, for the container rehearsal only (OpenRC is not PID 1
+# in a plain container). It reads the variables an openrc-run script sets (command,
+# command_args, command_user, pidfile, directory, output_log) from /etc/init.d/<service>, which
+# apply-system installed, and starts the command in the background as command_user through
+# su-exec, with a pid file. Actions: start, stop, restart, status.
+svc=${1:-}
+action=${2:-}
+script=/etc/init.d/$svc
+[ -n "$svc" ] && [ -f "$script" ] || { echo "rc-service: service '$svc' does not exist" >&2; exit 1; }
+
+command='' command_args='' command_user='root:root' pidfile="/run/$svc.pid" directory=/ output_log=/dev/null
+# shellcheck disable=SC1090
+. "$script"
+
+running() {
+	[ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null
+}
+
+start() {
+	running && { echo " * $svc: already started"; return 0; }
+	[ -n "$command" ] || { echo " * $svc: no command" >&2; return 1; }
+	cd "$directory" || return 1
+	# shellcheck disable=SC2086
+	/sbin/su-exec "$command_user" $command $command_args >>"$output_log" 2>&1 </dev/null &
+	echo $! >"$pidfile"
+	echo " * Starting $svc ... [ ok ]"
+}
+
+stop() {
+	if running; then
+		pid=$(cat "$pidfile")
+		kill "$pid"
+		i=0
+		while kill -0 "$pid" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
+		kill -9 "$pid" 2>/dev/null
+	fi
+	rm -f "$pidfile"
+	echo " * Stopping $svc ... [ ok ]"
+}
+
+case $action in
+	start) start ;;
+	stop) stop ;;
+	restart) stop; start ;;
+	status)
+		if running; then echo " * status: started"; else echo " * status: stopped"; exit 3; fi ;;
+	*) echo "rc-service: $action is not supported by the rehearsal stand-in" >&2; exit 1 ;;
+esac

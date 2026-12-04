@@ -1,0 +1,12 @@
+#!/usr/bin/python3 -I
+# Root helper for ha-deploy. Reached only through doas with exact-argument rules:
+#   permit nopass deploy as root cmd /opt/ha-deploy/bin/ha-deploy-root args promote <id>
+# (or, for a release-mode project, one rule per release verb: build, apply-system, snapshot,
+# restore, activate, migrate)
+# System Python in isolated mode, code from the root-owned /opt/ha-deploy/lib only.
+import sys
+
+sys.path.insert(0, "/opt/ha-deploy/lib")
+from hadeploy.rootctl import main  # noqa: E402
+
+sys.exit(main(sys.argv[1:]))

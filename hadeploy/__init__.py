@@ -1,0 +1,27 @@
+"""ha-deploy: MQTT-driven deploy control plane for the self-hosted apps on one host."""
+
+VERSION = "0.7.0"
+
+# Fixed filesystem layout. Nothing here is configurable on purpose: the root
+# helper trusts these paths, so they must not come from a writable file.
+PREFIX = "/opt/ha-deploy"
+ETC = "/etc/ha-deploy"
+REGISTRY = f"{ETC}/projects.conf"
+ENV_FILE = f"{ETC}/ha-deploy.env"
+STATE_DIR = "/var/lib/ha-deploy"          # deploy-owned: state, artifacts, locks
+LOG_DIR = "/var/log/ha-deploy"            # deploy-owned: per-job logs
+ROOT_TMP = "/var/lib/ha-deploy-root"      # root-owned 0700: promote staging
+BACKUP_DIR = "/var/backups/ha-deploy"     # root-owned: pre-deploy DB snapshots
+DOAS_RULES = "/etc/doas.d/ha-deploy.conf"
+RC_SERVICE = "/sbin/rc-service"
+ROOT_HELPER = f"{PREFIX}/bin/ha-deploy-root"
+DEPLOY_USER = "deploy"
+
+# Release mode (see hadeploy/rootrel.py).
+BUILD_USER = "deploy-build"               # runs repo build commands, nothing else
+BUILD_DIR = "/var/lib/ha-deploy-build"    # root-owned 0711: per-job scratch owned by deploy-build
+STATUS_DIR = "/var/lib/ha-deploy-status"  # deploy-owned 0755: public per-app state files (0644)
+SU_EXEC = "/sbin/su-exec"
+APK = "/sbin/apk"
+
+ACTIONS = ("status", "pull", "build", "restart", "deploy", "rollback")

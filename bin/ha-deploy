@@ -1,0 +1,5 @@
+#!/bin/sh
+# ha-deploy CLI / listener. Runs as the deploy user, in the venv that holds paho-mqtt.
+# -I: ignore PYTHON* env vars and the current directory; the package is found via
+# a .pth file in the venv that points at the root-owned /opt/ha-deploy/lib.
+exec /opt/ha-deploy/venv/bin/python3 -I -m hadeploy.cli "$@"

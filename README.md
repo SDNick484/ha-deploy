@@ -1,0 +1,379 @@
+# ha-deploy
+
+Deploy control plane for the self-hosted apps on one Alpine host, driven from a
+Home Assistant dashboard over MQTT. No SSH from HA, no `shell_command`.
+
+```
+HA button ──MQTT──▶ homelab/deploy/<id>/set ──▶ ha-deploy listener (user deploy)
+                                                  │ git fetch/pull, build (unprivileged)
+                                                  │ doas ha-deploy-root promote <id>   (root, fixed code)
+                                                  │ doas rc-service <svc> restart
+HA sensors ◀──MQTT── homelab/deploy/<id>/state (retained JSON) ◀┘
+```
+
+## Actions
+
+| action   | what it does |
+|----------|--------------|
+| status   | `git fetch` (refs only), HEAD / behind / dirty, `rc-service status`, health probe |
+| pull     | refuses on a dirty tree or wrong branch; `fetch` + `merge --ff-only origin/main` |
+| build    | installer guard, then builds the artifact (no install) |
+| restart  | `rc-service <svc> restart` for each service, then the health check |
+| deploy   | pull → guard → build → DB snapshot + promote → restart → health; stops at the first failure |
+| rollback | back to the SHA that was live before the last successful deploy, then build → promote → restart |
+
+One job per project at a time: a second command while one runs is **rejected** (and shown
+in the state's `rejected` field), never queued. Across projects, jobs other than `status`
+take a global lock, so only one build runs at a time on the 2-core container.
+
+**Installer guard.** HA only ships application code. If the diff from the deployed commit
+touches `installer/`, `deploy/`, `install/`, `ops/`, Python requirements, `pyproject.toml`
+dependencies (wheel/copy) or Node dependencies (copy), or adds a new top-level module that
+isn't in `files=`, the job fails and tells you to run the repo's own installer once by hand,
+then `ha-deploy baseline <id> --sha HEAD`.
+
+For `copy` and `node` the guard also checks the registry, because only the entries in
+`files=` are archived. A shippable top-level entry that `files=` doesn't list (a `.py`,
+`.js`, `.mjs`, `.html` or `.sh` file, or `templates/`, `static/`, `src/`, `public/`) is left
+behind, so the job fails when one is **new** in the diff or **changed** in it:
+`<name>: changed but not in files= for <id>; add it to the registry`. The fix is a registry
+edit (add it to `files=`, `rc-service ha-deploy reload`, run the action again), not an
+installer run. `tests/`, `docs/`, `.github/`, README and LICENSE never count, and entries
+the diff deletes are ignored (a deleted path can't go in `files=`). A name that is
+deliberately not deployed goes in `noship="a.py b.py"` on the project's registry line; that
+silences both this check and the lint below.
+
+`ha-deploy check` runs the same test as a **registry lint**: for each copy/node project with
+a checkout, it warns about shippable top-level entries tracked at HEAD that neither `files=`
+nor `noship=` covers, so a forgotten module shows up before a deploy trips over it. The
+warnings never change its exit status.
+
+**Recipes.** `copy`: `git archive` of `files=` overlaid into `/opt/<dest>` (other entries,
+such as a venv, are left alone). `node`: `npm ci --omit=dev` as deploy, then the same overlay
+plus `node_modules`. `wheel`: `pip wheel --no-deps` from a clean `git archive`, then
+`pip install --no-deps --no-index` into the existing venv. No app-repo code runs as root.
+
+## Security note: broker ACLs
+
+The HA Mosquitto app currently treats every login as a superuser, so a broker ACL cannot
+stop other MQTT clients from publishing to `homelab/deploy/+/set`. See
+`conf/mosquitto/README.md`. The listener's own checks are what bound the impact.
+A least-privilege ACL for when that changes ships as `conf/mosquitto/accesscontrollist.example`
+(plus `acl.conf.example`): copy each to the name without `.example` (gitignored), edit the
+users, then install it as described there.
+
+## Topics
+
+| topic | retained | who publishes |
+|---|---|---|
+| `homelab/deploy/<id>/set` | never | HA (buttons) |
+| `homelab/deploy/<id>/state` | yes | listener |
+| `homelab/deploy/availability` | yes (LWT `offline`) | listener |
+| `homeassistant/device/<DEVICE_ID>/config` | yes | listener (discovery) |
+
+Command payload: `{"action": "deploy", "request_id": "ha-…", "ts": 1794…}`. Dropped and
+logged: retained messages, `ts` older than 30 s (or >5 s in the future), unknown project or
+action, malformed JSON.
+
+## Entities (per project `<oid>` = id with `-` → `_`)
+
+`button.deploy_<oid>_{status,pull,build,restart,deploy,rollback}`,
+`sensor.deploy_<oid>_status` (attributes = state JSON), `sensor.deploy_<oid>_commit`,
+`sensor.deploy_<oid>_last_run`, `binary_sensor.deploy_<oid>_update`.
+
+## Files on the host
+
+| path | owner | what |
+|---|---|---|
+| `/srv/ops/ha-deploy` | deploy | this repo |
+| `/opt/ha-deploy/{lib,bin,venv}` | root | installed code |
+| `/etc/ha-deploy/projects.conf` | root 0644 | registry |
+| `/etc/ha-deploy/ha-deploy.env` | root:deploy 0640 | MQTT settings |
+| `/etc/ha-deploy/keys/` | deploy 0600 | read-only GitHub deploy keys (private repos) |
+| `/etc/doas.d/ha-deploy.conf` | root 0400 | generated: per project either `promote <id>` (recipe mode) or the six release verbs below (release mode), plus `rc-service <svc> restart` and `status` |
+| `/etc/init.d/ha-deploy` | root | OpenRC service |
+| `/var/lib/ha-deploy/<id>/state.json` | deploy | deployed SHA, previous SHA, last job; release mode: the names of the last 5 snapshots |
+| `/var/lib/ha-deploy/<id>/hold.json` | deploy | release mode: the deploy hold, when there is one |
+| `/var/lib/ha-deploy/poll.json` | deploy | when each `stuck` and `stale_hold` event was last sent |
+| `/var/lib/ha-deploy/outbox.json` | deploy | events the broker did not acknowledge, resent by the next poll run |
+| `/etc/crontabs/deploy` | root 0600 | the poll's cron line; created once by `install.sh`, never overwritten |
+| `/var/lib/ha-deploy/<id>/adopt/` | deploy | release mode: the init scripts `adopt` replaced, kept for a hand recovery |
+| `/var/lib/ha-deploy/artifacts/<id>/` | deploy | recipe mode: the built artifact; release mode: `request.json` and `source.tar` for the root verbs |
+| `/var/lib/ha-deploy-root/` | root 0700 | staging for what the root helper copies out of `artifacts/` |
+| `/var/lib/ha-deploy-build/<id>/` | root 0711, job dir root:deploy-build 0750 | release-mode build scratch: `src/` (root, read-only), `out/` and `home/` (deploy-build 0700); emptied after every build |
+| `/var/lib/ha-deploy-status/` | deploy 0755 | release-mode public state: `<id>.json` (files 0644), `<id>.deploying` while a deploy runs, `heartbeat.json` |
+| `/opt/<name>/releases/<sha>/` | root 0755 | release mode: one built release, with `COMMIT` and `.ha-deploy/app.toml`; the current and previous ones are kept |
+| `/opt/<name>/current` | root | release mode: link to `releases/<sha>`, switched atomically |
+| `/var/backups/ha-deploy/<id>/` | root 0700 | pre-deploy snapshots (last 5): SQLite files in recipe mode, whole data directories in release mode |
+| `/var/log/ha-deploy/listener.log`, `/var/log/ha-deploy/<id>/` | deploy | listener and per-job logs |
+
+## Trust model
+
+`deploy` runs the jobs and is never root. Its only root access is the doas rules generated from
+the root-owned registry, each with exact arguments: `ha-deploy-root <verb> <id>` and
+`rc-service <svc> restart|status`. The helper takes a verb and a registered id and nothing else.
+Everything `deploy` can write (`/var/lib/ha-deploy/artifacts/<id>/`) is hostile input: it is
+opened without following links, size-capped, and copied into root-only staging first. No code
+from an app repository runs as root, except a release-mode app's init script, which OpenRC runs.
+
+Release mode adds six verbs. `deploy` names the commit in `artifacts/<id>/request.json`
+(`{"id", "sha", "snapshot"}`), because a doas rule cannot carry it.
+
+| verb | what it does |
+|---|---|
+| `build` | Unpacks `source.tar` (a `git archive` of the SHA) read-only, checks `deploy/app.toml` against the registry's pins before running anything, then runs the manifest's `build` as `deploy-build` with only `PATH`, `HOME`, `HADEPLOY_OUT`, and `HADEPLOY_SHA` set, for at most 15 minutes. The output is copied, never moved, into a new root-owned `releases/<sha>`: links that leave the tree, anything that is not a file, directory, or link, files `deploy-build` did not write, and more than 2 GiB are refused, and setuid bits are dropped. Prints `exists` when that release is already built. |
+| `apply-system` | From the requested release's manifest: creates the service user and group when missing, adds missing apk packages (never removes one), installs init scripts as `/etc/init.d/<service>`, writes `/etc/periodic/<period>/<id>-<name>` cron files that run the script from `current` as the service user, removes this project's cron files that left the manifest, and creates missing data and log directories (never re-owning one). Prints `{"changed": [...]}`. Never runs `rc-update`. |
+| `snapshot` | Copies each data directory of the running release to `/var/backups/ha-deploy/<id>/<name>/<n>/`, keeping 5. SQLite files go through the online backup API, run as the service user, so a link planted under a database name reaches nothing the app cannot already read. Other files keep owner and mode; links, sockets, FIFOs, and devices are never followed or copied. Prints the name, `<YYYYmmdd>-<HHMMSS>-<sha7>`. |
+| `restore` | Stops the project's services, then makes each data directory match the requested snapshot (except `snapshot_exclude`) through directory descriptors, writing each file under a fresh name and renaming it into place, so it never writes through a link. Leaves the services stopped. |
+| `activate` | Points `/opt/<name>/current` at the requested release with a rename, and removes release directories other than the new and the previous one. |
+| `migrate` | Runs the manifest's `migrate` as the service user in the requested release, or prints `no migrate`. |
+
+`ha-deploy-root <verb> <id> <anything else>` exits 2; an unknown or recipe-mode id exits 1.
+
+## Release mode: deploy, rollback, and adopt
+
+A release-mode project (`mode=release` in the registry; see `docs/contract.md`) is deployed from
+`deploy/app.toml` in its repo instead of a recipe. `ha-deploy run <id> deploy` and the Home
+Assistant deploy button deploy the head of `origin/<branch>`:
+
+| step | as | what |
+|---|---|---|
+| fetch | deploy | `git fetch`, then `git archive` of exactly that SHA into `artifacts/<id>/source.tar` |
+| build | root verb | build as `deploy-build` into `/opt/<name>/releases/<sha>` |
+| apply_system | root verb | the manifest's user, packages, init scripts, cron files, and directories |
+| snapshot | root verb | the data directories, while the old release still serves |
+| activate | root verb | `current` now points at the new release |
+| migrate | root verb | the manifest's `migrate`, as the service user |
+| restart | doas | `rc-service <service> restart` for each service in the manifest |
+| verify | deploy | the health URL must report the SHA within the manifest's `health_timeout_s` |
+
+A failure up to `snapshot` changes nothing that is running (the old release's system side is
+applied again if `apply_system` had started). A failure from `activate` on rolls back: `current`
+goes back, the old release's system side is applied again, the snapshot is restored, the services
+restart, and health must report the old SHA. Either way the new SHA is marked bad and is never
+deployed automatically again. A rollback that does not end healthy is `rollback_failed`: the app
+is left for a person, and the state file says so.
+
+`ha-deploy run <id> rollback` (or the rollback button) goes back to the previous release with the
+newest snapshot taken while that release was running, so writes made since the last deploy are
+lost; the release it leaves is marked bad. `build` builds the head of `origin/<branch>` without
+switching to it.
+
+Every result lands in `/var/lib/ha-deploy-status/<id>.json` (the schema is in
+`hadeploy/status.py`; Workbench and logwatch read it), and the private `state.json` keeps the
+fields the Home Assistant sensors show.
+
+### Adopting an installed app (attended)
+
+The first release-mode deploy has nothing to roll back to, so it is done by hand, once per app:
+
+1. In the repo: add `deploy/app.toml` and an init script that runs the app from
+   `/opt/<name>/current`, and make `/healthz` report the commit (see `docs/contract.md`). Merge.
+2. As root, change the app's line in `/etc/ha-deploy/projects.conf` to release mode, check it,
+   and reload: `vim /etc/ha-deploy/projects.conf`, then
+   `su -s /bin/sh deploy -c 'ha-deploy manifest-check /srv/<group>/<repo>/deploy/app.toml --project <id>'`
+   (after a `git -C /srv/<group>/<repo> pull --ff-only` as deploy), then `rc-service ha-deploy reload`.
+3. `su -s /bin/sh deploy -c 'ha-deploy adopt <id>'`. It reads the commit the running app reports
+   on its health URL; when the old install reports none, pass the installed commit with
+   `--sha <sha>`. It prints each step: fetch, build, apply_system (which installs the new init
+   script, after saving the old one under `/var/lib/ha-deploy/<id>/adopt/`), snapshot, activate,
+   migrate, restart, verify.
+4. On success the state file says `adopted` and automatic deploys can start. Make sure the
+   service starts at boot, which stays a hand step: `rc-update add <service> default`.
+5. The old install's files are still in `/opt/<name>` beside `releases/` and `current`. Remove
+   them by hand once the app has run from `current` for a while.
+
+On a failure `adopt` stops and undoes nothing. Its last lines say what to put back: the saved
+init scripts (copy each to `/etc/init.d/<service>` as root, after reading it), the snapshot of
+the data taken before the switch (`/var/backups/ha-deploy/<id>/<name>/`), and the services to
+restart. Fix the cause and run `adopt` again; it is refused only once a release is running.
+
+## Release mode: continuous deploys (poll)
+
+Once a release-mode app is adopted, `ha-deploy poll` deploys every green merge to its branch.
+`install.sh` creates `/etc/crontabs/deploy` (only when it is absent) with one line that runs it
+every 5 minutes as `deploy` and appends to `/var/log/ha-deploy/poll.log` (rotated weekly). It
+needs busybox `crond` running: `rc-update add crond default && rc-service crond start`.
+
+For each adopted release-mode project one run asks the remote for the branch head
+(`git ls-remote`) and then:
+
+| situation | what happens |
+|---|---|
+| head is what is running | nothing, with no GitHub call |
+| head is on the state file's `bad` list | nothing; a failed SHA is never retried by the poll |
+| the project is held | the target is recorded and reported once; nothing deploys |
+| CI is `failed` | `waiting` is `ci_failed`, quietly |
+| CI is `pending` | `waiting` is `ci_pending` and a `stuck` event is sent once it has been pending for 2 hours |
+| CI is `missing` (no check runs, or a name in `checks=` never ran) | `waiting` is `ci_missing` at once, and a `stuck` event after 2 hours |
+| GitHub did not answer usefully (403, 429, 5xx, timeout, bad body) | treated as "wait", never as green or failed; a `stuck` event after 1 hour of it |
+| the merged pull request carries the `hold-deploy` label | a hold is set (by `label`, naming the PR) and nothing deploys |
+| `deploy/app.toml` at the head is invalid or outside the registry pins | `waiting` is `needs_registry_edit` and a `stuck` event; nothing is built |
+| every changed file is under the manifest's `ignore_paths` | `running` is kept, `result` becomes `current`, nothing deploys |
+| otherwise | `release.deploy` of the head, then an event for what came back |
+
+Only the newest head is considered: two merges during one deploy cost one deploy. A commit is
+green only when every check run on it (the newest per name) has completed with `success`,
+`neutral`, or `skipped`, and every name in the project's `checks=` is among them.
+
+A run holds the global build lock without waiting, so a run that starts while another (or a
+button deploy) is going exits quietly. The lock file carries the pid and start time of a poll
+run; a later run that finds it held for more than 30 minutes sends a `stuck` event. A completed
+run writes `heartbeat.json` (`ok` is false while anything is stuck). `stuck` events are sent at
+most once per 24 hours per reason: `lock_held`, `token_rejected`, `github_unreachable`,
+`ci_pending`, `ci_missing`, `needs_registry_edit`, `dirty_checkout` (the checkout has local
+changes), `deploy_refused` (for example the `current` link does not match the state file), and
+`internal_error`. Events are returned by `run_once`, printed by `ha-deploy poll`, and then
+published over MQTT (next section).
+
+### Events over MQTT
+
+After a run, `ha-deploy poll` connects to the broker once and publishes an event, never retained,
+at QoS 1, on `<base>/<id>/event` (or `<base>/deployer/event` when the problem is the deployer's own)
+for `rolled_back`, `rollback_failed` (priority `high`), `failed_before_switch`, `stale_hold`, and
+`stuck`. A successful deploy stays silent. It also republishes the retained
+`<base>/<id>/state` of every project it sent an event for, and of every project whose state file
+changed during the run, so the Home Assistant sensors do not lag behind a deploy the poll made.
+`docs/home-assistant.md` has the payload keys and the example automation that sends them to a phone.
+
+Whether an event is sent again is decided only by the poll (its once per 24 hours per reason rule
+in `poll.json`); the publisher sends every event it is given. A broker that cannot be reached never
+fails a run: the failure is logged, and an event that could not be delivered (no connection, or no
+acknowledgement) is queued in `/var/lib/ha-deploy/outbox.json` with its original `at`. Every poll
+run, even an idle one, sends the outbox first, oldest first, and removes an entry only once the
+broker acknowledged it; an idle run with an empty outbox does not connect. The outbox keeps at most
+50 events (the oldest are dropped) and nothing older than 7 days, and logs each drop. While it is
+not empty the heartbeat has `mqtt` in its `problems`. It holds only the topic and the payload keys
+listed in `docs/home-assistant.md`. The `ha-deploy` login needs write access to `<base>/+/event`;
+see `conf/mosquitto/accesscontrollist.example`.
+
+Setting it up on the host (the owner's step):
+
+1. Make a read-only fine-grained GitHub token for the deployed repositories (Metadata, Checks,
+   and Pull requests: read) and put it in `/etc/ha-deploy/ha-deploy.env` as `GITHUB_TOKEN=`
+   (`vim /etc/ha-deploy/ha-deploy.env`; the file is `root:deploy 0640`). A public repository
+   also works without a token, at GitHub's lower rate limit. A rejected token is reported as a
+   `stuck` event that names `GITHUB_TOKEN`; its value is never logged or sent anywhere.
+2. Check what a run would do without doing it:
+   `su -s /bin/sh deploy -c 'ha-deploy poll --dry-run'`. It reads git and GitHub, prints
+   `would_deploy`, `held`, and `stuck` events, and writes and deploys nothing.
+3. Make sure `crond` runs, as above. The first real run is the next 5 minute mark.
+
+To pause all polling, comment the line out of `/etc/crontabs/deploy` (`vim /etc/crontabs/deploy`);
+`install.sh` will not put it back. To stop one app, hold it.
+
+### Holds
+
+`ha-deploy hold <id> --reason TEXT` stops automatic deploys of one app (a reason is one line of
+at most 200 characters); `ha-deploy release <id>` lifts it. A hold is `/var/lib/ha-deploy/<id>/hold.json`,
+mirrored into the state file's `hold` as `{reason, by, at, pr}` with `by` one of `cli`, `ha`, or
+`label`. A hold is only ever lifted by `release` or the Home Assistant switch:
+removing a label or merging a newer commit does not lift it. A hold file that cannot be read still
+holds. The poll sets one itself in two cases: the merged pull request has the `hold-deploy` label,
+and a rollback that did not end healthy (`rollback_failed`, by `cli`, so nothing deploys on top
+of a broken app). A hold that has lasted 3 days while the branch has a newer commit sends a
+`stale_hold` event, repeated every 24 hours. A held app still gets its target and CI state
+recorded, so the state file shows what is waiting. Holds do not affect `ha-deploy run <id> deploy`
+by hand.
+
+#### The hold switch in Home Assistant
+
+Each release-mode project gets two more entities in discovery: `switch.deploy_<oid>_hold` and
+`sensor.deploy_<oid>_result` (the state file's `result`, with the whole state as attributes). The
+switch sends `ON` or `OFF` to `<base>/<id>/hold/set` and shows the retained `<base>/<id>/hold/state`.
+The listener sets a hold with `by` `ha` and the reason `Home Assistant switch`, clears it on `OFF`,
+and republishes the hold state on connect, when Home Assistant restarts, on `reload`, and after any
+change. `ON` on a project that is already held leaves that hold alone, so a label's reason and PR
+survive. Commands are dropped when retained, when the payload is anything but exactly `ON` or `OFF`,
+and for a project that is unknown or not in release mode. The topic has no `ts`, so repeating a
+command is harmless rather than rejected: setting a hold twice, or clearing a missing one, changes
+nothing. `ha-deploy hold` and `release`, and a hold the poll sets, publish the same retained state
+(through the same code the events use), so the switch follows no matter who changed the hold. If the
+broker cannot be reached at that moment the hold is still in place, and the switch catches up the
+next time the listener republishes. The `ha-deploy` login needs `read` on `<base>/+/hold/set` and
+`write` on `<base>/+/hold/state` (see `conf/mosquitto/accesscontrollist.example`). Label the new
+entities `deploy` like the others.
+
+## Device identity
+
+All entities belong to one Home Assistant device. Two settings in `/etc/ha-deploy/ha-deploy.env`
+name it:
+
+| key | default | what it is |
+|---|---|---|
+| `DEVICE_ID` | `ha_deploy` | the discovery topic (`<DISCOVERY_PREFIX>/device/<DEVICE_ID>/config`) and the prefix of every entity `unique_id`; letters, digits, `_`, and `-` |
+| `DEVICE_NAME` | `HA Deploy` | the device's display name |
+
+Home Assistant knows the entities by `DEVICE_ID`, so choose it before the first start and leave
+it: a changed id is a new device with a second set of entities, and the old set stays until its
+retained discovery topic is cleared. Entity ids (`button.deploy_<oid>_deploy` and the rest) do
+not depend on it. Two hosts on one broker each need their own `DEVICE_ID`, `BASE_TOPIC`, and
+`MQTT_CLIENT_ID`. The broker ACL names the discovery topic, so it has to match.
+
+Releases before 0.7.0 had the identity fixed in the code. On the upgrade, `install.sh` reads it
+from the installed copy and appends it to the env file before replacing the code, so an
+existing install keeps its entities without any step in Home Assistant.
+
+## Install / upgrade
+
+```sh
+# first install: bootstrap from any checkout (creates the deploy user and /srv/{apps,mcp,steam,ops}),
+# then keep the long-lived checkout under /srv/ops, owned by deploy
+git clone https://github.com/SDNick484/ha-deploy /tmp/ha-deploy && sh /tmp/ha-deploy/install.sh
+su -s /bin/sh deploy -c 'git clone https://github.com/SDNick484/ha-deploy /srv/ops/ha-deploy'
+su -s /bin/sh deploy -c 'ha-deploy list'
+su -s /bin/sh deploy -c 'ha-deploy baseline cookbooks'   # per project, once
+```
+
+Upgrading ha-deploy itself: `su -s /bin/sh deploy -c 'git -C /srv/ops/ha-deploy pull --ff-only'`
+then `sh /srv/ops/ha-deploy/install.sh` as root. (ha-deploy never deploys itself from HA.)
+`install.sh` never overwrites `/etc/ha-deploy/projects.conf`, so changes to
+`conf/projects.conf.example` reach the live registry only when you copy them across by hand.
+Upgrade first, then use a newer registry key such as `noship=`: the older code rejects an
+unknown key, which breaks `reload` and the doas-rule sync.
+
+## Add a project
+
+1. Clone it as deploy: `su -s /bin/sh deploy -c 'git clone https://github.com/SDNick484/<repo> /srv/<group>/<repo>'`
+2. Install it once with its own installer, so `/opt/<name>`, its user and its OpenRC service exist.
+3. Add one line to `/etc/ha-deploy/projects.conf` (see `conf/projects.conf.example`). For
+   `copy`/`node`, `files=` must list every top-level module and asset the repo ships; anything
+   deliberately not deployed goes in `noship=`.
+4. `su -s /bin/sh deploy -c 'ha-deploy baseline <id>'` then `rc-service ha-deploy reload`
+   (validates the registry, regenerates the doas rules, republishes discovery). The new
+   device entities appear in HA; label them `deploy` and add a card.
+5. `su -s /bin/sh deploy -c 'ha-deploy check'`: its registry lint warns about any shippable
+   top-level file in the checkout that `files=` misses. Add it to `files=` (or `noship=`),
+   reload again, and the warning goes away.
+
+## Revoke the listener
+
+- Broker: HA → Settings → Apps → Mosquitto broker → Configuration → remove the `ha-deploy`
+  login → Save → Restart. The listener can no longer connect; its entities go unavailable.
+- Container: `rc-service ha-deploy stop && rc-update del ha-deploy` and
+  `rm /etc/doas.d/ha-deploy.conf` removes all of deploy's root access.
+- GitHub: delete the host's deploy keys on private repos.
+
+## Local commands (as deploy)
+
+```
+ha-deploy check | list                 # check also lints files= against each checkout
+ha-deploy run <id> <action>            # same locks as the listener
+ha-deploy baseline <id> [--sha SHA]
+ha-deploy adopt <id> [--sha SHA]       # release mode, once per app (see above)
+ha-deploy hold <id> [--reason TEXT]    # release mode: stop automatic deploys of one app
+ha-deploy release <id>                 # ... and lift that
+ha-deploy poll [--dry-run]             # one poll run; cron does this every 5 minutes
+ha-deploy pub <id> <action> [--age S] [--retain] [--raw JSON]   # test publishes
+```
+
+## Tests
+
+`python3 -m pytest tests` — unit tests plus an end-to-end test against a real mosquitto
+(skipped if not installed) that drives deploy, the guard, rollback and rejections.
+
+`docker run --rm -v "$PWD":/src:ro alpine:3.24 sh /src/tests/container/run.sh` is the release-mode
+rehearsal (the CI check `container`): it runs `install.sh` in a throwaway Alpine container, adopts
+a sample app, deploys a good commit, then deploys one that exits at start and checks that it was
+rolled back with its data restored. It prints `ALL OK` last. OpenRC is not PID 1 there, so
+`tests/container/rc-service` stands in for `/sbin/rc-service`, inside that container only.

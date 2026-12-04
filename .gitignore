@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+# Real broker ACL: copy from the .example files, never commit
+conf/mosquitto/accesscontrollist
+conf/mosquitto/acl.conf

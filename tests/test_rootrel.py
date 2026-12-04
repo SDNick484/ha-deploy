@@ -1,0 +1,813 @@
+"""The root helper's release verbs (hadeploy/rootrel.py).
+
+Nothing here needs root, real users, apk, or rc-service: every external command goes through
+rootrel._run, which the `world` fixture replaces with a recorder, and every fixed path is a
+module constant pointed at tmp_path. Paths that come from the registry or a manifest
+(/opt/<name>, /var/lib/<name>) are resolved under rootrel.ROOT, which the fixture also moves.
+"""
+import datetime as dt
+import io
+import itertools
+import json
+import os
+import socket
+import sqlite3
+import stat
+import subprocess
+import tarfile
+import types
+
+import pytest
+
+from hadeploy import SU_EXEC, registry, rootctl, rootrel
+
+SHA = "0123456789abcdef0123456789abcdef01234567"
+SHA2 = "1111111111111111111111111111111111111111"
+SHA3 = "2222222222222222222222222222222222222222"
+
+REL = ('sample name="Sample" mode=release repo=example/app src=/srv/apps/app dest=/opt/sample '
+       'service=sample user=sample health=http://127.0.0.1:8900/healthz checks="test (3.12),container"')
+
+MANIFEST = '''
+schema = 1
+service_user = "sample"
+services = ["sample"]
+apk_packages = ["python3"]
+data_dirs = ["/var/lib/sample"]
+snapshot_exclude = ["/var/lib/sample/cache"]
+build = ["sh", "deploy/build.sh"]
+[init_scripts]
+sample = "deploy/sample.initd"
+[[cron]]
+name = "backup"
+period = "daily"
+script = "deploy/backup.sh"
+'''
+
+SOURCE = {
+    "app.py": (b"print('sample')\n", 0o644),
+    "deploy/build.sh": (b"#!/bin/sh\ncp app.py \"$HADEPLOY_OUT/\"\n", 0o755),
+    "deploy/sample.initd": (b"#!/sbin/openrc-run\ncommand=/opt/sample/current/app.py\n", 0o755),
+    "deploy/backup.sh": (b"#!/bin/sh\necho backup\n", 0o755),
+}
+
+
+def _source_tar(path, manifest=MANIFEST, extra=None):
+    files = dict(SOURCE)
+    files["deploy/app.toml"] = (manifest.encode(), 0o644)
+    files.update(extra or {})
+    with tarfile.open(path, "w") as t:
+        for name, (data, mode) in sorted(files.items()):
+            ti = tarfile.TarInfo(name)
+            ti.size, ti.mode = len(data), mode
+            t.addfile(ti, io.BytesIO(data))
+
+
+def _default_build(out, sha):
+    with open(os.path.join(out, "app.py"), "w") as f:
+        f.write(f"# built at {sha}\n")
+    return 0
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    w = types.SimpleNamespace()
+    w.root = tmp_path / "root"
+    for d in ("opt", "var/lib", "var/log"):
+        (w.root / d).mkdir(parents=True)
+    w.dest = w.root / "opt" / "sample"
+    w.data = w.root / "var" / "lib" / "sample"
+    w.state = tmp_path / "state"
+    w.art = w.state / "artifacts" / "sample"
+    w.art.mkdir(parents=True)
+    w.build_dir = tmp_path / "build"
+    w.build_dir.mkdir(mode=0o711)
+    w.backups = tmp_path / "backups"
+    w.root_tmp = tmp_path / "root-tmp"
+    w.initd = w.root / "etc" / "init.d"
+    w.periodic = w.root / "etc" / "periodic"
+    w.initd.mkdir(parents=True)
+    for period in ("15min", "hourly", "daily", "weekly", "monthly"):
+        (w.periodic / period).mkdir(parents=True)
+    w.projects = {"sample": registry.parse_line(REL, 1)}
+    w.p = w.projects["sample"]
+    w.runs, w.users, w.groups, w.packages = [], set(), set(), set()
+    w.build_impl = _default_build
+    w.fail_build = 0
+
+    for name, value in {"ROOT": str(w.root), "STATE_DIR": str(w.state), "BUILD_DIR": str(w.build_dir),
+                        "BACKUP_DIR": str(w.backups), "ROOT_TMP": str(w.root_tmp),
+                        "INITD": str(w.initd), "PERIODIC": str(w.periodic),
+                        "ROOT_UID": os.getuid()}.items():
+        monkeypatch.setattr(rootrel, name, value)
+    monkeypatch.setattr(rootrel, "_load_projects", lambda: w.projects)
+    monkeypatch.setattr(rootrel, "_ids", lambda user: (os.getuid(), os.getgid()))
+    monkeypatch.setattr(rootrel, "_user_exists", lambda user: user in w.users)
+    monkeypatch.setattr(rootrel, "_group_exists", lambda group: group in w.groups)
+    if os.geteuid() != 0:         # chown to root is what the helper does; map it to us
+        real_chown, real_lchown = os.chown, os.lchown
+        me = lambda uid, gid: (os.getuid() if uid == 0 else uid, os.getgid() if gid == 0 else gid)  # noqa: E731
+        monkeypatch.setattr(os, "chown", lambda path, uid, gid, **kw: real_chown(path, *me(uid, gid), **kw))
+        monkeypatch.setattr(os, "lchown", lambda path, uid, gid: real_lchown(path, *me(uid, gid)))
+
+    def fake_run(argv, **kw):
+        argv = list(argv)
+        w.runs.append((argv, kw))
+        ok = subprocess.CompletedProcess(argv, 0)
+        if argv[0] == SU_EXEC and argv[1] == "deploy-build":
+            if w.fail_build:
+                return subprocess.CompletedProcess(argv, w.fail_build)
+            return subprocess.CompletedProcess(argv, w.build_impl(kw["env"]["HADEPLOY_OUT"], kw["env"]["HADEPLOY_SHA"]))
+        if argv[0] == SU_EXEC and argv[2] == rootrel.PYTHON:       # the SQLite backup, run for real
+            return subprocess.run(argv[2:], **kw)
+        if argv[0] == rootrel.APK and argv[1:3] == ["info", "-e"]:
+            return subprocess.CompletedProcess(argv, 0 if argv[3] in w.packages else 1)
+        if argv[0] == rootrel.APK and argv[1] == "add":
+            w.packages.update(a for a in argv[2:] if not a.startswith("-"))
+        elif argv[0] == rootrel.ADDGROUP:
+            w.groups.add(argv[-1])
+        elif argv[0] == rootrel.ADDUSER:
+            w.users.add(argv[-1])
+        return ok
+
+    monkeypatch.setattr(rootrel, "_run", fake_run)
+    clock = itertools.count()
+    monkeypatch.setattr(rootrel, "_now", lambda: dt.datetime(2026, 12, 3, 10, 0, 0) + dt.timedelta(seconds=next(clock)))
+
+    def request(sha=SHA, **extra):
+        (w.art / "request.json").write_text(json.dumps({"id": "sample", "sha": sha, **extra}))
+
+    def source(manifest=MANIFEST, extra=None):
+        _source_tar(w.art / "source.tar", manifest, extra)
+
+    def build(sha=SHA, manifest=MANIFEST):
+        source(manifest)
+        request(sha)
+        assert rootrel.build("sample") == 0
+
+    w.request, w.source, w.build = request, source, build
+    w.release = w.dest / "releases" / SHA
+    source()
+    request()
+    return w
+
+
+def _commands(world, name):
+    return [argv for argv, _ in world.runs if os.path.basename(argv[0]) == name]
+
+
+# ---------------------------------------------------------------- build
+
+def test_build_places_release_with_commit_and_manifest(world):
+    assert rootrel.build("sample") == 0
+    rel = world.dest / "releases" / SHA
+    assert (rel / "COMMIT").read_text() == f"{SHA}\nexample/app\n"
+    assert (rel / ".ha-deploy" / "app.toml").exists() and (rel / "app.py").exists()
+    assert (rel / ".ha-deploy" / "app.toml").read_text() == MANIFEST
+    assert (rel / "app.py").read_text() == f"# built at {SHA}\n"
+    # the init and cron scripts the manifest names come from the commit, not from the build
+    assert (rel / "deploy" / "sample.initd").read_bytes() == SOURCE["deploy/sample.initd"][0]
+    assert os.stat(rel / "deploy" / "backup.sh").st_mode & 0o111
+    assert not (world.dest / "releases" / f"{SHA}.new").exists()
+    for path in [rel, *rel.rglob("*")]:
+        assert not os.lstat(path).st_mode & 0o022, path        # nothing group or world writable
+
+
+def test_build_runs_the_manifest_command_as_the_build_user(world):
+    rootrel.build("sample")
+    argv, kw = world.runs[-1]
+    assert argv[:3] == [SU_EXEC, "deploy-build", "sh"]
+    assert kw["env"].keys() == {"PATH", "HOME", "HADEPLOY_OUT", "HADEPLOY_SHA"} and kw["timeout"] == 900
+    assert argv == [SU_EXEC, "deploy-build", "sh", "deploy/build.sh"]
+    assert kw["env"]["HADEPLOY_SHA"] == SHA and kw["cwd"].endswith("/src")
+    assert kw["env"]["HADEPLOY_OUT"].startswith(str(world.build_dir) + "/")
+
+
+def test_build_source_is_read_only_to_the_build_user(world):
+    seen = {}
+
+    def build(out, sha):
+        src = os.path.join(os.path.dirname(out), "src")
+        seen["src"] = os.stat(src)
+        seen["out"] = os.stat(out)
+        return _default_build(out, sha)
+
+    world.build_impl = build
+    rootrel.build("sample")
+    assert seen["src"].st_uid == rootrel.ROOT_UID and not seen["src"].st_mode & 0o022
+    assert stat.S_IMODE(seen["out"].st_mode) == 0o700
+
+
+def test_build_rejects_a_manifest_outside_the_pins(world):
+    world.source(MANIFEST.replace('service_user = "sample"', 'service_user = "other"'))
+    with pytest.raises(rootrel.RelError, match="registry"):
+        rootrel.build("sample")
+    assert not (world.dest / "releases").exists() or not os.listdir(world.dest / "releases")
+    assert not _commands(world, "su-exec")             # nothing ran
+
+
+def test_build_rejects_an_invalid_manifest(world):
+    world.source(MANIFEST.replace("schema = 1", "schema = 2"))
+    with pytest.raises(rootrel.RelError, match="schema"):
+        rootrel.build("sample")
+    assert not _commands(world, "su-exec")
+
+
+def test_build_failure_leaves_no_release_and_empties_the_scratch(world):
+    world.fail_build = 3
+    with pytest.raises(rootrel.RelError, match="exited 3"):
+        rootrel.build("sample")
+    assert not (world.dest / "releases").exists() or not os.listdir(world.dest / "releases")
+    scratch = world.build_dir / "sample"
+    assert not scratch.exists() or not os.listdir(scratch)
+
+
+def test_build_is_idempotent_for_an_existing_release(world, capsys):
+    rootrel.build("sample")
+    runs = len(world.runs)
+    assert rootrel.build("sample") == 0
+    assert capsys.readouterr().out.strip().splitlines()[-1] == "exists"
+    assert len(world.runs) == runs
+
+
+def test_build_replaces_a_release_directory_without_commit(world):
+    (world.dest / "releases" / SHA).mkdir(parents=True)
+    (world.dest / "releases" / SHA / "stale").write_text("x")
+    assert rootrel.build("sample") == 0
+    assert (world.release / "COMMIT").exists() and not (world.release / "stale").exists()
+
+
+def _hostile(kind):
+    def build(out, sha):
+        _default_build(out, sha)
+        os.makedirs(os.path.join(out, "lib"))
+        target = os.path.join(out, "lib", "thing")
+        if kind == "abs_symlink":
+            os.symlink("/etc/passwd", target)
+        elif kind == "symlink_out":
+            os.symlink("../../../../etc/passwd", target)
+        elif kind == "symlink_chain_out":           # each link alone stays inside; together they leave
+            os.symlink("..", os.path.join(out, "lib", "up"))
+            os.symlink("lib/up/..", os.path.join(out, "escape"))
+        elif kind == "setuid":
+            with open(target, "w") as f:
+                f.write("x")
+            os.chmod(target, 0o4755)
+        elif kind == "fifo":
+            os.mkfifo(target)
+        elif kind == "reserved_commit":
+            with open(os.path.join(out, "COMMIT"), "w") as f:
+                f.write("forged\n")
+        return 0
+    return build
+
+
+@pytest.mark.parametrize("kind", ["abs_symlink", "symlink_out", "setuid", "fifo",
+                                  "symlink_chain_out", "reserved_commit"])
+def test_build_output_is_made_safe(world, kind):
+    world.build_impl = _hostile(kind)
+    if kind == "setuid":
+        rootrel.build("sample")
+        mode = os.stat(world.release / "lib" / "thing").st_mode
+        assert not mode & (stat.S_ISUID | stat.S_ISGID) and mode & 0o100
+        return
+    with pytest.raises(rootrel.RelError):
+        rootrel.build("sample")
+    assert not (world.dest / "releases").exists() or not os.listdir(world.dest / "releases")
+
+
+def test_build_output_keeps_links_inside_the_tree_and_makes_absolute_ones_relative(world):
+    def build(out, sha):
+        _default_build(out, sha)
+        os.makedirs(os.path.join(out, "venv", "bin"))
+        os.symlink("../../app.py", os.path.join(out, "venv", "bin", "rel"))
+        os.symlink(os.path.join(out, "app.py"), os.path.join(out, "venv", "bin", "abs"))
+        os.symlink("nowhere", os.path.join(out, "dangling"))
+        return 0
+
+    world.build_impl = build
+    rootrel.build("sample")
+    vbin = world.release / "venv" / "bin"
+    assert os.readlink(vbin / "rel") == "../../app.py"
+    assert os.readlink(vbin / "abs") == "../../app.py"
+    assert (vbin / "abs").read_text() == f"# built at {SHA}\n"
+    assert os.readlink(world.release / "dangling") == "nowhere"
+
+
+def test_build_output_over_the_size_limit_is_refused(world, monkeypatch):
+    monkeypatch.setattr(rootrel, "MAX_RELEASE", 1000)
+
+    def build(out, sha):
+        with open(os.path.join(out, "big"), "wb") as f:
+            f.write(b"x" * 2000)
+        return 0
+
+    world.build_impl = build
+    with pytest.raises(rootrel.RelError, match="limit"):
+        rootrel.build("sample")
+    assert not (world.dest / "releases").exists() or not os.listdir(world.dest / "releases")
+
+
+def test_build_output_not_written_by_the_build_user_is_refused(world, monkeypatch):
+    monkeypatch.setattr(rootrel, "_ids", lambda user: (os.getuid() + 1, os.getgid()))
+    if os.geteuid() != 0:
+        monkeypatch.setattr(os, "chown", lambda *a, **k: None)
+    with pytest.raises(rootrel.RelError, match="not written by"):
+        rootrel.build("sample")
+
+
+def test_build_refuses_a_dest_others_can_write(world):
+    (world.dest / "releases").mkdir(parents=True)
+    os.chmod(world.dest, 0o777)
+    with pytest.raises(rootrel.RelError, match="writable"):
+        rootrel.build("sample")
+
+
+@pytest.mark.parametrize("body, msg", [
+    ('{"id": "other", "sha": "%s"}' % SHA, "request"),
+    ('{"id": "sample", "sha": "abc"}', "request"),
+    ('{"id": "sample", "sha": "%s", "snapshot": "../x"}' % SHA, "request"),
+    ('{"id": "sample", "sha": "%s", "extra": 1}' % SHA, "request"),
+    ('["sample"]', "request"),
+    ("not json", "request"),
+    ('{"id": "sample", "sha": "%s", "pad": "%s"}' % (SHA, "x" * 5000), "large"),
+])
+def test_request_file_is_hostile_input(world, body, msg):
+    (world.art / "request.json").write_text(body)
+    with pytest.raises(rootrel.RelError, match=msg):
+        rootrel.build("sample")
+    assert not world.runs
+
+
+def test_request_file_symlink_is_refused(world, tmp_path):
+    (tmp_path / "elsewhere.json").write_text(json.dumps({"id": "sample", "sha": SHA}))
+    (world.art / "request.json").unlink()
+    os.symlink(tmp_path / "elsewhere.json", world.art / "request.json")
+    with pytest.raises(OSError):
+        rootrel.build("sample")
+
+
+def test_artifacts_directory_symlink_is_refused(world, tmp_path):
+    os.rename(world.art, tmp_path / "real-art")
+    os.symlink(tmp_path / "real-art", world.art)
+    with pytest.raises(OSError):
+        rootrel.build("sample")
+
+
+def test_source_tar_escaping_the_tree_is_refused(world):
+    with tarfile.open(world.art / "source.tar", "a") as t:
+        ti = tarfile.TarInfo("../../evil")
+        ti.size = 1
+        t.addfile(ti, io.BytesIO(b"x"))
+    with pytest.raises(tarfile.TarError):
+        rootrel.build("sample")
+    assert not (world.build_dir / "evil").exists() and not (world.build_dir.parent / "evil").exists()
+
+
+def test_release_verbs_refuse_unknown_and_recipe_projects(world):
+    world.projects["old"] = registry.parse_line(
+        "old name=Old recipe=copy src=/srv/apps/old dest=/opt/old service=old files=app.py", 1)
+    with pytest.raises(rootrel.RelError, match="unknown"):
+        rootrel.build("nope")
+    with pytest.raises(rootrel.RelError, match="release"):
+        rootrel.build("old")
+
+
+# ---------------------------------------------------------------- apply-system
+
+@pytest.fixture
+def built(world):
+    world.build()
+    world.runs.clear()
+    return world
+
+
+def _changed(world, capsys):
+    return json.loads(capsys.readouterr().out.strip().splitlines()[-1])["changed"]
+
+
+def test_apply_system_first_time_creates_everything(built, capsys):
+    world = built
+    assert rootrel.apply_system("sample") == 0
+    assert _changed(world, capsys) == ["cron", "dirs", "init_script", "packages", "user"]
+    assert (world.initd / "sample").read_bytes() == (world.release / "deploy/sample.initd").read_bytes()
+    assert stat.S_IMODE(os.stat(world.initd / "sample").st_mode) == 0o755
+    assert (world.periodic / "daily" / "sample-backup").exists()
+    assert _commands(world, "addgroup") == [[rootrel.ADDGROUP, "-S", "sample"]]
+    assert _commands(world, "adduser") == [[rootrel.ADDUSER, "-S", "-D", "-H", "-s", "/sbin/nologin",
+                                            "-G", "sample", "sample"]]
+    assert [a for a in _commands(world, "apk") if a[1] == "add"] == [[rootrel.APK, "add", "--no-cache", "python3"]]
+    for d in (world.data, world.root / "var" / "log" / "sample"):
+        assert stat.S_IMODE(os.stat(d).st_mode) == 0o750
+
+
+def test_apply_system_cron_file_runs_the_script_as_the_service_user(built, capsys):
+    rootrel.apply_system("sample")
+    text = (built.periodic / "daily" / "sample-backup").read_text()
+    assert stat.S_IMODE(os.stat(built.periodic / "daily" / "sample-backup").st_mode) == 0o755
+    assert text.startswith("#!/bin/sh\n")
+    assert f"{SU_EXEC} sample /opt/sample/current/deploy/backup.sh" in text
+    assert "env -i" in text                  # crond's root environment does not reach the app
+
+
+def test_apply_system_second_time_changes_nothing(built, capsys):
+    rootrel.apply_system("sample")
+    capsys.readouterr()
+    built.runs.clear()
+    assert rootrel.apply_system("sample") == 0
+    assert _changed(built, capsys) == []
+    assert not [a for a in _commands(built, "apk") if a[1] != "info"]
+    assert not _commands(built, "adduser") and not _commands(built, "addgroup")
+
+
+def test_apply_system_reports_only_the_init_script(built, capsys):
+    rootrel.apply_system("sample")
+    capsys.readouterr()
+    (built.release / "deploy" / "sample.initd").write_text("#!/sbin/openrc-run\n# changed\n")
+    rootrel.apply_system("sample")
+    assert _changed(built, capsys) == ["init_script"]
+    assert (built.initd / "sample").read_text() == "#!/sbin/openrc-run\n# changed\n"
+
+
+def test_apply_system_removes_cron_files_it_owns_that_left_the_manifest(built, capsys):
+    built.projects["sample-extra"] = registry.parse_line(
+        REL.replace("sample name", "sample-extra name").replace("dest=/opt/sample", "dest=/opt/sample-extra"), 1)
+    for path in ("weekly/sample-old", "daily/sample-extra-backup", "daily/other-job", "daily/sampled"):
+        (built.periodic / path).write_text("#!/bin/sh\n")
+    rootrel.apply_system("sample")
+    assert "cron" in _changed(built, capsys)
+    assert not (built.periodic / "weekly" / "sample-old").exists()
+    for path in ("daily/sample-backup", "daily/sample-extra-backup", "daily/other-job", "daily/sampled"):
+        assert (built.periodic / path).exists(), path
+
+
+def test_apply_system_refuses_a_cron_name_that_lands_on_another_projects_file(world):
+    world.projects["sample-extra"] = registry.parse_line(
+        REL.replace("sample name", "sample-extra name").replace("dest=/opt/sample", "dest=/opt/sample-extra"), 1)
+    world.build(manifest=MANIFEST.replace('name = "backup"', 'name = "extra-backup"'))
+    with pytest.raises(rootrel.RelError, match="sample-extra"):
+        rootrel.apply_system("sample")
+    assert not (world.periodic / "daily" / "sample-extra-backup").exists()
+
+
+def test_apply_system_never_removes_packages(built, capsys):
+    rootrel.apply_system("sample")
+    built.build(SHA2, MANIFEST.replace('apk_packages = ["python3"]', "apk_packages = []"))
+    built.runs.clear()
+    rootrel.apply_system("sample")
+    assert "packages" not in _changed(built, capsys)
+    assert not [a for a in _commands(built, "apk") if a[1] != "info"]
+    assert "python3" in built.packages
+
+
+def test_apply_system_never_reowns_an_existing_directory(built, capsys, monkeypatch):
+    built.data.mkdir(mode=0o700)
+    chowned = []
+    real = os.chown
+    monkeypatch.setattr(os, "chown", lambda path, *a, **k: (chowned.append(str(path)), real(path, *a, **k))[1])
+    rootrel.apply_system("sample")
+    assert str(built.data) not in chowned
+    assert stat.S_IMODE(os.stat(built.data).st_mode) == 0o700
+
+
+def test_apply_system_fails_when_apk_add_fails(built, monkeypatch):
+    run = rootrel._run
+    monkeypatch.setattr(rootrel, "_run", lambda argv, **kw: subprocess.CompletedProcess(argv, 1)
+                        if argv[:2] == [rootrel.APK, "add"] else run(argv, **kw))
+    with pytest.raises(rootrel.RelError, match="apk"):
+        rootrel.apply_system("sample")
+
+
+def test_apply_system_needs_a_built_release(world):
+    with pytest.raises(rootrel.RelError, match="not built"):
+        rootrel.apply_system("sample")
+
+
+# ---------------------------------------------------------------- snapshot and restore
+
+ORIGINAL_ROWS = [(1, "first"), (2, "second")]
+
+
+def _db(path, rows=ORIGINAL_ROWS):
+    con = sqlite3.connect(path)
+    with con:
+        con.execute("create table t (id integer primary key, v text)")
+        con.executemany("insert into t values (?, ?)", rows)
+    con.close()
+
+
+def rows(path):
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        return con.execute("select id, v from t order by id").fetchall()
+    finally:
+        con.close()
+
+
+@pytest.fixture
+def live(built):
+    """A built release that `current` points at, and a data directory with some content."""
+    w = built
+    os.symlink(f"releases/{SHA}", w.dest / "current")
+    w.data.mkdir(mode=0o750)
+    _db(w.data / "app.db")
+    (w.data / "notes.txt").write_text("notes")
+    os.chmod(w.data / "notes.txt", 0o640)
+    (w.data / "sub" / "deeper").mkdir(parents=True)
+    (w.data / "sub" / "deeper" / "f").write_text("deep")
+    (w.data / "cache").mkdir()
+    (w.data / "cache" / "big").write_text("excluded")
+    return w
+
+
+def snap(world):
+    assert rootrel.snapshot("sample") == 0
+    names = sorted(n for n in os.listdir(world.backups / "sample") if rootrel.SNAP_RE.match(n))
+    return names[-1]
+
+
+def test_snapshot_prints_its_name_from_the_running_release(live, capsys):
+    rootrel.snapshot("sample")
+    name = capsys.readouterr().out.strip().splitlines()[-1]
+    assert name == f"20261203-100000-{SHA[:7]}"
+    assert (live.backups / "sample" / name / "0").is_dir()
+
+
+def test_snapshot_copies_sqlite_with_the_online_backup(live):
+    (live.data / "app.db").unlink()
+    con = sqlite3.connect(live.data / "app.db")
+    con.execute("create table t (id integer primary key, v text)")
+    con.commit()
+    con.execute("pragma journal_mode=wal")
+    con.execute("pragma wal_autocheckpoint=0")
+    with con:
+        con.executemany("insert into t values (?, ?)", ORIGINAL_ROWS)
+    con.execute("begin immediate")                      # an open writer, mid-transaction
+    con.execute("insert into t values (3, 'uncommitted')")
+    assert os.path.getsize(live.data / "app.db-wal") > 0
+    try:
+        name = snap(live)
+    finally:
+        con.rollback()
+        con.close()
+    copy = live.backups / "sample" / name / "0"
+    assert not any(n.startswith("app.db-") for n in os.listdir(copy))   # (before opening it makes some)
+    assert rows(copy / "app.db") == ORIGINAL_ROWS
+    sqlite_runs = [(a, kw) for a, kw in live.runs if a[0] == SU_EXEC and a[2] == rootrel.PYTHON]
+    assert sqlite_runs and all(a[1] == "sample" for a, _ in sqlite_runs)     # never as root
+
+
+def test_snapshot_copies_other_files_with_owner_and_mode(live):
+    name = snap(live)
+    copy = live.backups / "sample" / name / "0"
+    assert (copy / "notes.txt").read_text() == "notes"
+    src, dst = os.stat(live.data / "notes.txt"), os.stat(copy / "notes.txt")
+    assert (dst.st_uid, dst.st_gid, stat.S_IMODE(dst.st_mode)) == (src.st_uid, src.st_gid, 0o640)
+    assert (copy / "sub" / "deeper" / "f").read_text() == "deep"
+    assert stat.S_IMODE(os.stat(live.backups / "sample" / name).st_mode) == 0o700
+
+
+def test_snapshot_skips_sockets_fifos_and_never_follows_links(live, tmp_path, monkeypatch):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret").write_text("SECRET")
+    os.symlink(outside / "secret", live.data / "link")
+    os.symlink(outside, live.data / "dirlink")
+    os.symlink(outside / "secret", live.data / "sub" / "app.db")      # a link where a database might be
+    os.mkfifo(live.data / "fifo")
+    monkeypatch.chdir(live.data)                       # keep the socket path short
+    sock = socket.socket(socket.AF_UNIX)
+    sock.bind("sock")
+    try:
+        name = snap(live)
+    finally:
+        sock.close()
+    copy = live.backups / "sample" / name / "0"
+    stored = {str(p.relative_to(copy)) for p in copy.rglob("*")}
+    assert not stored & {"link", "dirlink", "fifo", "sock", "sub/app.db"}
+    for p in copy.rglob("*"):
+        assert p.is_dir() or b"SECRET" not in p.read_bytes()
+
+
+def test_snapshot_honours_exclude(live):
+    name = snap(live)
+    copy = live.backups / "sample" / name / "0"
+    assert not (copy / "cache").exists() and (copy / "notes.txt").exists()
+
+
+def test_snapshot_keeps_five(live):
+    names = [snap(live) for _ in range(7)]
+    left = sorted(n for n in os.listdir(live.backups / "sample"))
+    assert left == names[-rootctl.KEEP_BACKUPS:] and len(left) == 5
+
+
+def test_snapshot_without_current_uses_the_requested_release(built, capsys):
+    built.data.mkdir()
+    (built.data / "x").write_text("x")
+    built.request(SHA)
+    assert rootrel.snapshot("sample") == 0
+    assert capsys.readouterr().out.strip().splitlines()[-1].endswith(f"-{SHA[:7]}")
+
+
+def test_snapshot_refuses_a_data_directory_that_is_a_link(live, tmp_path):
+    os.rename(live.data, tmp_path / "moved")
+    os.symlink(tmp_path / "moved", live.data)
+    with pytest.raises(OSError):
+        rootrel.snapshot("sample")
+
+
+def test_restore_makes_the_directory_match_exactly(live):
+    name = snap(live)
+    (live.data / "new.txt").write_text("x"); (live.data / "app.db").write_bytes(b"junk"); (live.data / "app.db-wal").write_text("w")
+    (live.data / "sub" / "deeper" / "f").write_text("changed")
+    (live.data / "newdir").mkdir()
+    (live.data / "newdir" / "x").write_text("x")
+    os.chmod(live.data / "notes.txt", 0o600)
+    live.request(snapshot=name); rootrel.restore("sample")
+    assert not (live.data / "new.txt").exists() and not (live.data / "app.db-wal").exists()
+    assert rows(live.data / "app.db") == ORIGINAL_ROWS
+    assert (live.data / "sub" / "deeper" / "f").read_text() == "deep"
+    assert not (live.data / "newdir").exists()
+    assert stat.S_IMODE(os.stat(live.data / "notes.txt").st_mode) == 0o640
+    assert not [n for n in os.listdir(live.data) if n.startswith(".ha-deploy")]
+
+
+def test_restore_never_writes_through_a_planted_link(live, tmp_path):
+    name = snap(live)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "victim").write_text("untouched")
+    (live.data / "notes.txt").unlink()
+    os.symlink(outside / "victim", live.data / "notes.txt")
+    import shutil
+    shutil.rmtree(live.data / "sub")
+    os.symlink(outside, live.data / "sub")
+    live.request(snapshot=name)
+    rootrel.restore("sample")
+    assert (outside / "victim").read_text() == "untouched" and os.listdir(outside) == ["victim"]
+    assert not os.path.islink(live.data / "notes.txt") and (live.data / "notes.txt").read_text() == "notes"
+    assert not os.path.islink(live.data / "sub") and (live.data / "sub" / "deeper" / "f").read_text() == "deep"
+
+
+def test_restore_leaves_excluded_paths_alone(live):
+    name = snap(live)
+    (live.data / "cache" / "big").write_text("newer")
+    (live.data / "cache" / "more").write_text("more")
+    live.request(snapshot=name)
+    rootrel.restore("sample")
+    assert (live.data / "cache" / "big").read_text() == "newer" and (live.data / "cache" / "more").exists()
+
+
+def test_restore_stops_services_first_and_does_not_start_them(live):
+    name = snap(live)
+    (live.initd / "sample").write_text("#!/sbin/openrc-run\n")
+    live.runs.clear()
+    live.request(snapshot=name)
+    rootrel.restore("sample")
+    rc = [argv for argv, _ in live.runs if argv[0] == rootctl.RC_SERVICE]
+    assert rc == [[rootctl.RC_SERVICE, "sample", "stop"]]
+
+
+def test_restore_does_not_touch_data_when_a_service_will_not_stop(live, monkeypatch):
+    name = snap(live)
+    (live.initd / "sample").write_text("#!/sbin/openrc-run\n")
+    (live.data / "new.txt").write_text("x")
+    run = rootrel._run
+    monkeypatch.setattr(rootrel, "_run", lambda argv, **kw: subprocess.CompletedProcess(argv, 1)
+                        if argv[0] == rootctl.RC_SERVICE else run(argv, **kw))
+    live.request(snapshot=name)
+    with pytest.raises(rootrel.RelError, match="stop"):
+        rootrel.restore("sample")
+    assert (live.data / "new.txt").exists()
+
+
+@pytest.mark.parametrize("snapshot", ["20991231-000000-abcdef0", None])
+def test_restore_refuses_an_unknown_snapshot_name(live, snapshot):
+    snap(live)
+    (live.initd / "sample").write_text("#!/sbin/openrc-run\n")
+    (live.data / "new.txt").write_text("x")
+    live.runs.clear()
+    live.request(**({"snapshot": snapshot} if snapshot else {}))
+    with pytest.raises(rootrel.RelError, match="snapshot"):
+        rootrel.restore("sample")
+    assert not [a for a, _ in live.runs if a[0] == rootctl.RC_SERVICE]
+    assert (live.data / "new.txt").exists()
+
+
+# ---------------------------------------------------------------- activate and migrate
+
+def _activate(world, sha):
+    world.request(sha)
+    assert rootrel.activate("sample") == 0
+
+
+def test_activate_switches_atomically_and_keeps_two(world):
+    for sha in (SHA, SHA2, SHA3):
+        world.build(sha)
+        if sha != SHA3:
+            _activate(world, sha)
+    assert sorted(os.listdir(world.dest / "releases")) == [SHA, SHA2, SHA3]   # three releases
+    _activate(world, SHA3)
+    current = world.dest / "current"
+    assert os.readlink(current) == f"releases/{SHA3}"
+    assert os.path.realpath(current) == str(world.dest / "releases" / SHA3)
+    assert sorted(os.listdir(world.dest / "releases")) == [SHA2, SHA3]
+    assert not [n for n in os.listdir(world.dest) if n not in ("current", "releases")]   # no temp link left
+
+
+def test_activate_rolling_back_keeps_the_failed_release(world):
+    for sha in (SHA, SHA2):
+        world.build(sha)
+        _activate(world, sha)
+    _activate(world, SHA)                       # rollback
+    assert os.readlink(world.dest / "current") == f"releases/{SHA}"
+    assert sorted(os.listdir(world.dest / "releases")) == [SHA, SHA2]
+
+
+def test_activate_the_current_release_again_prunes_nothing(world):
+    for sha in (SHA, SHA2):
+        world.build(sha)
+        _activate(world, sha)
+    _activate(world, SHA2)
+    assert sorted(os.listdir(world.dest / "releases")) == [SHA, SHA2]
+
+
+def test_activate_refuses_a_release_without_commit(world):
+    world.build(SHA)
+    _activate(world, SHA)
+    (world.dest / "releases" / SHA2).mkdir()
+    world.request(SHA2)
+    with pytest.raises(rootrel.RelError, match="not built"):
+        rootrel.activate("sample")
+    assert os.readlink(world.dest / "current") == f"releases/{SHA}"
+
+
+def test_activate_refuses_a_current_that_is_not_a_link(world):
+    world.build(SHA)
+    (world.dest / "current").mkdir()
+    with pytest.raises(rootrel.RelError, match="not a link"):
+        rootrel.activate("sample")
+
+
+MIGRATE = MANIFEST.replace('build = ["sh", "deploy/build.sh"]',
+                           'build = ["sh", "deploy/build.sh"]\nmigrate = ["python3", "-m", "sample.migrate"]')
+
+
+def test_migrate_runs_as_the_service_user(world):
+    world.build(SHA, MIGRATE)
+    world.runs.clear()
+    assert rootrel.migrate("sample") == 0
+    [(argv, kw)] = world.runs
+    assert argv[:2] == [SU_EXEC, "sample"]
+    assert argv == [SU_EXEC, "sample", "python3", "-m", "sample.migrate"]
+    assert kw["cwd"] == str(world.release) and "timeout" in kw
+    assert set(kw["env"]) <= {"PATH", "HOME", "HADEPLOY_SHA"}
+
+
+def test_migrate_without_a_command_does_nothing(world, capsys):
+    world.build(SHA)
+    world.runs.clear()
+    assert rootrel.migrate("sample") == 0
+    assert capsys.readouterr().out.strip().splitlines()[-1] == "no migrate"
+    assert not world.runs
+
+
+def test_migrate_failure_is_an_error(world, monkeypatch):
+    world.build(SHA, MIGRATE)
+    monkeypatch.setattr(rootrel, "_run", lambda argv, **kw: subprocess.CompletedProcess(argv, 4))
+    with pytest.raises(rootrel.RelError, match="exited 4"):
+        rootrel.migrate("sample")
+
+
+# ---------------------------------------------------------------- dispatch
+
+def test_main_rejects_extra_arguments_and_unknown_ids(world, monkeypatch, capsys):
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    assert rootctl.main(["build", "sample", "x"]) == 2
+    assert rootctl.main(["build", "nope"]) == 1
+    assert rootctl.main(["build", "Bad!"]) == 2
+    assert rootctl.main(["build"]) == 2
+    assert rootctl.main(["frobnicate", "sample"]) == 2
+    assert not world.runs
+
+
+@pytest.mark.parametrize("verb", ["build", "apply-system", "snapshot", "restore", "activate", "migrate"])
+def test_main_dispatches_each_release_verb(world, monkeypatch, verb):
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    called = []
+    monkeypatch.setattr(rootrel, verb.replace("-", "_"), lambda pid: called.append(pid) or 0)
+    assert rootctl.main([verb, "sample"]) == 0 and called == ["sample"]
+
+
+def test_main_reports_a_release_error_as_exit_1(world, monkeypatch, capsys):
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    world.fail_build = 2
+    assert rootctl.main(["build", "sample"]) == 1
+    assert "build exited 2" in capsys.readouterr().err
+
+
+def test_main_refuses_promote_for_a_release_project(world, monkeypatch, capsys):
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(registry, "load", lambda *a, **k: world.projects)
+    assert rootctl.main(["promote", "sample"]) == 1
+    assert "release" in capsys.readouterr().err

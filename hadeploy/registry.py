@@ -1,0 +1,211 @@
+"""Project registry: /etc/ha-deploy/projects.conf.
+
+One project per line:  <id> key=value key="value with spaces" ...
+Blank lines and lines starting with # are ignored.
+
+Required keys: name, src, recipe, service, dest
+Optional keys: files (copy/node), health, branch, db_dir, venv (wheel),
+               test, ssh_key, guard (extra guarded paths, space separated),
+               noship (copy/node: top-level names that are deliberately not
+               deployed, space separated; silences the installer guard's
+               "not in files=" checks and the `ha-deploy check` registry lint)
+
+Release mode (mode=release; the default is mode=recipe, which is everything above) deploys
+every green merge from a per-repo manifest instead of a recipe. The keys below are the pins
+the manifest is checked against; only the root-owned registry can widen them.
+  Required: name, src, service, dest, repo (owner/name), user (the service user), health
+  Optional: data (comma separated directories under /var/lib/, default /var/lib/<basename of
+            dest>), checks (comma separated CI check names that must pass, names may contain
+            spaces), branch, test, ssh_key
+  Rejected: recipe, files, noship, venv, guard, db_dir (they belong to recipe mode)
+
+The root helper reads this file too, so every path is checked against the
+fixed prefixes below; a registry line can never point root at /etc or /root.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shlex
+from dataclasses import dataclass, field
+
+from . import REGISTRY
+
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+SVC_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+FILE_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]*$")  # top-level entries only
+BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
+RECIPES = ("copy", "node", "wheel")
+MODES = ("recipe", "release")
+KNOWN_KEYS = {"name", "src", "recipe", "service", "dest", "files", "health",
+              "branch", "db_dir", "venv", "test", "ssh_key", "guard", "noship",
+              "mode", "repo", "user", "data", "checks"}
+RELEASE_ONLY_KEYS = ("repo", "user", "data", "checks")
+RECIPE_ONLY_KEYS = ("recipe", "files", "noship", "venv", "guard", "db_dir")
+REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+RESERVED_USERS = ("root", "deploy", "deploy-build")
+CHECK_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,100}$")
+
+SRC_PREFIXES = ("/srv/apps/", "/srv/mcp/", "/srv/steam/", "/srv/ops/")
+DEST_PREFIX = "/opt/"
+DB_PREFIX = "/var/lib/"
+KEY_PREFIX = "/etc/ha-deploy/keys/"
+
+
+class RegistryError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Project:
+    id: str
+    name: str
+    src: str
+    recipe: str
+    services: tuple[str, ...]
+    dest: str
+    files: tuple[str, ...] = ()
+    health: str | None = None
+    branch: str = "main"
+    db_dir: str | None = None
+    venv: str | None = None
+    test: tuple[str, ...] = ()
+    ssh_key: str | None = None
+    guard: tuple[str, ...] = field(default_factory=tuple)
+    noship: tuple[str, ...] = field(default_factory=tuple)
+    mode: str = "recipe"                      # "recipe" (default) or "release"
+    repo: str | None = None                   # release mode: owner/name on GitHub
+    user: str | None = None                   # release mode: the service user the manifest must name
+    data: tuple[str, ...] = ()                # release mode: data directories under /var/lib/
+    checks: tuple[str, ...] = ()              # release mode: CI check names that must have passed
+
+    @property
+    def oid(self) -> str:
+        """Entity-id-safe form of the id (dinner-log -> dinner_log)."""
+        return self.id.replace("-", "_")
+
+
+def _clean_path(value: str, prefixes: tuple[str, ...], key: str, lineno: int) -> str:
+    if not value.startswith("/"):
+        raise RegistryError(f"line {lineno}: {key} must be an absolute path")
+    norm = os.path.normpath(value)
+    if norm != value.rstrip("/") or ".." in value.split("/"):
+        raise RegistryError(f"line {lineno}: {key} must be a normalised path")
+    if not any(norm.startswith(p) and len(norm) > len(p) for p in prefixes):
+        raise RegistryError(f"line {lineno}: {key}={value} must be under {' or '.join(prefixes)}")
+    return norm
+
+
+def parse_line(line: str, lineno: int) -> Project:
+    try:
+        tokens = shlex.split(line, comments=True)
+    except ValueError as e:
+        raise RegistryError(f"line {lineno}: {e}") from None
+    pid, kv = tokens[0], {}
+    if not ID_RE.match(pid):
+        raise RegistryError(f"line {lineno}: bad project id {pid!r}")
+    for tok in tokens[1:]:
+        if "=" not in tok:
+            raise RegistryError(f"line {lineno}: expected key=value, got {tok!r}")
+        k, v = tok.split("=", 1)
+        if k not in KNOWN_KEYS:
+            raise RegistryError(f"line {lineno}: unknown key {k!r}")
+        if k in kv:
+            raise RegistryError(f"line {lineno}: duplicate key {k!r}")
+        kv[k] = v
+    mode = kv.get("mode", "recipe")
+    if mode not in MODES:
+        raise RegistryError(f"line {lineno} ({pid}): mode must be one of {MODES}")
+    release = mode == "release"
+    if release:
+        required = ("name", "src", "service", "dest", "repo", "user", "health")
+        for k in RECIPE_ONLY_KEYS:
+            if k in kv:
+                raise RegistryError(f"line {lineno} ({pid}): {k}= is not allowed with mode=release")
+    else:
+        required = ("name", "src", "recipe", "service", "dest")
+        for k in RELEASE_ONLY_KEYS:
+            if k in kv:
+                raise RegistryError(f"line {lineno} ({pid}): {k}= is only allowed with mode=release")
+    for req in required:
+        if not kv.get(req):
+            raise RegistryError(f"line {lineno} ({pid}): missing {req}=")
+
+    recipe = "release" if release else kv["recipe"]
+    if not release and recipe not in RECIPES:
+        raise RegistryError(f"line {lineno} ({pid}): recipe must be one of {RECIPES}")
+    services = tuple(s for s in kv["service"].split(",") if s)
+    for s in services:
+        if not SVC_RE.match(s):
+            raise RegistryError(f"line {lineno} ({pid}): bad service name {s!r}")
+    files = tuple(kv.get("files", "").split())
+    for f in files:
+        if not FILE_RE.match(f) or f in (".", ".."):
+            raise RegistryError(f"line {lineno} ({pid}): files entries must be top-level names, got {f!r}")
+    if recipe in ("copy", "node") and not files:
+        raise RegistryError(f"line {lineno} ({pid}): recipe {recipe} needs files=")
+    noship = tuple(kv.get("noship", "").split())
+    for n in noship:
+        if not FILE_RE.match(n) or n in (".", ".."):
+            raise RegistryError(f"line {lineno} ({pid}): noship entries must be top-level names, got {n!r}")
+    if both := sorted(set(files) & set(noship)):
+        raise RegistryError(f"line {lineno} ({pid}): {both} listed in both files= and noship=")
+    branch = kv.get("branch", "main")
+    if not BRANCH_RE.match(branch) or branch.startswith("-") or ".." in branch:
+        raise RegistryError(f"line {lineno} ({pid}): bad branch {branch!r}")
+    health = kv.get("health") or None
+    if health and not re.match(r"^https?://[A-Za-z0-9.:\[\]-]+(/[^\s]*)?$", health):
+        raise RegistryError(f"line {lineno} ({pid}): bad health URL")
+
+    dest = _clean_path(kv["dest"], (DEST_PREFIX,), "dest", lineno)
+    if dest.count("/") != 2:
+        raise RegistryError(f"line {lineno} ({pid}): dest must be /opt/<name>")
+    venv = None
+    if recipe == "wheel":
+        venv = _clean_path(kv.get("venv", f"{dest}/venv"), (dest + "/",), "venv", lineno)
+    db_dir = _clean_path(kv["db_dir"], (DB_PREFIX,), "db_dir", lineno) if kv.get("db_dir") else None
+    ssh_key = _clean_path(kv["ssh_key"], (KEY_PREFIX,), "ssh_key", lineno) if kv.get("ssh_key") else None
+    extra: dict = {}
+    if release:
+        repo, user = kv["repo"], kv["user"]
+        if not REPO_RE.match(repo):
+            raise RegistryError(f"line {lineno} ({pid}): repo must be owner/name, got {repo!r}")
+        if not USER_RE.match(user) or user in RESERVED_USERS:
+            raise RegistryError(f"line {lineno} ({pid}): user={user!r} must match {USER_RE.pattern} "
+                                f"and not be one of {', '.join(RESERVED_USERS)}")
+        data = tuple(_clean_path(d, (DB_PREFIX,), "data", lineno)
+                     for d in (kv["data"].split(",") if kv.get("data") else [f"{DB_PREFIX}{os.path.basename(dest)}"]))
+        checks = tuple(c.strip() for c in kv.get("checks", "").split(",") if c.strip())
+        for c in checks:
+            if not CHECK_RE.match(c):
+                raise RegistryError(f"line {lineno} ({pid}): bad check name {c!r}")
+        extra = dict(repo=repo, user=user, data=data, checks=checks)
+    return Project(
+        id=pid, name=kv["name"], recipe=recipe, services=services,
+        src=_clean_path(kv["src"], SRC_PREFIXES, "src", lineno),
+        dest=dest, files=files, health=health, branch=branch, db_dir=db_dir,
+        venv=venv, test=tuple(shlex.split(kv.get("test", ""))), ssh_key=ssh_key,
+        guard=tuple(kv.get("guard", "").split()), noship=noship, mode=mode, **extra,
+    )
+
+
+def parse(text: str) -> dict[str, Project]:
+    projects: dict[str, Project] = {}
+    dests: dict[str, str] = {}
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        p = parse_line(line, lineno)
+        if p.id in projects:
+            raise RegistryError(f"line {lineno}: duplicate project {p.id}")
+        if p.dest in dests:
+            raise RegistryError(f"line {lineno}: dest {p.dest} already used by {dests[p.dest]}")
+        projects[p.id], dests[p.dest] = p, p.id
+    return projects
+
+
+def load(path: str = REGISTRY) -> dict[str, Project]:
+    with open(path, encoding="utf-8") as f:
+        return parse(f.read())

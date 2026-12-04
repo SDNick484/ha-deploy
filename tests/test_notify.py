@@ -1,0 +1,685 @@
+"""One-shot MQTT events from the poll (hadeploy/notify.py). The broker is a recorder passed in as
+the client factory; nothing here opens a socket. The real broker is exercised in test_e2e.py."""
+import json
+import logging
+import os
+import types
+
+import pytest
+
+from hadeploy import cli, holds, jobs, listener, notify, poll, registry, status
+from hadeploy.poll import Event
+
+OLD, NEW = "a" * 40, "b" * 40
+LOG = "/var/log/ha-deploy/sample/20261203-100000-deploy.log"
+REL = ('sample name="Sample App" mode=release repo=example/app src=/srv/apps/app dest=/opt/sample '
+       'service=sample user=sample health=http://127.0.0.1:8900/healthz')
+KEYS = {"kind", "project", "name", "sha7", "previous7", "step", "reason", "log", "priority", "at"}
+ENV = {"MQTT_HOST": "192.0.2.10", "MQTT_USER": "ha-deploy", "MQTT_PASSWORD": "hunter2-not-real"}
+
+
+class Recorder:
+    """Stands in for a connected paho client: records publishes, reports them as delivered."""
+
+    def __init__(self, delivered=True):
+        self.sent, self.closed, self.delivered = [], False, delivered
+
+    def publish(self, topic, payload, qos=0, retain=False):
+        self.sent.append((topic, payload, qos, retain))
+        return types.SimpleNamespace(wait_for_publish=lambda timeout=None: None,
+                                     is_published=lambda: self.delivered)
+
+    def disconnect(self):
+        self.closed = True
+
+    def loop_stop(self):
+        pass
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    w = types.SimpleNamespace()
+    monkeypatch.setattr(jobs, "STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(jobs, "LOG_DIR", str(tmp_path / "log"))
+    monkeypatch.setattr(status, "STATUS_DIR", str(tmp_path / "status"))
+    w.tmp = tmp_path
+    w.p = registry.parse_line(REL, 1)
+    w.projects = {"sample": w.p}
+    w.client = Recorder()
+    w.factory_calls = []
+
+    def factory(env):
+        w.factory_calls.append(env)
+        return w.client
+
+    w.factory = factory
+    return w
+
+
+def ev(kind, **fields):
+    return Event(kind, "sample", fields)
+
+
+def topics(w):
+    return [(t, r) for t, _p, _q, r in w.client.sent]
+
+
+# ---------------------------------------------------------------- the payload
+
+@pytest.mark.parametrize("event", [
+    ev("rolled_back", sha=NEW, previous=OLD, log=LOG, step="verify", commits=3),
+    ev("rollback_failed", sha=NEW, previous=OLD, log=LOG, step="restore"),
+    ev("failed_before_switch", sha=NEW, previous=OLD, log=LOG, step="build"),
+    ev("stale_hold", since="2026-12-01T10:00:00Z", reason="vendor outage", by="cli", sha=NEW),
+    ev("stuck", reason="github_unreachable", detail="no answer, token ghp_SECRETSECRET was sent"),
+    Event("stuck", None, {"reason": "lock_held", "detail": "another poll run has held the lock"}),
+])
+def test_payload_has_only_the_listed_keys(event):
+    p = notify.payload(event, at="2026-12-03T10:00:00Z")
+    assert set(p) == KEYS
+    assert p["kind"] == event.kind and p["project"] == event.project and p["at"] == "2026-12-03T10:00:00Z"
+    blob = json.dumps(p)
+    assert "detail" not in p and "ghp_" not in blob and "commits" not in p
+    assert p["sha7"] in (None, NEW[:7]) and p["previous7"] in (None, OLD[:7])
+
+
+def test_payload_values():
+    p = notify.payload(ev("rolled_back", sha=NEW, previous=OLD, log=LOG, step="verify"), name="Sample App",
+                       at="2026-12-03T10:00:00Z")
+    assert p == {"kind": "rolled_back", "project": "sample", "name": "Sample App", "sha7": "bbbbbbb",
+                 "previous7": "aaaaaaa", "step": "verify", "reason": None, "log": LOG, "priority": "normal",
+                 "at": "2026-12-03T10:00:00Z"}
+    s = notify.payload(Event("stuck", None, {"reason": "lock_held", "detail": "x"}))
+    assert s["project"] is None and s["name"] == "ha-deploy" and s["reason"] == "lock_held"
+    assert notify.payload(ev("stuck", reason="needs_registry_edit"))["name"] == "sample"
+
+
+def test_payload_refuses_to_carry_odd_values():
+    p = notify.payload(ev("rolled_back", sha="not-a-sha", previous=OLD[:39], log="relative/path",
+                          step="Bad Step!\n", reason="line one\nline two " + "x" * 300))
+    assert (p["sha7"], p["previous7"], p["log"], p["step"]) == (None, None, None, None)
+    assert "\n" not in p["reason"] and len(p["reason"]) <= 200
+
+
+def test_rollback_failed_is_high_priority():
+    assert notify.payload(ev("rollback_failed"))["priority"] == "high"
+    for kind in ("rolled_back", "failed_before_switch", "stale_hold", "stuck"):
+        assert notify.payload(ev(kind))["priority"] == "normal"
+
+
+def test_payload_is_only_for_the_published_kinds():
+    for kind in ("deployed", "held", "would_deploy", "surprise"):
+        with pytest.raises(ValueError):
+            notify.payload(ev(kind))
+
+
+def test_topic():
+    assert notify.topic("homelab/deploy", ev("stuck")) == "homelab/deploy/sample/event"
+    assert notify.topic("homelab/deploy", Event("stuck", None, {})) == "homelab/deploy/deployer/event"
+    assert notify.topic("home/x", ev("stuck")) == "home/x/sample/event"
+
+
+# ---------------------------------------------------------------- publishing
+
+def test_deployed_and_held_are_not_published(world):
+    events = [ev("deployed", sha=NEW), ev("held", sha=NEW), ev("would_deploy", sha=NEW)]
+    assert notify.publish(ENV, events, world.factory, projects=world.projects) == 0
+    assert world.factory_calls == []                  # nothing to send, so no broker connection
+
+
+def test_events_are_published_unretained_qos_1(world):
+    n = notify.publish(ENV, [ev("rolled_back", sha=NEW, previous=OLD, step="verify"),
+                             Event("stuck", None, {"reason": "lock_held", "detail": "x"})],
+                       world.factory, projects=world.projects)
+    assert n == 2
+    events = [(t, q, r) for t, _p, q, r in world.client.sent if t.endswith("/event")]
+    assert events == [("homelab/deploy/sample/event", 1, False), ("homelab/deploy/deployer/event", 1, False)]
+    first = json.loads(world.client.sent[0][1])
+    assert first["kind"] == "rolled_back" and first["name"] == "Sample App"
+    assert world.client.closed
+
+
+def test_the_base_topic_comes_from_the_env_file_setting(world):
+    notify.publish({**ENV, "BASE_TOPIC": "home/deploy/"}, [ev("stuck", reason="x")], world.factory,
+                   projects=world.projects)
+    assert world.client.sent[0][0] == "home/deploy/sample/event"
+
+
+def test_publish_does_not_deduplicate_that_is_the_polls_job(world):
+    e = ev("stuck", reason="github_unreachable")
+    assert notify.publish(ENV, [e, e], world.factory, projects=world.projects) == 2
+
+
+def test_each_event_republishes_the_retained_state_from_the_state_file(world):
+    status.write(world.p, running=OLD, result="rolled_back", failed_sha=NEW, failed_step="verify", log=LOG)
+    notify.publish(ENV, [ev("rolled_back", sha=NEW)], world.factory, projects=world.projects)
+    assert topics(world) == [("homelab/deploy/sample/event", False), ("homelab/deploy/sample/state", True),
+                             ("homelab/deploy/sample/hold/state", True)]
+    _t, payload, qos, _r = world.client.sent[1]
+    state = json.loads(payload)
+    assert qos == 1
+    assert state["result"] == "rolled_back" and state["running"] == OLD       # from the state file
+    assert state["status"] == "idle" and "deployed_sha" in state              # the existing sensors' keys
+    assert state["deploy_log"] == LOG and state["log"] == []                  # the one key both have
+
+
+def test_deployer_events_republish_no_state(world):
+    notify.publish(ENV, [Event("stuck", None, {"reason": "lock_held", "detail": "x"})], world.factory,
+                   projects=world.projects)
+    assert topics(world) == [("homelab/deploy/deployer/event", False)]
+
+
+def test_state_is_republished_once_per_project_and_for_requested_ids(world):
+    notify.publish(ENV, [ev("stuck", reason="a"), ev("stuck", reason="b")], world.factory,
+                   projects=world.projects, republish=["sample", "ghost"])
+    assert [t for t, _ in topics(world)].count("homelab/deploy/sample/state") == 1
+    assert not any("ghost" in t for t, _ in topics(world))
+
+
+def test_a_state_change_alone_republishes_without_an_event(world):
+    assert notify.publish(ENV, [], world.factory, projects=world.projects, republish=["sample"]) == 0
+    assert topics(world) == [("homelab/deploy/sample/state", True), ("homelab/deploy/sample/hold/state", True)]
+
+
+def test_merge_state_leaves_a_recipe_project_alone():
+    recipe = registry.parse_line("x name=X src=/srv/apps/x recipe=copy files=a service=x dest=/opt/x", 1)
+    assert notify.merge_state(recipe, {"status": "idle", "log": ["a"]}) == {"status": "idle", "log": ["a"]}
+
+
+# ---------------------------------------------------------------- the broker being away
+
+def test_publish_failure_does_not_raise_and_is_logged(world, caplog):
+    def down(env):
+        raise ConnectionRefusedError(111, "Connection refused")
+
+    with caplog.at_level(logging.ERROR, logger="hadeploy.notify"):
+        n = notify.publish(ENV, [ev("rolled_back", sha=NEW)], down, projects=world.projects)
+    assert n == 0
+    assert any("broker" in r.getMessage() for r in caplog.records)
+    assert "hunter2" not in caplog.text
+
+
+def test_a_publish_that_is_never_delivered_is_a_failure(world, caplog):
+    world.client = Recorder(delivered=False)
+    with caplog.at_level(logging.ERROR, logger="hadeploy.notify"):
+        assert notify.publish(ENV, [ev("stuck", reason="x")], world.factory, projects=world.projects) == 0
+    assert world.client.closed and caplog.records
+
+
+def test_a_client_that_raises_mid_publish_is_a_failure(world):
+    class Broken(Recorder):
+        def publish(self, *a, **kw):
+            raise RuntimeError("publish queue is full")
+
+    world.client = Broken()
+    assert notify.publish(ENV, [ev("stuck", reason="x")], world.factory, projects=world.projects) == 0
+    assert world.client.closed
+
+
+def test_missing_broker_settings_are_a_failure_not_an_exception(world, caplog):
+    with caplog.at_level(logging.ERROR, logger="hadeploy.notify"):
+        assert notify.publish({}, [ev("stuck", reason="x")], projects=world.projects) == 0
+    assert "MQTT_HOST" in caplog.text
+
+
+def test_the_heartbeat_records_mqtt_when_asked(world):
+    status.heartbeat(True, ["sample:ci_pending"])
+
+    def down(env):
+        raise OSError("down")
+
+    notify.publish(ENV, [ev("stuck", reason="x")], down, projects=world.projects)
+    assert json.load(open(f"{status.STATUS_DIR}/heartbeat.json"))["ok"] is True      # not asked: untouched
+    notify.publish(ENV, [ev("stuck", reason="x")], down, projects=world.projects, heartbeat=True)
+    hb = json.load(open(f"{status.STATUS_DIR}/heartbeat.json"))
+    assert hb["ok"] is False and hb["problems"] == ["mqtt", "sample:ci_pending"]
+    notify.publish(ENV, [ev("stuck", reason="x")], down, projects=world.projects, heartbeat=True)
+    assert json.load(open(f"{status.STATUS_DIR}/heartbeat.json"))["problems"] == ["mqtt", "sample:ci_pending"]
+
+
+def test_the_heartbeat_is_not_touched_when_the_publish_works(world):
+    status.heartbeat(True, [])
+    notify.publish(ENV, [ev("stuck", reason="x")], world.factory, projects=world.projects, heartbeat=True)
+    assert json.load(open(f"{status.STATUS_DIR}/heartbeat.json"))["ok"] is True
+
+
+# ---------------------------------------------------------------- the CLI entry
+
+@pytest.fixture
+def cli_world(world, monkeypatch):
+    (world.tmp / "e.env").write_text("".join(f"{k}={v}\n" for k, v in ENV.items()))
+    monkeypatch.setattr(cli, "ENV_FILE", str(world.tmp / "e.env"))
+    monkeypatch.setattr(cli.registry, "load", lambda path: world.projects)
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(notify, "_paho_client", world.factory)
+    world.events, world.effect = [], lambda: None
+
+    def fake_run_once(projects, env, **kw):
+        world.effect()
+        return world.events
+
+    monkeypatch.setattr(poll, "run_once", fake_run_once)
+    return world
+
+
+def test_cli_poll_publishes_what_run_once_returns(cli_world, capsys):
+    cli_world.events = [ev("rolled_back", sha=NEW, previous=OLD, step="verify")]
+    cli_world.effect = lambda: status.write(cli_world.p, result="rolled_back")
+    assert cli.main(["poll"]) == 0
+    assert [t for t, _ in topics(cli_world)] == ["homelab/deploy/sample/event", "homelab/deploy/sample/state",
+                                                 "homelab/deploy/sample/hold/state"]
+    assert "rolled_back sample" in capsys.readouterr().out
+
+
+def test_cli_poll_with_nothing_to_say_never_connects(cli_world):
+    assert cli.main(["poll"]) == 0
+    assert cli_world.factory_calls == []
+
+
+def test_cli_poll_republishes_state_that_changed_without_an_event(cli_world):
+    cli_world.effect = lambda: status.write(cli_world.p, target=NEW,
+                                            waiting={"reason": "ci_pending", "since": "2026-12-03T10:00:00Z"})
+    assert cli.main(["poll"]) == 0
+    assert topics(cli_world) == [("homelab/deploy/sample/state", True), ("homelab/deploy/sample/hold/state", True)]
+
+
+def test_cli_dry_run_publishes_nothing(cli_world):
+    cli_world.events = [ev("stuck", reason="x")]
+    assert cli.main(["poll", "--dry-run"]) == 0
+    assert cli_world.factory_calls == []
+
+
+def test_an_unreachable_broker_never_fails_a_poll_run(cli_world, monkeypatch, capsys):
+    def down(env):
+        raise ConnectionRefusedError("no broker")
+
+    monkeypatch.setattr(notify, "_paho_client", down)
+    cli_world.events = [ev("rolled_back", sha=NEW)]
+    status.heartbeat(True, [])
+    assert cli.main(["poll"]) == 0
+    assert json.load(open(f"{status.STATUS_DIR}/heartbeat.json"))["problems"] == ["mqtt"]
+    assert "rolled_back sample" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- the retained hold state
+
+def hold_msgs(w):
+    return [(t, p, q, r) for t, p, q, r in w.client.sent if t.endswith("/hold/state")]
+
+
+def test_retained_hold_state_follows_every_republish(world):
+    notify.publish(ENV, [], world.factory, projects=world.projects, republish=["sample"])
+    assert hold_msgs(world) == [("homelab/deploy/sample/hold/state", "OFF", 1, True)]
+    holds.set(world.p, "vendor outage", "cli")
+    world.client.sent.clear()
+    notify.publish(ENV, [ev("stale_hold", reason="vendor outage")], world.factory, projects=world.projects)
+    assert hold_msgs(world) == [("homelab/deploy/sample/hold/state", "ON", 1, True)]
+    state = json.loads([p for t, p, _q, _r in world.client.sent if t.endswith("/sample/state")][0])
+    assert state["hold"]["reason"] == "vendor outage"             # the sensor attributes show it too
+
+
+def test_a_recipe_project_gets_no_hold_state(world):
+    recipe = registry.parse_line("x name=X src=/srv/apps/x recipe=copy files=a service=x dest=/opt/x", 1)
+    notify.publish(ENV, [], world.factory, projects={"x": recipe}, republish=["x"])
+    assert [t for t, _ in topics(world)] == ["homelab/deploy/x/state"]
+
+
+def test_publish_state_is_the_one_shot_the_cli_uses(world):
+    assert notify.publish_state(ENV, [world.p], world.factory) is True
+    assert [t for t, _ in topics(world)] == ["homelab/deploy/sample/state", "homelab/deploy/sample/hold/state"]
+
+    def down(env):
+        raise OSError("down")
+    assert notify.publish_state(ENV, [world.p], down) is False        # logged, never raised
+
+
+def test_a_hold_the_poll_sets_is_republished_without_an_event(cli_world):
+    cli_world.effect = lambda: holds.set(cli_world.p, "pull request 7 carries the hold-deploy label", "label",
+                                         pr=7)
+    assert cli.main(["poll"]) == 0
+    assert ("homelab/deploy/sample/hold/state", "ON", 1, True) in cli_world.client.sent
+
+
+def test_cli_hold_and_release_publish_the_hold_state(cli_world, capsys):
+    assert cli.main(["hold", "sample", "--reason", "vendor outage"]) == 0
+    assert hold_msgs(cli_world) == [("homelab/deploy/sample/hold/state", "ON", 1, True)]
+    assert cli.main(["release", "sample"]) == 0
+    assert [m[1] for m in hold_msgs(cli_world)] == ["ON", "OFF"]
+    assert cli.main(["release", "sample"]) == 0                       # nothing to release: state still sent
+    assert [m[1] for m in hold_msgs(cli_world)] == ["ON", "OFF", "OFF"]
+
+
+def test_cli_hold_works_when_the_broker_is_away(cli_world, monkeypatch, capsys):
+    def down(env):
+        raise ConnectionRefusedError("no broker")
+
+    monkeypatch.setattr(notify, "_paho_client", down)
+    assert cli.main(["hold", "sample", "--reason", "r"]) == 0
+    assert holds.get(cli_world.p) is not None                         # the hold itself is set
+    assert "Home Assistant" in capsys.readouterr().err
+
+
+def test_cli_hold_without_an_env_file_just_holds(world, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "ENV_FILE", str(world.tmp / "missing.env"))
+    monkeypatch.setattr(cli.registry, "load", lambda path: world.projects)
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
+    assert cli.main(["hold", "sample", "--reason", "r"]) == 0
+    assert holds.get(world.p) is not None and capsys.readouterr().err == ""
+
+
+def test_cli_refused_hold_publishes_nothing(cli_world):
+    assert cli.main(["hold", "sample", "--reason", "x" * 201]) == 2
+    assert cli_world.factory_calls == []
+
+
+# ---------------------------------------------------------------- the listener and the hold switch
+
+class Msg:
+    def __init__(self, topic, payload, retain=False):
+        self.topic, self.payload, self.retain = topic, payload, retain
+
+
+@pytest.fixture
+def lst(world, monkeypatch):
+    monkeypatch.setattr(listener.registry, "load", lambda path: world.projects)
+    monkeypatch.setattr(listener, "STATE_DIR", str(world.tmp / "state"))
+    (world.tmp / "state").mkdir(exist_ok=True)
+    l = listener.Listener({"MQTT_HOST": "192.0.2.10", "MQTT_USER": "ha-deploy", "MQTT_PASSWORD": "x"})
+    l.client = Recorder()
+    l.client._client_id = b"test"
+    l.client.subscribe = lambda subs: l.client.sent.append(("SUBSCRIBE", subs, 0, False))
+    world.l = l
+    return l
+
+
+def hold_cmd(lst, payload, retain=False, pid="sample"):
+    lst.on_message(lst.client, None, Msg(f"homelab/deploy/{pid}/hold/set", payload, retain))
+
+
+def last_hold_state(lst):
+    return [(p, q, r) for t, p, q, r in lst.client.sent if t == "homelab/deploy/sample/hold/state"][-1]
+
+
+def test_listener_on_sets_a_hold_by_ha_and_publishes_it(world, lst):
+    hold_cmd(lst, b"ON")
+    h = holds.get(world.p)
+    assert (h["by"], h["reason"], h["pr"]) == ("ha", "Home Assistant switch", None)
+    assert last_hold_state(lst) == ("ON", 1, True)
+    state = json.loads([p for t, p, *_ in lst.client.sent if t == "homelab/deploy/sample/state"][-1])
+    assert state["hold"] == h                                          # the sensors see it at once
+
+
+def test_listener_off_clears_it(world, lst):
+    hold_cmd(lst, b"ON")
+    hold_cmd(lst, b"OFF")
+    assert holds.get(world.p) is None and status.read(world.p)["hold"] is None
+    assert last_hold_state(lst) == ("OFF", 1, True)
+
+
+def test_listener_commands_are_idempotent(world, lst):
+    hold_cmd(lst, b"ON")
+    first = holds.get(world.p)
+    hold_cmd(lst, b"ON")
+    assert holds.get(world.p) == first
+    hold_cmd(lst, b"OFF")
+    hold_cmd(lst, b"OFF")
+    assert holds.get(world.p) is None and last_hold_state(lst) == ("OFF", 1, True)
+
+
+def test_on_does_not_overwrite_a_hold_that_already_says_why(world, lst):
+    label = holds.set(world.p, "pull request 7 carries the hold-deploy label", "label", pr=7)
+    hold_cmd(lst, b"ON")
+    assert holds.get(world.p) == label and last_hold_state(lst) == ("ON", 1, True)
+
+
+def test_a_retained_hold_command_is_dropped(world, lst):
+    hold_cmd(lst, b"ON", retain=True)
+    assert holds.get(world.p) is None
+    state = json.loads([p for t, p, *_ in lst.client.sent if t == "homelab/deploy/sample/state"][-1])
+    assert "retained" in state["rejected"]["reason"]
+
+
+@pytest.mark.parametrize("payload", [b"on", b"TOGGLE", b"", b'{"action":"deploy"}'])
+def test_a_bad_hold_payload_changes_nothing(world, lst, payload):
+    hold_cmd(lst, b"ON")
+    hold_cmd(lst, payload)
+    assert holds.get(world.p) is not None
+    hold_cmd(lst, b"OFF")
+    hold_cmd(lst, payload)
+    assert holds.get(world.p) is None
+
+
+def test_hold_commands_for_unknown_and_recipe_projects_do_nothing(world, lst):
+    recipe = registry.parse_line("plain name=Plain src=/srv/apps/p recipe=copy files=a service=p dest=/opt/p", 1)
+    lst.projects = {**world.projects, "plain": recipe}
+    hold_cmd(lst, b"ON", pid="ghost")
+    hold_cmd(lst, b"ON", pid="plain")
+    assert holds.get(recipe) is None
+    assert not any("hold/state" in t for t, *_ in lst.client.sent)
+
+
+def test_a_hold_during_a_running_job_does_not_overwrite_its_state(world, lst):
+    lst.running["sample"] = "deploy"
+    hold_cmd(lst, b"ON")
+    assert last_hold_state(lst) == ("ON", 1, True)
+    assert not any(t == "homelab/deploy/sample/state" for t, *_ in lst.client.sent)
+
+
+def test_listener_subscribes_to_the_hold_topic_and_publishes_hold_state_on_connect(world, lst):
+    recipe = registry.parse_line("plain name=Plain src=/srv/apps/p recipe=copy files=a service=p dest=/opt/p", 1)
+    lst.projects = {**world.projects, "plain": recipe}
+    holds.set(world.p, "vendor outage", "cli")
+    lst.on_connect(lst.client, None, None, types.SimpleNamespace(is_failure=False), None)
+    subs = [m for m in lst.client.sent if m[0] == "SUBSCRIBE"][0][1]
+    assert ("homelab/deploy/+/hold/set", 1) in subs and ("homelab/deploy/+/set", 1) in subs
+    assert [(t, p) for t, p, *_ in lst.client.sent if t.endswith("/hold/state")] == [
+        ("homelab/deploy/sample/hold/state", "ON")]
+    assert any(t == "homelab/deploy/plain/state" for t, *_ in lst.client.sent)
+
+
+def test_hold_state_is_republished_when_home_assistant_comes_online_and_on_reload(world, lst):
+    lst.on_message(lst.client, None, Msg("homeassistant/status", b"online"))
+    assert last_hold_state(lst) == ("OFF", 1, True)
+    holds.set(world.p, "vendor outage", "cli")
+    lst.client.is_connected = lambda: True
+    lst.reload()
+    assert last_hold_state(lst) == ("ON", 1, True)
+
+
+# ---------------------------------------------------------------- the outbox
+
+T1, T2 = "2026-12-03T10:00:00Z", "2026-12-03T11:30:00Z"
+EPOCH1 = 1_796_292_000.0                      # T1
+DAY = 86400.0
+
+
+def down(env):
+    raise ConnectionRefusedError("no broker")
+
+
+def outbox_path():
+    return f"{jobs.STATE_DIR}/outbox.json"
+
+
+def outbox():
+    try:
+        with open(outbox_path(), encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return []
+
+
+def at(monkeypatch, stamp):
+    monkeypatch.setattr(status, "utcnow", lambda: stamp)
+
+
+def event_msgs(w):
+    return [(t, json.loads(p)) for t, p, _q, r in w.client.sent if t.endswith("/event")]
+
+
+def test_an_event_that_fails_is_delivered_on_the_next_run_with_its_original_at(world, monkeypatch):
+    at(monkeypatch, T1)
+    e = ev("rollback_failed", sha=NEW, previous=OLD, step="restore", log=LOG)
+    assert notify.publish(ENV, [e], down, projects=world.projects) == 0
+    assert len(outbox()) == 1
+    at(monkeypatch, T2)
+    assert notify.publish(ENV, [], world.factory, projects=world.projects) == 1       # nothing new to say
+    [(t, body)] = event_msgs(world)
+    assert t == "homelab/deploy/sample/event" and body["at"] == T1 and body["kind"] == "rollback_failed"
+    assert body["priority"] == "high" and body["sha7"] == NEW[:7]
+    assert [r for _t, _p, _q, r in world.client.sent] == [False]                      # still unretained
+    assert [q for _t, _p, q, _r in world.client.sent] == [1]
+    assert outbox() == [] and not os.path.exists(outbox_path())
+
+
+def test_an_unacknowledged_publish_is_queued_too(world, monkeypatch):
+    at(monkeypatch, T1)
+    world.client = Recorder(delivered=False)
+    assert notify.publish(ENV, [ev("rolled_back", sha=NEW)], world.factory, projects=world.projects) == 0
+    assert [o["payload"]["kind"] for o in outbox()] == ["rolled_back"]
+
+
+def test_the_outbox_keeps_its_order_and_goes_before_new_events(world, monkeypatch):
+    for i, stamp in enumerate(("2026-12-03T10:00:00Z", "2026-12-03T10:05:00Z", "2026-12-03T10:10:00Z")):
+        at(monkeypatch, stamp)
+        notify.publish(ENV, [ev("stuck", reason=f"r{i}")], down, projects=world.projects)
+    at(monkeypatch, T2)
+    assert notify.publish(ENV, [ev("stuck", reason="fresh")], world.factory, projects=world.projects) == 4
+    assert [b["reason"] for _t, b in event_msgs(world)] == ["r0", "r1", "r2", "fresh"]
+    assert [b["at"] for _t, b in event_msgs(world)][:3] == ["2026-12-03T10:00:00Z", "2026-12-03T10:05:00Z",
+                                                            "2026-12-03T10:10:00Z"]
+    assert outbox() == []
+
+
+def test_a_second_failure_keeps_the_entry_once_with_its_original_time(world, monkeypatch):
+    at(monkeypatch, T1)
+    notify.publish(ENV, [ev("rolled_back", sha=NEW)], down, projects=world.projects)
+    first = outbox()
+    at(monkeypatch, T2)
+    assert notify.publish(ENV, [], down, projects=world.projects) == 0
+    assert outbox() == first and first[0]["payload"]["at"] == T1
+
+
+def test_only_what_is_delivered_leaves_the_outbox(world, monkeypatch):
+    at(monkeypatch, T1)
+    for reason in ("a", "b"):
+        notify.publish(ENV, [ev("stuck", reason=reason)], down, projects=world.projects)
+
+    class Picky(Recorder):
+        def publish(self, topic, payload, qos=0, retain=False):
+            info = super().publish(topic, payload, qos, retain)
+            ok = json.loads(payload).get("reason") != "b" if topic.endswith("/event") else True
+            return types.SimpleNamespace(wait_for_publish=lambda timeout=None: None, is_published=lambda: ok)
+
+    world.client = Picky()
+    assert notify.publish(ENV, [], world.factory, projects=world.projects) == 1
+    assert [o["payload"]["reason"] for o in outbox()] == ["b"]
+
+
+def test_the_outbox_is_capped_at_fifty_dropping_the_oldest(world, monkeypatch, caplog):
+    at(monkeypatch, T1)
+    with caplog.at_level(logging.WARNING, logger="hadeploy.notify"):
+        for i in range(52):
+            notify.publish(ENV, [ev("stuck", reason=f"r{i}")], down, projects=world.projects)
+    assert [o["payload"]["reason"] for o in outbox()] == [f"r{i}" for i in range(2, 52)]
+    drops = [r.getMessage() for r in caplog.records if "dropped" in r.getMessage()]
+    assert len(drops) == 2 and "50" in drops[0]
+    notify.publish(ENV, [], world.factory, projects=world.projects)
+    assert len(event_msgs(world)) == 50
+
+
+def test_entries_older_than_seven_days_are_dropped_and_logged(world, monkeypatch, caplog):
+    at(monkeypatch, "2026-11-25T10:00:00Z")                          # 8 days before EPOCH1
+    notify.publish(ENV, [ev("stuck", reason="old")], down, projects=world.projects)
+    at(monkeypatch, "2026-11-30T10:00:00Z")                          # 3 days before
+    notify.publish(ENV, [ev("stuck", reason="recent")], down, projects=world.projects)
+    with caplog.at_level(logging.WARNING, logger="hadeploy.notify"):
+        n = notify.publish(ENV, [], world.factory, projects=world.projects, now=lambda: EPOCH1)
+    assert n == 1 and [b["reason"] for _t, b in event_msgs(world)] == ["recent"]
+    assert any("older than 7 days" in r.getMessage() and "stuck" in r.getMessage() for r in caplog.records)
+    assert outbox() == []
+
+
+def test_an_old_entry_is_dropped_even_when_the_broker_stays_down(world, monkeypatch):
+    at(monkeypatch, "2026-11-25T10:00:00Z")
+    notify.publish(ENV, [ev("stuck", reason="old")], down, projects=world.projects)
+    notify.publish(ENV, [], down, projects=world.projects, now=lambda: EPOCH1)
+    assert outbox() == []
+
+
+def test_an_idle_run_with_an_empty_outbox_makes_no_connection(world):
+    assert notify.publish(ENV, [], world.factory, projects=world.projects) == 0
+    assert notify.publish(ENV, [ev("deployed", sha=NEW)], world.factory, projects=world.projects) == 0
+    assert world.factory_calls == []
+
+
+def test_the_outbox_file_holds_only_the_topic_and_the_listed_payload_keys(world, monkeypatch):
+    at(monkeypatch, T1)
+    e = ev("stuck", reason="github_unreachable", detail="token ghp_SECRETSECRET and hunter2-not-real",
+           secret="x")
+    notify.publish(ENV, [e, ev("rolled_back", sha=NEW, previous=OLD, step="verify", log=LOG)], down,
+                   projects=world.projects)
+    entries = outbox()
+    assert len(entries) == 2
+    for entry in entries:
+        assert set(entry) == {"topic", "payload"} and set(entry["payload"]) == set(notify.PAYLOAD_KEYS)
+        assert entry["topic"].endswith("/event")
+    raw = open(outbox_path(), encoding="utf-8").read()
+    assert "ghp_" not in raw and "hunter2" not in raw and "secret" not in raw
+    assert oct(os.stat(outbox_path()).st_mode & 0o777) == "0o640"
+
+
+def test_a_failed_retained_state_is_not_queued(world):
+    assert notify.publish(ENV, [], down, projects=world.projects, republish=["sample"]) == 0
+    assert outbox() == []
+
+
+def test_a_damaged_outbox_is_discarded_entry_by_entry(world, caplog):
+    os.makedirs(jobs.STATE_DIR, exist_ok=True)
+    good = {"topic": "homelab/deploy/sample/event",
+            "payload": notify.payload(ev("stuck", reason="x"), at=status.utcnow())}
+    junk = [good, "text", {"topic": "homelab/deploy/sample/set", "payload": good["payload"]},
+            {"topic": "t/event", "payload": {**good["payload"], "extra": "value"}},
+            {"topic": "t/event", "payload": {**good["payload"], "at": "yesterday"}}]
+    with open(outbox_path(), "w") as f:
+        json.dump(junk, f)
+    with caplog.at_level(logging.WARNING, logger="hadeploy.notify"):
+        assert notify.publish(ENV, [], world.factory, projects=world.projects) == 1
+    assert len(event_msgs(world)) == 1 and caplog.records
+    with open(outbox_path(), "w") as f:
+        f.write("{not json")
+    assert notify.publish(ENV, [], world.factory, projects=world.projects) == 0       # nothing, no raise
+
+
+def test_the_heartbeat_carries_mqtt_while_the_outbox_is_not_empty(world, monkeypatch):
+    at(monkeypatch, T1)
+    status.heartbeat(True, [])
+    notify.publish(ENV, [ev("stuck", reason="x")], down, projects=world.projects, heartbeat=True)
+    assert json.load(open(f"{status.STATUS_DIR}/heartbeat.json"))["problems"] == ["mqtt"]
+    status.heartbeat(True, [])                                       # the next run's own heartbeat
+    notify.publish(ENV, [], down, projects=world.projects, heartbeat=True)
+    assert json.load(open(f"{status.STATUS_DIR}/heartbeat.json"))["problems"] == ["mqtt"]
+    status.heartbeat(True, [])
+    notify.publish(ENV, [], world.factory, projects=world.projects, heartbeat=True)
+    hb = json.load(open(f"{status.STATUS_DIR}/heartbeat.json"))
+    assert hb["ok"] is True and hb["problems"] == []                 # delivered: nothing to flag
+
+
+def test_an_idle_poll_run_drains_the_outbox(cli_world, monkeypatch):
+    at(monkeypatch, T1)
+    notify.publish(ENV, [ev("rollback_failed", sha=NEW)], down, projects=cli_world.projects)
+    assert cli.main(["poll"]) == 0                                    # run_once returns no events
+    assert [b["kind"] for _t, b in event_msgs(cli_world)] == ["rollback_failed"]
+    assert event_msgs(cli_world)[0][1]["at"] == T1 and outbox() == []
+
+
+def test_a_poll_run_that_loses_the_broker_queues_its_events(cli_world, monkeypatch):
+    monkeypatch.setattr(notify, "_paho_client", down)
+    cli_world.events = [ev("rolled_back", sha=NEW, previous=OLD, step="verify")]
+    status.heartbeat(True, [])
+    assert cli.main(["poll"]) == 0
+    assert [o["payload"]["kind"] for o in outbox()] == ["rolled_back"]
+    monkeypatch.setattr(notify, "_paho_client", cli_world.factory)
+    cli_world.events = []
+    assert cli.main(["poll"]) == 0
+    assert [b["kind"] for _t, b in event_msgs(cli_world)] == ["rolled_back"] and outbox() == []

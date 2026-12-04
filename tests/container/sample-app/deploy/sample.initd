@@ -1,0 +1,10 @@
+#!/sbin/openrc-run
+description="Sample app for the ha-deploy container rehearsal"
+command=/usr/bin/python3
+command_args="/opt/sample/current/app.py"
+command_user="sample:sample"
+command_background=true
+pidfile=/run/sample.pid
+directory=/opt/sample/current
+output_log=/var/log/sample/sample.log
+error_log=/var/log/sample/sample.log

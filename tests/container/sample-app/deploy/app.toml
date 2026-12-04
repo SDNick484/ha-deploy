@@ -1,0 +1,10 @@
+schema = 1
+service_user = "sample"
+services = ["sample"]
+apk_packages = ["python3"]
+data_dirs = ["/var/lib/sample"]
+build = ["sh", "deploy/build.sh"]
+health_timeout_s = 10
+
+[init_scripts]
+sample = "deploy/sample.initd"

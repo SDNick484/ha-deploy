@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    # The end-to-end tests exercise the root helper, so they need root, and the target is Alpine.
+    container: python:${{ matrix.python-version }}-alpine
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - name: Install git and mosquitto (the end-to-end tests skip without mosquitto)
+        run: apk add --no-cache git mosquitto
+      - uses: actions/checkout@v4
+      - name: Install test dependencies
+        run: pip install --root-user-action=ignore pytest paho-mqtt==2.1.0
+      - name: Run the tests
+        run: python -m pytest tests -q
+      - name: Check the installer parses
+        run: sh -n install.sh
+
+  container:
+    name: container
+    # Runs on the runner itself, not in a `container:`, because it starts its own container.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Drive adopt, deploy, and a rolled-back deploy in Alpine
+        run: docker run --rm -v "$PWD":/src:ro alpine:3.24 sh /src/tests/container/run.sh

@@ -1,0 +1,526 @@
+"""Actions: status / pull / build / restart / deploy / rollback.
+
+Runs as the unprivileged `deploy` user. The only privileged steps go through
+doas, to exactly two commands per project (see rootctl.doas_rules):
+    doas -n /opt/ha-deploy/bin/ha-deploy-root promote <id>
+    doas -n /sbin/rc-service <service> restart
+"""
+from __future__ import annotations
+
+import collections
+import datetime as dt
+import errno
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+from . import LOG_DIR, RC_SERVICE, ROOT_HELPER, STATE_DIR, guard
+from .registry import Project
+
+LOG_TAIL = 20
+PUBLISH_INTERVAL = 2.0
+BUILD_LOCK_WAIT = 900      # seconds a job waits for another project's build
+HEALTH_WAIT = 45           # seconds to wait for the health URL after a restart
+CMD_TIMEOUT = 900
+DOAS = "/usr/bin/doas"
+
+
+class StepFailed(Exception):
+    pass
+
+
+class Busy(Exception):
+    pass
+
+
+def utcnow() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def project_dir(p: Project) -> str:
+    return os.path.join(STATE_DIR, p.id)
+
+
+def artifact_dir(p: Project) -> str:
+    return os.path.join(STATE_DIR, "artifacts", p.id)
+
+
+# ---------------------------------------------------------------- persistent state
+
+class StateStore:
+    """Per-project facts that must survive restarts (deploy-owned JSON)."""
+
+    def __init__(self, p: Project):
+        self.path = os.path.join(project_dir(p), "state.json")
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+
+    def load(self) -> dict:
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {}
+
+    def save(self, data: dict) -> None:
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, sort_keys=True)
+        os.replace(tmp, self.path)
+
+    def update(self, **kw) -> dict:
+        data = self.load()
+        data.update(kw)
+        self.save(data)
+        return data
+
+
+# ---------------------------------------------------------------- locks
+
+class FileLock:
+    def __init__(self, path: str):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.path, self.fd = path, None
+
+    def acquire(self, wait: float = 0) -> bool:
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o640)
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except OSError as e:
+                if e.errno not in (errno.EAGAIN, errno.EACCES):
+                    raise
+                if time.monotonic() >= deadline:
+                    os.close(self.fd)
+                    self.fd = None
+                    return False
+                time.sleep(1)
+
+    def release(self) -> None:
+        if self.fd is not None:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+            os.close(self.fd)
+            self.fd = None
+
+
+# ---------------------------------------------------------------- git
+
+def git_env(p: Project) -> dict:
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": STATE_DIR,
+           "GIT_TERMINAL_PROMPT": "0", "LANG": "C.UTF-8"}
+    if p.ssh_key:
+        env["GIT_SSH_COMMAND"] = (f"ssh -i {p.ssh_key} -o IdentitiesOnly=yes -o BatchMode=yes "
+                                  f"-o StrictHostKeyChecking=accept-new "
+                                  f"-o UserKnownHostsFile={STATE_DIR}/known_hosts")
+    return env
+
+
+def git(p: Project, *args: str, check: bool = True) -> str:
+    r = subprocess.run(["git", "-C", p.src, *args], env=git_env(p), capture_output=True,
+                       text=True, timeout=120)
+    if check and r.returncode != 0:
+        raise StepFailed(f"git {' '.join(args)}: {(r.stderr or r.stdout).strip()}")
+    return r.stdout.strip()
+
+
+def git_info(p: Project) -> dict:
+    """Cheap, local-only view of the checkout (no network)."""
+    info = {"branch": None, "sha": None, "remote_sha": None, "behind": None, "dirty": None}
+    if not os.path.isdir(os.path.join(p.src, ".git")):
+        info["error"] = f"no checkout at {p.src}"
+        return info
+    try:
+        info["branch"] = git(p, "rev-parse", "--abbrev-ref", "HEAD")
+        info["sha"] = git(p, "rev-parse", "HEAD")
+        info["remote_sha"] = git(p, "rev-parse", f"origin/{p.branch}", check=False) or None
+        if info["remote_sha"]:
+            info["behind"] = int(git(p, "rev-list", "--count", f"HEAD..origin/{p.branch}"))
+        info["dirty"] = bool(git(p, "status", "--porcelain", "--untracked-files=no"))
+    except StepFailed as e:
+        info["error"] = str(e)
+    return info
+
+
+# ---------------------------------------------------------------- the job
+
+class Job:
+    def __init__(self, p: Project, action: str, request_id: str, publish, rejected=None):
+        self.p, self.action, self.request_id = p, action, request_id
+        self.publish = publish
+        self.store = StateStore(p)
+        self.tail: collections.deque[str] = collections.deque(maxlen=LOG_TAIL)
+        self.started = utcnow()
+        self.t0 = time.monotonic()
+        self.status = "running"
+        self.error: str | None = None
+        self.extra: dict = {}
+        self.echo = False              # also print each log line (attended commands such as adopt)
+        self.adopt_sha: str | None = None
+        self._last_pub = 0.0
+        self._pub_lock = threading.Lock()
+        logdir = os.path.join(LOG_DIR, p.id)
+        os.makedirs(logdir, exist_ok=True)
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.logfile = os.path.join(logdir, f"{stamp}-{action}.log")
+        self._log = open(self.logfile, "a", encoding="utf-8", buffering=1)
+
+    # -- logging / publishing
+    def log(self, line: str) -> None:
+        line = line.rstrip()
+        self._log.write(f"{dt.datetime.now().strftime('%H:%M:%S')} {line}\n")
+        if self.echo:
+            print(line, flush=True)
+        self.tail.append(line[:300])
+        if time.monotonic() - self._last_pub >= PUBLISH_INTERVAL:
+            self.push()
+
+    def push(self) -> None:
+        with self._pub_lock:
+            self._last_pub = time.monotonic()
+            self.publish(self.p, self.state())
+
+    def state(self) -> dict:
+        persisted = self.store.load()
+        info = git_info(self.p)
+        finished = None if self.status == "running" else utcnow()
+        return {
+            "status": self.status, "action": self.action, "request_id": self.request_id,
+            "sha": info.get("sha"), "branch": info.get("branch"),
+            "remote_sha": info.get("remote_sha"), "behind": info.get("behind"),
+            "dirty": info.get("dirty"),
+            "deployed_sha": persisted.get("deployed_sha"), "prev_sha": persisted.get("prev_sha"),
+            "deployed_at": persisted.get("deployed_at"),
+            "started": self.started, "finished": finished,
+            "duration_s": round(time.monotonic() - self.t0, 1),
+            "error": self.error, "rejected": None,
+            "log": list(self.tail), "logfile": self.logfile, **self.extra,
+        }
+
+    # -- commands
+    def run(self, argv: list[str], cwd: str | None = None, env: dict | None = None,
+            timeout: int = CMD_TIMEOUT) -> list[str]:
+        """Run argv, logging its output (stderr included); the output lines when it exits 0."""
+        self.log("$ " + " ".join(argv))
+        proc = subprocess.Popen(argv, cwd=cwd, env=env or git_env(self.p), stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, errors="replace")
+        deadline = time.monotonic() + timeout
+        assert proc.stdout is not None
+        lines = []
+        for line in proc.stdout:
+            self.log("  " + line)
+            lines.append(line.rstrip("\n"))
+            if time.monotonic() > deadline:
+                proc.kill()
+                raise StepFailed(f"{argv[0]} timed out after {timeout}s")
+        rc = proc.wait()
+        if rc != 0:
+            raise StepFailed(f"{os.path.basename(argv[0])} exited {rc}")
+        return lines
+
+    def git(self, *args: str) -> None:
+        self.run(["git", "-C", self.p.src, *args])
+
+    # -- entry point
+    def execute(self) -> dict:
+        plock = FileLock(os.path.join(project_dir(self.p), "lock"))
+        if not plock.acquire():
+            self._log.close()
+            raise Busy(f"{self.p.id} already has a job running")
+        blk = None
+        try:
+            self.log(f"== {self.action} {self.p.id} (request {self.request_id})")
+            self.push()
+            if self.action != "status":
+                blk = FileLock(os.path.join(STATE_DIR, "build.lock"))
+                if not blk.acquire(wait=0):
+                    self.log("waiting for another project's job to finish…")
+                    self.push()
+                    if not blk.acquire(wait=BUILD_LOCK_WAIT):
+                        raise StepFailed("timed out waiting for the global job lock")
+            getattr(self, f"do_{self.action}")()
+            self.status = "succeeded"
+            self.log(f"== {self.action} succeeded")
+        except StepFailed as e:
+            self.status, self.error = "failed", str(e)
+            self.log(f"== {self.action} FAILED: {e}")
+        except Exception as e:  # noqa: BLE001 - never leave a job "running"
+            self.status, self.error = "failed", f"internal error: {e!r}"
+            self.log(f"== {self.action} FAILED (internal): {e!r}")
+        finally:
+            if blk:
+                blk.release()
+            final = self.state()
+            self.store.update(last={k: final[k] for k in (
+                "status", "action", "request_id", "started", "finished", "duration_s",
+                "error", "log", "logfile")})
+            self.publish(self.p, final)
+            self._log.close()
+            plock.release()
+        return final
+
+    # ------------------------------------------------------------ steps
+    def fetch(self) -> None:
+        self.git("fetch", "--prune", "origin", f"+refs/heads/{self.p.branch}:refs/remotes/origin/{self.p.branch}")
+
+    def require_clean(self) -> None:
+        if git(self.p, "status", "--porcelain", "--untracked-files=no"):
+            raise StepFailed(f"{self.p.src} has local changes; refusing to touch it")
+
+    def require_branch(self) -> None:
+        cur = git(self.p, "rev-parse", "--abbrev-ref", "HEAD")
+        if cur != self.p.branch:
+            raise StepFailed(f"checkout is on {cur!r}, expected {self.p.branch!r}")
+
+    def check_guard(self, old: str | None, new: str) -> None:
+        if not old:
+            raise StepFailed("no deployed baseline recorded; run `ha-deploy baseline "
+                             f"{self.p.id}` once (see README)")
+        if old == new:
+            return
+        changed = git(self.p, "diff", "--name-only", old, new).splitlines()
+
+        def reader(rev):
+            def read(path):
+                r = subprocess.run(["git", "-C", self.p.src, "show", f"{rev}:{path}"],
+                                   env=git_env(self.p), capture_output=True, text=True)
+                return r.stdout if r.returncode == 0 else None
+            return read
+        reasons = guard.check(self.p.recipe, changed, reader(old), reader(new), self.p.guard)
+        gaps: list[str] = []
+        if self.p.recipe in ("copy", "node"):
+            # Only files= is archived, so a shippable top-level entry the registry doesn't
+            # list is left behind: new ones deploy a broken app, changed ones deploy silently
+            # without the change. noship= opts an entry out. An entry that no longer exists
+            # at `new` is skipped: it can't be listed (git archive fails on a missing path).
+            tops = lambda rev: set(git(self.p, "ls-tree", "--name-only", rev).splitlines())  # noqa: E731
+            old_tops, new_tops = tops(old), tops(new)
+            added = new_tops - old_tops
+            touched = {guard.top_level(c) for c in changed} & new_tops
+            gaps += [f"{name}: new top-level entry not in files= for {self.p.id}"
+                     for name in guard.unshipped(added, self.p.files, self.p.noship)]
+            gaps += [f"{name}: changed but not in files= for {self.p.id}; add it to the registry"
+                     for name in guard.unshipped(touched - added, self.p.files, self.p.noship)]
+        if reasons or gaps:
+            for r in reasons + gaps:
+                self.log(f"  guard: {r}")
+            if reasons:
+                raise StepFailed(f"{old[:7]}..{new[:7]} changes installer/dependency files; "
+                                 "run the repo's installer by hand once, then `ha-deploy baseline "
+                                 f"{self.p.id}` (first: {reasons[0]})")
+            raise StepFailed(f"{old[:7]}..{new[:7]} touches files the registry doesn't ship "
+                             f"(first: {gaps[0]}); fix files= in projects.conf, run "
+                             "`rc-service ha-deploy reload`, then retry")
+
+    def health(self) -> None:
+        url = self.p.health
+        if not url:
+            self.log("no health URL registered; skipping check")
+            return
+        deadline, last = time.monotonic() + HEALTH_WAIT, "no answer"
+        while time.monotonic() < deadline:
+            code = probe(url)
+            if code is not None and healthy(url, code):
+                self.log(f"health {url} -> {code}")
+                self.extra["health"] = code
+                return
+            last = str(code) if code is not None else "no answer"
+            time.sleep(2)
+        self.extra["health"] = last
+        raise StepFailed(f"health check {url} failed ({last})")
+
+    def services_status(self) -> dict:
+        out = {}
+        for s in self.p.services:
+            # via doas: several apps' /etc/conf.d files are root:<app> 0640, so a plain
+            # `rc-service <svc> status` as deploy fails with "Permission denied"
+            r = subprocess.run([DOAS, "-n", RC_SERVICE, s, "status"], capture_output=True, text=True)
+            out[s] = (r.stdout or r.stderr).strip().split(":")[-1].strip() or f"rc {r.returncode}"
+        return out
+
+    # ------------------------------------------------------------ actions
+    def do_status(self) -> None:
+        try:
+            self.fetch()
+        except StepFailed as e:
+            self.log(f"fetch failed: {e}")   # status still reports local facts
+        self.extra["services"] = self.services_status()
+        for s, st in self.extra["services"].items():
+            self.log(f"service {s}: {st}")
+        if self.p.health:
+            code = probe(self.p.health)
+            self.extra["health"] = code if code is not None else "no answer"
+            self.log(f"health {self.p.health} -> {self.extra['health']}")
+        info = git_info(self.p)
+        self.log(f"HEAD {str(info.get('sha'))[:7]} on {info.get('branch')}, "
+                 f"{info.get('behind')} behind origin/{self.p.branch}, dirty={info.get('dirty')}")
+
+    def do_pull(self) -> None:
+        self.require_branch()
+        self.require_clean()
+        self.fetch()
+        self.git("merge", "--ff-only", f"origin/{self.p.branch}")
+
+    def do_build(self) -> None:
+        if self.p.mode == "release":
+            from . import release
+            self.fetch()
+            release.build_only(self, git(self.p, "rev-parse", f"origin/{self.p.branch}"))
+            return
+        self.require_clean()
+        head = git(self.p, "rev-parse", "HEAD")
+        self.check_guard(self.store.load().get("deployed_sha"), head)
+        self.build_artifact(head)
+
+    def do_restart(self) -> None:
+        for s in self.p.services:
+            self.run([DOAS, "-n", RC_SERVICE, s, "restart"])
+        self.health()
+
+    def do_deploy(self) -> None:
+        if self.p.mode == "release":
+            self._release_outcome(self._release_deploy(), "DEPLOYED")
+            return
+        self.do_pull()
+        head = git(self.p, "rev-parse", "HEAD")
+        persisted = self.store.load()
+        self.check_guard(persisted.get("deployed_sha"), head)
+        self.build_artifact(head)
+        self.promote()
+        self.do_restart()
+        old = persisted.get("deployed_sha")
+        self.store.update(deployed_sha=head, deployed_at=utcnow(),
+                          prev_sha=old if old != head else persisted.get("prev_sha"),
+                          rolled_back_from=None)
+
+    def do_rollback(self) -> None:
+        if self.p.mode == "release":
+            from . import release
+            self._release_outcome(release.manual_rollback(self), "ROLLED_BACK")
+            return
+        persisted = self.store.load()
+        target, current = persisted.get("prev_sha"), persisted.get("deployed_sha")
+        if not target:
+            raise StepFailed("no previous deploy recorded to roll back to")
+        self.require_branch()
+        self.require_clean()
+        self.check_guard(current, target)
+        self.log(f"rolling back {str(current)[:7]} -> {target[:7]}")
+        self.git("reset", "--hard", target)
+        self.build_artifact(target)
+        self.promote()
+        self.do_restart()
+        self.store.update(deployed_sha=target, deployed_at=utcnow(), prev_sha=None,
+                          rolled_back_from=current)
+
+    def do_adopt(self) -> None:
+        """Release mode only; reached from `ha-deploy adopt`, never from Home Assistant."""
+        from . import release
+        release.adopt(self, self.adopt_sha)
+
+    # ------------------------------------------------------------ release mode
+    def _release_deploy(self):
+        """Deploy the head of origin/<branch> (the button and `run <id> deploy`)."""
+        from . import release
+        self.fetch()
+        head = git(self.p, "rev-parse", f"origin/{self.p.branch}")
+        return release.deploy(self, head)
+
+    def _release_outcome(self, outcome, wanted: str) -> None:
+        self.extra["outcome"] = outcome.value
+        if outcome.name != wanted:
+            raise StepFailed(f"{self.action} ended {outcome.value.replace('_', ' ')}; "
+                             f"see {self.logfile}")
+
+    # ------------------------------------------------------------ build + promote
+    def build_artifact(self, sha: str) -> None:
+        out = artifact_dir(self.p)
+        shutil.rmtree(out, ignore_errors=True)
+        os.makedirs(out, mode=0o750)
+        recipe = self.p.recipe
+        if recipe in ("copy", "node"):
+            if recipe == "node":
+                self.run(["npm", "ci", "--omit=dev", "--no-audit", "--no-fund"], cwd=self.p.src,
+                         env={**git_env(self.p), "npm_config_cache": f"{STATE_DIR}/.npm"})
+            if self.p.test:
+                self.run(list(self.p.test), cwd=self.p.src)
+            tar = os.path.join(out, "artifact.tar")
+            self.run(["git", "-C", self.p.src, "archive", "--format=tar", "-o", tar, sha,
+                      "--", *self.p.files])
+            if recipe == "node" and "node_modules" not in self.p.files:
+                nm = os.path.join(self.p.src, "node_modules")
+                if not os.path.isdir(nm):
+                    raise StepFailed("npm ci produced no node_modules")
+                with tarfile.open(tar, "a") as t:
+                    t.add(nm, arcname="node_modules", filter=_reset_owner)
+                self.log("added node_modules to the artifact")
+        elif recipe == "wheel":
+            with tempfile.TemporaryDirectory(dir=STATE_DIR) as tmp:
+                src = os.path.join(tmp, "src")
+                os.makedirs(src)
+                self.run(["sh", "-c", 'git -C "$1" archive "$2" | tar -x -C "$3"', "sh",
+                          self.p.src, sha, src])
+                if self.p.test:
+                    self.run(list(self.p.test), cwd=src)
+                self.run(["python3", "-m", "pip", "wheel", "--no-deps", "--no-cache-dir",
+                          "-w", out, src], env={**git_env(self.p), "PIP_DISABLE_PIP_VERSION_CHECK": "1"})
+            wheels = [f for f in os.listdir(out) if f.endswith(".whl")]
+            if len(wheels) != 1:
+                raise StepFailed(f"expected one wheel, got {wheels}")
+        manifest = {"id": self.p.id, "recipe": recipe, "sha": sha, "built": utcnow()}
+        with open(os.path.join(out, "manifest.json"), "w", encoding="utf-8") as f:
+            json.dump(manifest, f)
+        self.log(f"built {recipe} artifact for {sha[:7]}")
+
+    def promote(self) -> None:
+        self.run([DOAS, "-n", ROOT_HELPER, "promote", self.p.id])
+
+
+def _reset_owner(ti: tarfile.TarInfo) -> tarfile.TarInfo:
+    ti.uid = ti.gid = 0
+    ti.uname = ti.gname = "root"
+    return ti
+
+
+def probe(url: str, timeout: float = 5) -> int | None:
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=timeout) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+
+
+def healthy(url: str, code: int) -> bool:
+    """Same rule as /etc/periodic/15min/app-health: /healthz must be 200;
+    any other URL counts as up on 200/401/403 (a login wall still means running)."""
+    if url.rstrip("/").endswith("/healthz"):
+        return code == 200
+    return code in (200, 401, 403)
+
+
+def snapshot(p: Project) -> dict:
+    """State to publish at listener start-up, before any job has run."""
+    persisted = StateStore(p).load()
+    last = persisted.get("last") or {}
+    info = git_info(p)
+    return {
+        "status": last.get("status", "idle") if last.get("status") != "running" else "failed",
+        "action": last.get("action"), "request_id": last.get("request_id"),
+        "sha": info.get("sha"), "branch": info.get("branch"),
+        "remote_sha": info.get("remote_sha"), "behind": info.get("behind"), "dirty": info.get("dirty"),
+        "deployed_sha": persisted.get("deployed_sha"), "prev_sha": persisted.get("prev_sha"),
+        "deployed_at": persisted.get("deployed_at"),
+        "started": last.get("started"), "finished": last.get("finished") or persisted.get("deployed_at"),
+        "duration_s": last.get("duration_s"), "error": last.get("error") or info.get("error"),
+        "rejected": None, "log": last.get("log", []), "logfile": last.get("logfile"),
+    }

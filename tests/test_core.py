@@ -1,0 +1,693 @@
+import json
+import os
+import subprocess
+import tarfile
+import time
+import types
+
+import pytest
+
+from hadeploy import cli, discovery, guard, jobs, registry, rootctl
+from hadeploy.validate import Command, HoldCommand, Rejection, is_hold_topic, validate, validate_hold
+
+EXAMPLE = os.path.join(os.path.dirname(__file__), "..", "conf", "projects.conf.example")
+
+
+@pytest.fixture
+def projects():
+    with open(EXAMPLE, encoding="utf-8") as f:
+        return registry.parse(f.read())
+
+
+# ---------------------------------------------------------------- registry
+
+def test_example_registry_parses(projects):
+    assert len(projects) == 14
+    p = projects["dinner-log"]
+    assert p.oid == "dinner_log" and p.services == ("dinner-log",) and p.files == ("app.py", "templates", "static")
+    assert projects["mcp-harmony"].venv == "/opt/mcp-server-harmony/venv"
+    assert projects["wishlist"].ssh_key == "/etc/ha-deploy/keys/family-wishlist"
+
+
+def test_example_registry_steam_projects(projects):
+    # backlog-triage ships three modules the registry used to forget
+    assert {"backlog_query.py", "ask.py", "access_jwt.py"} <= set(projects["backlog-triage"].files)
+    assert projects["wishlist-deals"].health == "http://127.0.0.1:8485/healthz"
+    m = projects["mcp-steam-backlog"]          # live, so no longer commented out
+    assert m.recipe == "wheel" and m.health == "http://192.0.2.10:8486/healthz"
+
+
+def test_example_registry_files_and_noship_are_consistent(projects):
+    for p in projects.values():
+        assert len(set(p.files)) == len(p.files), p.id
+        assert not set(p.files) & set(p.noship), p.id
+
+
+def test_registry_noship_parses():
+    p = registry.parse('x name=X recipe=copy src=/srv/apps/x dest=/opt/x service=x '
+                       'files="a.py" noship="b.py c.py"')["x"]
+    assert p.noship == ("b.py", "c.py") and p.files == ("a.py",)
+    q = registry.parse("x name=X recipe=copy src=/srv/apps/x dest=/opt/x service=x files=a.py")["x"]
+    assert q.noship == ()
+
+
+@pytest.mark.parametrize("line,msg", [
+    ("x name=X recipe=copy src=/etc/x dest=/opt/x service=x files=a", "src=/etc/x"),
+    ("x name=X recipe=copy src=/srv/apps/x dest=/opt/../etc service=x files=a", "normalised"),
+    ("x name=X recipe=copy src=/srv/apps/x dest=/opt/x/y service=x files=a", "/opt/<name>"),
+    ("x name=X recipe=copy src=/srv/apps/x dest=/opt/x service=x", "needs files"),
+    ("x name=X recipe=copy src=/srv/apps/x dest=/opt/x service='x y' files=a", "bad service"),
+    ("x name=X recipe=copy src=/srv/apps/x dest=/opt/x service=x files=../a", "top-level"),
+    ("x name=X recipe=shell src=/srv/apps/x dest=/opt/x service=x", "recipe must"),
+    ("x name=X recipe=wheel src=/srv/apps/x dest=/opt/x service=x venv=/usr/lib", "venv="),
+    ("x name=X recipe=wheel src=/srv/apps/x dest=/opt/x service=x ssh_key=/root/.ssh/id_rsa", "ssh_key"),
+    ("X! name=X", "bad project id"),
+    ("x name=X recipe=wheel src=/srv/apps/x dest=/opt/x service=x evil=1", "unknown key"),
+    ("x name=X recipe=copy src=/srv/apps/x dest=/opt/x service=x files=a noship=../b", "noship entries"),
+    ("x name=X recipe=copy src=/srv/apps/x dest=/opt/x service=x files=a.py noship=a.py", "both files= and noship="),
+])
+def test_registry_rejects(line, msg):
+    with pytest.raises(registry.RegistryError, match=msg):
+        registry.parse(line)
+
+
+def test_registry_duplicate_dest():
+    text = ("a name=A recipe=wheel src=/srv/apps/a dest=/opt/a service=a\n"
+            "b name=B recipe=wheel src=/srv/apps/b dest=/opt/a service=b\n")
+    with pytest.raises(registry.RegistryError, match="already used"):
+        registry.parse(text)
+
+
+# ---------------------------------------------------------------- registry: release mode
+
+REL = ('sample name="Sample" mode=release repo=example/app src=/srv/apps/app dest=/opt/sample '
+       'service=sample user=sample health=http://127.0.0.1:8900/healthz checks="test (3.12),container"')
+
+
+def test_release_mode_parses():
+    p = registry.parse_line(REL, 1)
+    assert (p.mode, p.repo, p.user) == ("release", "example/app", "sample")
+    assert p.data == ("/var/lib/sample",) and p.checks == ("test (3.12)", "container")
+    assert p.services == ("sample",) and p.dest == "/opt/sample" and p.health == "http://127.0.0.1:8900/healthz"
+
+
+def test_release_mode_optional_keys():
+    p = registry.parse_line(REL.replace(' checks="test (3.12),container"', "")
+                            + " data=/var/lib/sample,/var/lib/sample-extra", 1)
+    assert p.checks == () and p.data == ("/var/lib/sample", "/var/lib/sample-extra")
+    q = registry.parse_line(REL.replace("dest=/opt/sample", "dest=/opt/other"), 1)
+    assert q.data == ("/var/lib/other",)          # the default follows the basename of dest
+
+
+@pytest.mark.parametrize("edit, msg", [
+    (("repo=example/app", ""), "missing repo"),
+    (("repo=example/app", "repo=example"), "repo"),
+    (("repo=example/app", "repo=a/b/c"), "repo"),
+    (("repo=example/app", "repo=-x/y;z"), "repo"),
+    (("user=sample", ""), "missing user"),
+    (("user=sample", "user=root"), "user"),
+    (("user=sample", "user=deploy"), "user"),
+    (("user=sample", "user=Bad"), "user"),
+    (("mode=release", "mode=release recipe=copy"), "recipe"),
+    (("mode=release", "mode=release files=app.py"), "files"),
+    (("mode=release", "mode=release venv=/opt/sample/venv"), "venv"),
+    (("mode=release", "mode=release db_dir=/var/lib/sample"), "db_dir"),
+    (("mode=release", "mode=bogus"), "mode"),
+    (("health=http://127.0.0.1:8900/healthz", ""), "missing health"),
+    (("dest=/opt/sample", "dest=/opt/sample data=/etc/x"), "/var/lib/"),
+    (("dest=/opt/sample", "dest=/opt/sample data=/var/lib/../etc"), "normalised"),
+    (("dest=/opt/sample", "dest=/opt/sample data=var/lib/x"), "absolute"),
+])
+def test_release_mode_rejects(edit, msg):
+    with pytest.raises(registry.RegistryError, match=msg):
+        registry.parse_line(REL.replace(*edit), 1)
+
+
+@pytest.mark.parametrize("extra", ["repo=example/app", "user=sample", "data=/var/lib/x", 'checks="a,b"'])
+def test_release_keys_are_refused_in_recipe_mode(extra):
+    line = f"x name=X recipe=copy src=/srv/apps/x dest=/opt/x service=x files=a.py {extra}"
+    with pytest.raises(registry.RegistryError, match=extra.split("=")[0]):
+        registry.parse_line(line, 1)
+
+
+def test_recipe_is_required_unless_release():
+    with pytest.raises(registry.RegistryError, match="missing recipe"):
+        registry.parse_line("x name=X src=/srv/apps/x dest=/opt/x service=x files=a.py", 1)
+    with pytest.raises(registry.RegistryError, match="mode must be"):
+        registry.parse_line("x name=X mode=bogus recipe=copy src=/srv/apps/x dest=/opt/x service=x files=a", 1)
+
+
+def test_recipe_lines_are_unchanged(projects):
+    for p in projects.values():
+        assert p.mode == "recipe" and p.recipe in registry.RECIPES, p.id
+        assert (p.repo, p.user, p.data, p.checks) == (None, None, (), ()), p.id
+    explicit = registry.parse_line("x name=X mode=recipe recipe=copy src=/srv/apps/x dest=/opt/x service=x files=a.py", 1)
+    assert explicit.mode == "recipe"
+
+
+def test_example_release_line_parses_when_uncommented():
+    with open(EXAMPLE, encoding="utf-8") as f:
+        lines = [l[1:] for l in f.read().splitlines() if l.startswith("#sample ")]
+    assert len(lines) == 1
+    p = registry.parse_line(lines[0], 1)
+    assert p.mode == "release" and p.repo and p.user and p.health
+
+
+# ---------------------------------------------------------------- validation
+
+def _msg(action="deploy", age=0.0, **extra):
+    d = {"action": action, "request_id": "ha-1-123456", "ts": time.time() - age}
+    d.update(extra)
+    return json.dumps(d).encode()
+
+
+def test_valid_command(projects):
+    r = validate("homelab/deploy/cookbooks/set", _msg(), False, projects, time.time())
+    assert isinstance(r, Command) and r.project == "cookbooks" and r.action == "deploy"
+
+
+@pytest.mark.parametrize("topic,payload,retain,reason", [
+    ("homelab/deploy/nope/set", _msg(), False, "unknown project"),
+    ("homelab/deploy/cookbooks/set", _msg(), True, "retained"),
+    ("homelab/deploy/cookbooks/set", _msg(age=31), False, "stale"),
+    ("homelab/deploy/cookbooks/set", _msg(age=-60), False, "future"),
+    ("homelab/deploy/cookbooks/set", _msg(action="rm -rf"), False, "unknown action"),
+    ("homelab/deploy/cookbooks/set", b"not json", False, "malformed"),
+    ("homelab/deploy/cookbooks/set", b"[1,2]", False, "not a JSON object"),
+    ("homelab/deploy/cookbooks/set", json.dumps({"action": "pull", "ts": time.time()}).encode(), False, "request_id"),
+    ("homelab/deploy/cookbooks/set", json.dumps({"action": "pull", "request_id": "x", "ts": True}).encode(), False, "ts"),
+    ("homelab/deploy/cookbooks/set", _msg(request_id="a b;c"), False, "request_id"),
+    ("homelab/deploy/cookbooks/set", b"{" + b" " * 2000 + b"}", False, "too large"),
+    ("homelab/deploy/a/b/set", _msg(), False, "unexpected topic"),
+])
+def test_rejections(projects, topic, payload, retain, reason):
+    r = validate(topic, payload, retain, projects, time.time())
+    assert isinstance(r, Rejection) and reason in r.reason
+
+
+def test_retained_unknown_project_has_no_project(projects):
+    r = validate("homelab/deploy/nope/set", _msg(), True, projects, time.time())
+    assert isinstance(r, Rejection) and r.project is None
+
+
+@pytest.mark.parametrize("payload, on", [(b"ON", True), (b"OFF", False)])
+def test_hold_command_validation_accepts_on_and_off(payload, on):
+    projects = {"sample": _release_project()}
+    r = validate_hold("homelab/deploy/sample/hold/set", payload, False, projects)
+    assert r == HoldCommand("sample", on)
+
+
+@pytest.mark.parametrize("topic, payload, retain, project, reason", [
+    ("homelab/deploy/sample/hold/set", b"ON", True, "sample", "retained"),
+    ("homelab/deploy/sample/hold/set", b"OFF", True, "sample", "retained"),
+    ("homelab/deploy/sample/hold/set", b"on", False, "sample", "ON or OFF"),
+    ("homelab/deploy/sample/hold/set", b"true", False, "sample", "ON or OFF"),
+    ("homelab/deploy/sample/hold/set", b"ON ", False, "sample", "ON or OFF"),
+    ("homelab/deploy/sample/hold/set", b"", False, "sample", "ON or OFF"),
+    ("homelab/deploy/sample/hold/set", b'{"action":"deploy"}', False, "sample", "ON or OFF"),
+    ("homelab/deploy/sample/hold/set", b"ON" * 600, False, "sample", "too large"),
+    ("homelab/deploy/ghost/hold/set", b"ON", False, None, "unknown project"),
+    ("homelab/deploy/ghost/hold/set", b"ON", True, None, "retained"),
+    ("homelab/deploy/plain/hold/set", b"ON", False, "plain", "release-mode"),
+    ("homelab/deploy/sample/hold/state", b"ON", False, None, "unexpected topic"),
+    ("homelab/deploy/sample/set", b"ON", False, None, "unexpected topic"),
+    ("homelab/deploy/a/b/hold/set", b"ON", False, None, "unexpected topic"),
+    ("homelab/deploy//hold/set", b"ON", False, None, "unexpected topic"),
+    ("other/sample/hold/set", b"ON", False, None, "unexpected topic"),
+])
+def test_hold_command_validation(topic, payload, retain, project, reason):
+    projects = {"sample": _release_project(),
+                "plain": registry.parse_line("plain name=Plain src=/srv/apps/p recipe=copy files=a "
+                                             "service=p dest=/opt/p", 1)}
+    r = validate_hold(topic, payload, retain, projects)
+    assert isinstance(r, Rejection) and reason in r.reason and r.project == project
+
+
+def test_hold_topics_are_not_commands_and_commands_are_not_hold_topics():
+    projects = {"sample": _release_project()}
+    r = validate("homelab/deploy/sample/hold/set", _msg(), False, projects, time.time())
+    assert isinstance(r, Rejection) and "unexpected topic" in r.reason
+    assert is_hold_topic("homelab/deploy/sample/hold/set", "homelab/deploy") is True
+    assert is_hold_topic("homelab/deploy/sample/set", "homelab/deploy") is False
+
+
+# ---------------------------------------------------------------- guard
+
+def _none(_):
+    return None
+
+
+def test_guard_code_only_change_passes():
+    assert guard.check("copy", ["app.py", "static/x.css", "tests/t.py"], _none, _none) == []
+
+
+def test_guard_flags_installer_and_requirements():
+    r = guard.check("copy", ["installer/build.sh", "requirements.txt", "requirements-dev.txt", "ops/app-health"],
+                    _none, _none)
+    assert len(r) == 3 and not any("requirements-dev" in x for x in r)
+
+
+def test_guard_pyproject_version_bump_ok_dependency_change_blocked():
+    old = '[project]\nname="x"\nversion="1"\ndependencies=["a"]\n'
+    bump = '[project]\nname="x"\nversion="2"\ndependencies=["a"]\n'
+    dep = '[project]\nname="x"\nversion="2"\ndependencies=["a","b"]\n'
+    assert guard.check("wheel", ["pyproject.toml"], lambda _: old, lambda _: bump) == []
+    assert guard.check("wheel", ["pyproject.toml"], lambda _: old, lambda _: dep)
+
+
+def test_guard_node_lockfile_ok_engines_blocked():
+    a = json.dumps({"dependencies": {"x": "1"}, "engines": {"node": ">=22"}})
+    b = json.dumps({"dependencies": {"x": "2"}, "engines": {"node": ">=22"}})
+    c = json.dumps({"dependencies": {"x": "2"}, "engines": {"node": ">=24"}})
+    assert guard.check("node", ["package-lock.json", "package.json"], lambda _: a, lambda _: b) == []
+    assert guard.check("node", ["package.json"], lambda _: a, lambda _: c)
+    assert guard.check("copy", ["package-lock.json"], lambda _: a, lambda _: b)
+
+
+def test_guard_extra_paths():
+    assert guard.check("copy", ["schema/1.sql"], _none, _none, extra=("schema/",))
+
+
+# ---------------------------------------------------------------- guard: registry coverage
+
+@pytest.mark.parametrize("name", ["app.py", "x.js", "y.mjs", "page.html", "run-export.sh",
+                                  "templates", "static", "src", "public"])
+def test_is_shippable(name):
+    assert guard.is_shippable(name)
+
+
+@pytest.mark.parametrize("name", ["tests", "docs", ".github", "README.md", "README", "LICENSE",
+                                  "LICENSE.txt", "readme.html", "notes.txt", "requirements.txt",
+                                  ".env.example", "ops", "scripts", "seed.json"])
+def test_is_not_shippable(name):
+    assert not guard.is_shippable(name)
+
+
+def test_unshipped_respects_files_and_noship():
+    names = ["app.py", "ask.py", "run-export.sh", "tests", "README.md", "static", "notes.txt"]
+    assert guard.unshipped(names, files=("app.py",)) == ["ask.py", "run-export.sh", "static"]
+    assert guard.unshipped(names, files=("app.py", "static"), noship=("run-export.sh",)) == ["ask.py"]
+    assert guard.unshipped(["tests", "README.md"], files=()) == []
+
+
+def _repo(tmp_path, name="repo"):
+    path = tmp_path / name
+    path.mkdir()
+    sh = lambda *a: subprocess.run(a, cwd=path, check=True, capture_output=True, text=True).stdout.strip()  # noqa: E731
+    sh("git", "init", "-q", "-b", "main")
+
+    def commit(files, msg="c", delete=()):
+        for rel, text in files.items():
+            f = path / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text)
+        for rel in delete:
+            (path / rel).unlink()
+        sh("git", "add", "-A")
+        sh("git", "-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", msg)
+        return sh("git", "rev-parse", "HEAD")
+    return path, commit
+
+
+def _steam_project(path, *, recipe="copy", files=("steam_backlog_export.py", "backlog_server.py",
+                                                  "run-export.sh", "backlog.html"), noship=()):
+    return registry.Project(id="backlog-triage", name="Backlog Triage", src=str(path), recipe=recipe,
+                            services=("backlog-triage",), dest="/opt/steam-backlog-triage",
+                            files=tuple(files), noship=tuple(noship))
+
+
+# the repo from the bug report: shipped modules the registry forgot
+STEAM_V1 = {
+    "steam_backlog_export.py": "1\n", "backlog_server.py": "1\n", "backlog.html": "1\n",
+    "run-export.sh": "1\n", "backlog_query.py": "1\n", "ask.py": "1\n", "access_jwt.py": "1\n",
+    "README.md": "1\n", "LICENSE": "1\n", "tests/test_x.py": "1\n", "docs/a.md": "1\n",
+    ".github/ci.yml": "1\n", "notes.txt": "1\n",
+}
+
+
+def _check(monkeypatch, tmp_path, p, old, new):
+    """Run the real Job.check_guard against a real git checkout."""
+    monkeypatch.setattr(jobs, "STATE_DIR", str(tmp_path))
+    logged = []
+    stub = types.SimpleNamespace(p=p, log=logged.append)
+    jobs.Job.check_guard(stub, old, new)
+    return logged
+
+
+@pytest.mark.parametrize("recipe", ["copy", "node"])
+def test_guard_fails_on_changed_module_missing_from_files(monkeypatch, tmp_path, recipe):
+    repo, commit = _repo(tmp_path)
+    c1 = commit(STEAM_V1)
+    c2 = commit({"backlog_query.py": "2\n"})
+    p = _steam_project(repo, recipe=recipe)
+    with pytest.raises(jobs.StepFailed) as e:
+        _check(monkeypatch, tmp_path, p, c1, c2)
+    assert "backlog_query.py: changed but not in files= for backlog-triage; add it to the registry" in str(e.value)
+    # the advice must not send him to the repo's installer: that is not the fix here
+    assert "installer" not in str(e.value) and "reload" in str(e.value)
+
+
+def test_guard_reports_every_forgotten_module_in_the_log(monkeypatch, tmp_path):
+    repo, commit = _repo(tmp_path)
+    c1 = commit(STEAM_V1)
+    c2 = commit({"backlog_query.py": "2\n", "ask.py": "2\n", "access_jwt.py": "2\n", "backlog_server.py": "2\n"})
+    logged = []
+    monkeypatch.setattr(jobs, "STATE_DIR", str(tmp_path))
+    stub = types.SimpleNamespace(p=_steam_project(repo), log=logged.append)
+    with pytest.raises(jobs.StepFailed):
+        jobs.Job.check_guard(stub, c1, c2)
+    assert sorted(l.split(":")[1].strip() for l in logged) == ["access_jwt.py", "ask.py", "backlog_query.py"]
+
+
+def test_guard_passes_when_changed_module_is_listed(monkeypatch, tmp_path):
+    repo, commit = _repo(tmp_path)
+    c1 = commit(STEAM_V1)
+    c2 = commit({"backlog_query.py": "2\n", "ask.py": "2\n", "backlog_server.py": "2\n"})
+    p = _steam_project(repo, files=("steam_backlog_export.py", "backlog_server.py", "backlog_query.py",
+                                    "ask.py", "access_jwt.py", "run-export.sh", "backlog.html"))
+    _check(monkeypatch, tmp_path, p, c1, c2)          # does not raise
+
+
+def test_guard_passes_for_tests_docs_readme_license_and_other_files(monkeypatch, tmp_path):
+    repo, commit = _repo(tmp_path)
+    c1 = commit(STEAM_V1)
+    c2 = commit({"tests/test_x.py": "2\n", "docs/a.md": "2\n", "README.md": "2\n", "LICENSE": "2\n",
+                 ".github/ci.yml": "2\n", "notes.txt": "2\n", "backlog_server.py": "2\n"})
+    _check(monkeypatch, tmp_path, _steam_project(repo), c1, c2)    # does not raise
+
+
+def test_guard_catches_unlisted_top_level_sh_and_dirs(monkeypatch, tmp_path):
+    repo, commit = _repo(tmp_path)
+    c1 = commit({**STEAM_V1, "templates/index.html": "1\n"})
+    p = _steam_project(repo, files=("steam_backlog_export.py", "backlog_server.py", "backlog.html",
+                                    "backlog_query.py", "ask.py", "access_jwt.py"))
+    c2 = commit({"run-export.sh": "2\n"})
+    with pytest.raises(jobs.StepFailed, match="run-export.sh: changed but not in files="):
+        _check(monkeypatch, tmp_path, p, c1, c2)
+    c3 = commit({"templates/index.html": "2\n"})
+    with pytest.raises(jobs.StepFailed, match="templates: changed but not in files="):
+        _check(monkeypatch, tmp_path, p, c2, c3)
+
+
+def test_guard_noship_silences_changed_and_new_entries(monkeypatch, tmp_path):
+    repo, commit = _repo(tmp_path)
+    c1 = commit(STEAM_V1)
+    c2 = commit({"backlog_query.py": "2\n", "ask.py": "2\n", "access_jwt.py": "2\n"})
+    with pytest.raises(jobs.StepFailed):
+        _check(monkeypatch, tmp_path, _steam_project(repo), c1, c2)
+    quiet = _steam_project(repo, noship=("backlog_query.py", "ask.py", "access_jwt.py"))
+    _check(monkeypatch, tmp_path, quiet, c1, c2)                    # silenced
+    c3 = commit({"brand_new.py": "1\n"})                            # the pre-existing new-entry check
+    with pytest.raises(jobs.StepFailed, match="brand_new.py: new top-level entry not in files="):
+        _check(monkeypatch, tmp_path, quiet, c2, c3)
+    _check(monkeypatch, tmp_path, _steam_project(repo, noship=("brand_new.py",)), c2, c3)
+
+
+def test_guard_ignores_deleted_modules(monkeypatch, tmp_path):
+    """A deleted file can't go into files= (git archive would fail on the missing path)."""
+    repo, commit = _repo(tmp_path)
+    c1 = commit(STEAM_V1)
+    c2 = commit({"backlog_server.py": "2\n"}, delete=("ask.py",))
+    _check(monkeypatch, tmp_path, _steam_project(repo), c1, c2)     # does not raise
+
+
+def test_guard_only_applies_to_copy_and_node(monkeypatch, tmp_path):
+    repo, commit = _repo(tmp_path)
+    c1 = commit(STEAM_V1)
+    c2 = commit({"backlog_query.py": "2\n"})
+    _check(monkeypatch, tmp_path, _steam_project(repo, recipe="wheel", files=()), c1, c2)
+
+
+def test_guard_installer_change_still_sends_him_to_the_installer(monkeypatch, tmp_path):
+    repo, commit = _repo(tmp_path)
+    c1 = commit(STEAM_V1)
+    c2 = commit({"installer/build.sh": "x\n", "backlog_query.py": "2\n"})
+    logged = []
+    monkeypatch.setattr(jobs, "STATE_DIR", str(tmp_path))
+    stub = types.SimpleNamespace(p=_steam_project(repo), log=logged.append)
+    with pytest.raises(jobs.StepFailed) as e:
+        jobs.Job.check_guard(stub, c1, c2)
+    assert "installer" in str(e.value) and "baseline" in str(e.value)
+    assert any("backlog_query.py: changed but not in files=" in l for l in logged)   # both reasons logged
+
+
+# ---------------------------------------------------------------- registry lint (ha-deploy check)
+
+def test_lint_lists_the_forgotten_modules_for_a_fixture_repo(tmp_path):
+    repo, commit = _repo(tmp_path)
+    commit(STEAM_V1)
+    checked, warnings = cli.lint_registry({"backlog-triage": _steam_project(repo)})
+    assert checked == 1
+    assert warnings == [
+        "WARNING backlog-triage: tracked at HEAD but not in files=: access_jwt.py ask.py backlog_query.py "
+        "(add to files=, or to noship= if deliberately not deployed)"]
+
+
+def test_lint_is_silenced_by_noship_and_clean_after_the_registry_is_fixed(tmp_path):
+    repo, commit = _repo(tmp_path)
+    commit(STEAM_V1)
+    partly = _steam_project(repo, noship=("access_jwt.py",))
+    assert cli.lint_registry({"b": partly})[1] == [
+        "WARNING backlog-triage: tracked at HEAD but not in files=: ask.py backlog_query.py "
+        "(add to files=, or to noship= if deliberately not deployed)"]
+    fixed = _steam_project(repo, files=("steam_backlog_export.py", "backlog_server.py", "backlog_query.py",
+                                        "ask.py", "access_jwt.py", "run-export.sh", "backlog.html"))
+    assert cli.lint_registry({"b": fixed}) == (1, [])
+
+
+def test_lint_skips_wheel_projects_and_missing_checkouts(tmp_path):
+    repo, commit = _repo(tmp_path)
+    commit(STEAM_V1)
+    wheel = _steam_project(repo, recipe="wheel", files=())
+    gone = registry.Project(id="gone", name="G", src=str(tmp_path / "nope"), recipe="copy",
+                            services=("g",), dest="/opt/g", files=("app.py",))
+    assert cli.lint_registry({"w": wheel, "g": gone}) == (0, [])
+
+
+def test_check_prints_lint_warnings_and_keeps_the_exit_status(tmp_path, monkeypatch, capsys):
+    repo, commit = _repo(tmp_path)
+    commit(STEAM_V1)
+    monkeypatch.setattr(cli, "subprocess", types.SimpleNamespace(
+        run=lambda *a, **k: types.SimpleNamespace(returncode=1)))     # no doas in the test box
+    projects = {"backlog-triage": _steam_project(repo)}
+    ok_env = {"MQTT_HOST": "h", "MQTT_USER": "u", "MQTT_PASSWORD": "p"}
+    assert cli.cmd_check(projects, ok_env) == 0                       # warnings never change the status
+    out = capsys.readouterr().out
+    assert "registry OK: 1 projects (backlog-triage)" in out
+    assert "  WARNING backlog-triage: tracked at HEAD but not in files=: access_jwt.py ask.py backlog_query.py" in out
+    assert "registry lint OK" not in out
+
+    assert cli.cmd_check(projects, {}) == 1                           # missing env still fails it
+    capsys.readouterr()
+    assert cli.cmd_check(projects, {**ok_env, "DEVICE_ID": "a/b"}) == 1
+    assert "env: DEVICE_ID 'a/b'" in capsys.readouterr().out
+
+    fixed = {"backlog-triage": _steam_project(repo, noship=("access_jwt.py", "ask.py", "backlog_query.py"))}
+    assert cli.cmd_check(fixed, ok_env) == 0
+    out = capsys.readouterr().out
+    assert "tracked at HEAD" not in out
+    assert "registry lint OK (copy/node projects checked: 1)" in out
+
+
+# ---------------------------------------------------------------- discovery
+
+def test_discovery_payload(projects):
+    d = discovery.device_payload(projects, "homelab/deploy")
+    cmps = d["cmps"]
+    assert len(cmps) == 14 * 10
+    b = cmps["dinner_log_btn_deploy"]
+    assert b["default_entity_id"] == "button.deploy_dinner_log_deploy"
+    assert b["cmd_t"] == "homelab/deploy/dinner-log/set" and b["retain"] is False
+    assert b["cmd_tpl"].startswith('{"action":"deploy","request_id":"ha-{{ now().timestamp() | int }}-')
+    assert b["cmd_tpl"].endswith('"ts":{{ now().timestamp() }}}')
+    assert "range(" not in b["cmd_tpl"]          # HA's sandbox caps range() at 100000 items
+    assert cmps["cookbooks_status"]["json_attr_t"] == "homelab/deploy/cookbooks/state"
+    assert d["avty"] == [{"t": "homelab/deploy/availability"}]
+    assert len(json.dumps(d)) < 256 * 1024
+
+
+def test_discovery_identity_defaults_to_a_generic_device(projects):
+    assert discovery.identity({}) == ("ha_deploy", "HA Deploy")
+    assert discovery.identity({"DEVICE_ID": "", "DEVICE_NAME": ""}) == ("ha_deploy", "HA Deploy")
+    d = discovery.device_payload(projects, "homelab/deploy")
+    assert d["dev"]["ids"] == ["ha_deploy"] and d["dev"]["name"] == "HA Deploy"
+    assert d["cmps"]["dinner_log_btn_deploy"]["unique_id"] == "ha_deploy_dinner_log_deploy"
+    assert discovery.config_topic("homeassistant") == "homeassistant/device/ha_deploy/config"
+
+
+def test_discovery_identity_from_the_env_names_the_topic_the_device_and_every_unique_id(projects):
+    dev_id, name = discovery.identity({"DEVICE_ID": "rack-2_deploy", "DEVICE_NAME": "Rack 2 Deploy"})
+    assert (dev_id, name) == ("rack-2_deploy", "Rack 2 Deploy")
+    assert discovery.config_topic("homeassistant", dev_id) == "homeassistant/device/rack-2_deploy/config"
+    rel = _release_project("sample-app")
+    d = discovery.device_payload({**projects, "sample-app": rel}, "homelab/deploy",
+                                 device_id=dev_id, device_name=name)
+    assert d["dev"]["ids"] == ["rack-2_deploy"] and d["dev"]["name"] == "Rack 2 Deploy"
+    live = [c for c in d["cmps"].values() if "unique_id" in c]
+    assert len(live) == len(d["cmps"]) and all(c["unique_id"].startswith("rack-2_deploy_") for c in live)
+    # the entity ids, topics and component keys do not depend on the device id
+    plain = discovery.device_payload({**projects, "sample-app": rel}, "homelab/deploy")
+    strip = lambda p: {k: {f: v for f, v in c.items() if f != "unique_id"} for k, c in p["cmps"].items()}  # noqa: E731
+    assert strip(d) == strip(plain)
+
+
+@pytest.mark.parametrize("bad", ["a/b", "a b", "a+b", "#", "x" * 65, "caf\u00e9"])
+def test_discovery_identity_refuses_an_id_that_is_not_a_plain_topic_level(bad):
+    with pytest.raises(ValueError, match="DEVICE_ID"):
+        discovery.identity({"DEVICE_ID": bad})
+
+
+def _release_project(pid="sample"):
+    return registry.parse_line(
+        f'{pid} name="Sample App" mode=release repo=example/app src=/srv/apps/app dest=/opt/{pid} '
+        f'service={pid} user={pid} health=http://127.0.0.1:8900/healthz', 1)
+
+
+def test_discovery_adds_hold_switch_only_for_release_projects(projects):
+    plain = discovery.device_payload(projects, "homelab/deploy")["cmps"]
+    assert not any(c["p"] == "switch" for c in plain.values())
+    assert not any(k.endswith("_result") for k in plain)
+
+    rel = _release_project("sample-app")
+    d = discovery.device_payload({**projects, "sample-app": rel}, "homelab/deploy")["cmps"]
+    assert len(d) == len(plain) + 12                 # the 10 every project has, and the 2 release ones
+    sw = d["sample_app_hold"]
+    assert sw["p"] == "switch" and sw["default_entity_id"] == "switch.deploy_sample_app_hold"
+    assert sw["unique_id"] == "ha_deploy_sample_app_hold"
+    assert sw["cmd_t"] == "homelab/deploy/sample-app/hold/set"
+    assert sw["stat_t"] == "homelab/deploy/sample-app/hold/state"
+    assert (sw["pl_on"], sw["pl_off"], sw["stat_on"], sw["stat_off"]) == ("ON", "OFF", "ON", "OFF")
+    assert sw["retain"] is False and sw["qos"] == 1             # a retained command would be dropped
+    res = d["sample_app_result"]
+    assert res["p"] == "sensor" and res["default_entity_id"] == "sensor.deploy_sample_app_result"
+    assert res["stat_t"] == res["json_attr_t"] == "homelab/deploy/sample-app/state"
+    assert "value_json.result" in res["val_tpl"]
+    assert set(res["ops"]) >= {"deployed", "rolled_back", "rollback_failed", "failed_before_switch"}
+    # the release project still gets everything a recipe project gets
+    assert {k for k in d if k.startswith("sample_app_")} >= {"sample_app_btn_deploy", "sample_app_status"}
+
+
+def test_discovery_removes_a_hold_switch_when_the_project_leaves_release_mode(projects):
+    rel = _release_project()
+    first = discovery.device_payload({**projects, "sample": rel}, "homelab/deploy")["cmps"]
+    prev = {k: v["p"] for k, v in first.items()}
+    again = discovery.device_payload(projects, "homelab/deploy", prev)["cmps"]
+    assert again["sample_hold"] == {"p": "switch"} and again["sample_result"] == {"p": "sensor"}
+
+
+def test_discovery_removes_dropped_components(projects):
+    prev = {"oldapp_btn_deploy": "button", "oldapp_status": "sensor"}
+    d = discovery.device_payload(projects, "homelab/deploy", prev)
+    assert d["cmps"]["oldapp_btn_deploy"] == {"p": "button"}
+
+
+# ---------------------------------------------------------------- root helper pieces
+
+def test_doas_rules_are_exact(projects):
+    text = rootctl.doas_rules(projects)
+    assert "permit nopass deploy as root cmd /opt/ha-deploy/bin/ha-deploy-root args promote cookbooks" in text
+    assert "permit nopass deploy as root cmd /sbin/rc-service args lunch restart" in text
+    assert "keepenv" not in text and "persist" not in text
+    for line in text.splitlines():
+        if line.startswith("permit"):
+            assert " args " in line   # never a bare `cmd` rule (would allow any arguments)
+
+
+def test_doas_rules_for_a_release_project_are_exact():
+    text = rootctl.doas_rules({"sample": registry.parse_line(REL, 1)})
+    assert "args promote sample" not in text
+    for verb in ("build", "apply-system", "snapshot", "restore", "activate", "migrate"):
+        assert f"cmd /opt/ha-deploy/bin/ha-deploy-root args {verb} sample\n" in text
+    assert "permit nopass deploy as root cmd /sbin/rc-service args sample restart\n" in text
+    assert "permit nopass deploy as root cmd /sbin/rc-service args sample status\n" in text
+    permits = [l for l in text.splitlines() if l.startswith("permit")]
+    assert len(permits) == 8 and all(" args " in l for l in permits)
+    assert "keepenv" not in text and "persist" not in text
+
+
+def _tar(path, members):
+    with tarfile.open(path, "w") as t:
+        for name, kind in members:
+            ti = tarfile.TarInfo(name)
+            if kind == "file":
+                data = b"x"
+                ti.size = len(data)
+                import io
+                t.addfile(ti, io.BytesIO(data))
+            elif kind == "symlink":
+                ti.type, ti.linkname = tarfile.SYMTYPE, "/etc/shadow"
+                t.addfile(ti)
+            elif kind == "dir":
+                ti.type = tarfile.DIRTYPE
+                t.addfile(ti)
+
+
+def _proj(tmp_path, files=("app.py", "static")):
+    return registry.Project(id="t", name="T", src="/srv/apps/t", recipe="copy", services=("t",),
+                            dest=str(tmp_path / "opt" / "t"), files=tuple(files))
+
+
+def test_promote_tree_overlays_and_keeps_other_entries(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "chown", lambda *a, **k: None)
+    monkeypatch.setattr(os, "lchown", lambda *a, **k: None)
+    p = _proj(tmp_path)
+    os.makedirs(os.path.join(p.dest, "venv"))
+    open(os.path.join(p.dest, "app.py"), "w").write("old")
+    tar = tmp_path / "a.tar"
+    _tar(tar, [("app.py", "file"), ("static", "dir"), ("static/x.css", "file")])
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    rootctl.promote_tree(p, str(tar), str(stage))
+    assert open(os.path.join(p.dest, "app.py")).read() == "x"
+    assert os.path.isdir(os.path.join(p.dest, "venv"))          # untouched
+    assert not [n for n in os.listdir(p.dest) if n.startswith(".ha-deploy-old")]
+
+
+@pytest.mark.parametrize("members,err", [
+    ([("app.py", "file"), ("static", "dir"), ("evil.py", "file")], "unexpected top-level"),
+    ([("app.py", "file")], "missing"),
+    ([("app.py", "file"), ("static", "dir"), ("static/link", "symlink")], ""),
+    ([("app.py", "file"), ("static", "dir"), ("../../etc/passwd", "file")], ""),
+])
+def test_promote_tree_rejects_hostile_artifacts(tmp_path, monkeypatch, members, err):
+    monkeypatch.setattr(os, "chown", lambda *a, **k: None)
+    p = _proj(tmp_path)
+    tar = tmp_path / "a.tar"
+    _tar(tar, members)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    with pytest.raises((rootctl.PromoteError, tarfile.TarError)) as e:
+        rootctl.promote_tree(p, str(tar), str(stage))
+    assert err in str(e.value)
+
+
+def test_copy_untrusted_refuses_symlink(tmp_path):
+    (tmp_path / "real").write_text("secret")
+    os.symlink(tmp_path / "real", tmp_path / "link")
+    with pytest.raises(OSError):
+        rootctl._copy_untrusted(str(tmp_path / "link"), str(tmp_path / "out"))
+
+
+# ---------------------------------------------------------------- git archive artifact round trip
+
+def test_git_archive_artifact_passes_member_check(tmp_path, monkeypatch):
+    """git archive adds a pax global header; make sure it isn't seen as a stray entry."""
+    monkeypatch.setattr(os, "chown", lambda *a, **k: None)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run = lambda *a: subprocess.run(a, cwd=repo, check=True, capture_output=True)  # noqa: E731
+    run("git", "init", "-q", "-b", "main")
+    (repo / "app.py").write_text("print(1)\n")
+    (repo / "static").mkdir()
+    (repo / "static" / "s.css").write_text("x\n")
+    (repo / "installer").mkdir()
+    (repo / "installer" / "build.sh").write_text("x\n")
+    run("git", "add", ".")
+    run("git", "-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", "init")
+    tar = tmp_path / "a.tar"
+    run("git", "archive", "--format=tar", "-o", str(tar), "HEAD", "--", "app.py", "static")
+    p = _proj(tmp_path)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    rootctl.promote_tree(p, str(tar), str(stage))
+    assert sorted(os.listdir(p.dest)) == ["app.py", "static"]

@@ -1,0 +1,37 @@
+#!/sbin/openrc-run
+# ha-deploy listener: HA buttons -> MQTT -> status/pull/build/restart/deploy/rollback.
+# Installed by install.sh. `rc-service ha-deploy reload` re-reads the registry,
+# regenerates the doas rules and republishes discovery without dropping MQTT.
+
+name="ha-deploy"
+description="HA Deploy control plane listener (MQTT)"
+supervisor="supervise-daemon"
+command="/opt/ha-deploy/bin/ha-deploy"
+command_args="serve"
+command_user="deploy:deploy"
+directory="/var/lib/ha-deploy"
+output_log="/var/log/ha-deploy/listener.log"
+error_log="/var/log/ha-deploy/listener.log"
+respawn_delay=5
+respawn_max=10
+respawn_period=600
+export HOME=/var/lib/ha-deploy
+extra_started_commands="reload"
+
+depend() {
+	need net
+	after firewall
+}
+
+start_pre() {
+	checkpath --directory --mode 0750 --owner deploy:deploy /var/lib/ha-deploy /var/log/ha-deploy
+	checkpath --file --mode 0640 --owner deploy:deploy /var/log/ha-deploy/listener.log
+	/opt/ha-deploy/bin/ha-deploy-root sync-doas
+}
+
+reload() {
+	ebegin "Reloading $RC_SVCNAME (registry, doas rules, discovery)"
+	/opt/ha-deploy/bin/ha-deploy-root sync-doas && \
+		supervise-daemon "$RC_SVCNAME" --signal HUP
+	eend $?
+}

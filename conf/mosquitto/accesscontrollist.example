@@ -1,0 +1,47 @@
+# /share/mosquitto/accesscontrollist — Mosquitto app ACL (example; see README.md here)
+# Copy to /share/mosquitto/accesscontrollist, replace the example users with your own.
+# Loaded via /share/mosquitto/acl.conf when the app option customize.active = true.
+# Rule semantics (mosquitto.conf(5)): a user may only do what a `topic` line grants;
+# `deny` lines are evaluated before any grant, so placement within a user block doesn't matter.
+# Undo: set customize.active=false in the app config (or delete acl.conf), Save, Restart.
+
+# ---------------------------------------------------------------- Home Assistant itself
+# Reserved service users the app docs require to have unrestricted access.
+user homeassistant
+topic readwrite #
+
+user addons
+topic readwrite #
+# No app uses the deploy tree; only HA's buttons may command it.
+topic deny homelab/deploy/#
+
+# If HA Core logs in as a different HA user (check the broker log), give that user the
+# same unrestricted access: it publishes the deploy commands.
+
+# ---------------------------------------------------------------- shared legacy login
+# Example: a login shared by an older device (192.0.2.25) and a desktop MQTT client.
+# Kept broad so nothing breaks; narrow it later by giving each client its own login.
+user client1
+topic readwrite #
+topic deny homelab/deploy/#
+
+# ---------------------------------------------------------------- per-client logins
+# Example: a bridge that publishes its own state under deck-ha-bridge/<node> and HA
+# discovery under homeassistant/<component>/<node>/... for each of its nodes.
+user deckbridge
+topic readwrite deck-ha-bridge/#
+topic write homeassistant/+/deck1/#
+topic write homeassistant/+/deck2/#
+topic read homeassistant/status
+
+# ha-deploy listener and poll: read commands, own state/event/availability/discovery for its device
+user ha-deploy
+topic read homelab/deploy/+/set
+topic read homelab/deploy/+/hold/set
+topic write homelab/deploy/+/state
+topic write homelab/deploy/+/hold/state
+topic write homelab/deploy/+/event
+topic write homelab/deploy/deployer/event
+topic write homelab/deploy/availability
+topic write homeassistant/device/ha_deploy/config
+topic read homeassistant/status
