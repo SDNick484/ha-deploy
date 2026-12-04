@@ -1,6 +1,9 @@
-# /etc/ha-deploy/projects.conf — what HA can deploy on this host.
-# The entries below are examples: every src= is a checkout under /srv/{apps,mcp,steam}/<repo>,
-# and 192.0.2.10 (a documentation address) stands in for this host's LAN IP.
+# /etc/ha-deploy/projects.conf: what Home Assistant can deploy on this host.
+# install.sh copies this file there on the first install and never overwrites it afterwards.
+# Every line below is a commented-out example, so a new install starts with no projects:
+# copy one, drop the leading #, and change it to fit. Each src= is a checkout owned by deploy
+# under /srv/{apps,mcp,steam,ops}/<repo>, and 192.0.2.10 (a documentation address) stands in
+# for this host's LAN address.
 # One project per line:  <id> key=value ...   (values with spaces in "quotes")
 # After editing:  rc-service ha-deploy reload   (re-checks this file, regenerates
 # /etc/doas.d/ha-deploy.conf and republishes HA discovery)
@@ -22,31 +25,12 @@
 #        (names may contain spaces). recipe=, files=, noship=, venv=, guard= and db_dir= are
 #        not allowed in release mode.
 
-# ---------------------------------------------------------------- apps
-cookbooks       name="Cookbooks"      recipe=copy  src=/srv/apps/cookbook-collection  dest=/opt/cookbooks  service=cookbooks  db_dir=/var/lib/cookbooks  health=http://127.0.0.1:8767/healthz  files="app.py extras.py eyb.py ingredients.py photos.py online.py ask.py seed.json README.md ops static tests"
-dinner-log      name="Dinner Log"     recipe=copy  src=/srv/apps/dinner-log           dest=/opt/dinner-log  service=dinner-log  db_dir=/var/lib/dinner-log  health=http://127.0.0.1:8765/  files="app.py templates static"
-wishlist        name="Wish list"      recipe=copy  src=/srv/apps/family-wishlist      dest=/opt/wishlist  service=wishlist  db_dir=/var/lib/wishlist  health=http://127.0.0.1:8766/healthz  files="app.py static"  ssh_key=/etc/ha-deploy/keys/family-wishlist
-matinee         name="Matinee"        recipe=copy  src=/srv/apps/matinee              dest=/opt/matinee  service=matinee  db_dir=/var/lib/matinee  health=http://127.0.0.1:8771/healthz  files="app.py ask.py recommend.py mcp_server.py mcp_http.py mcp_remote.py requirements-mcp.txt README.md .env.example ops static tests"
-roasted         name="Roasted"        recipe=copy  src=/srv/apps/roasted              dest=/opt/roasted  service=roasted  db_dir=/var/lib/roasted  health=http://127.0.0.1:8768/healthz  files="app.py README.md ops static tests"
-where-to-eat    name="Where to Eat"   recipe=copy  src=/srv/apps/where-to-eat         dest=/opt/lunch  service=lunch  db_dir=/var/lib/lunch  health=http://127.0.0.1:8769/healthz  files="app.py README.md ops static tests"
-woodshed        name="Woodshed"       recipe=node  src=/srv/apps/woodshed             dest=/opt/woodshed  service=woodshed  db_dir=/var/lib/woodshed  health=http://127.0.0.1:8383/  files="src public package.json package-lock.json"
-lanscape-atlas  name="lanscape-atlas" recipe=wheel src=/srv/apps/lanscape-atlas       dest=/opt/lanscape-atlas  service=lanscape-atlas  db_dir=/var/lib/lanscape-atlas  health=http://192.0.2.10:8720/
+# ---------------------------------------------------------------- recipe mode (deploy from HA buttons)
+#notes       name="Notes"       recipe=copy  src=/srv/apps/notes       dest=/opt/notes       service=notes       db_dir=/var/lib/notes  health=http://127.0.0.1:8801/healthz  files="app.py templates static"  noship="dev_tool.py"
+#dashboard   name="Dashboard"   recipe=node  src=/srv/apps/dashboard   dest=/opt/dashboard   service=dashboard   db_dir=/var/lib/dashboard  health=http://127.0.0.1:8802/  files="src public package.json package-lock.json"
+#mcp-example name="MCP Example" recipe=wheel src=/srv/mcp/mcp-server-example dest=/opt/mcp-server-example  service=mcp-server-example  health=http://192.0.2.10:8803/healthz
+# A private repository: a read-only deploy key under /etc/ha-deploy/keys/
+#private-app name="Private app" recipe=copy  src=/srv/apps/private-app dest=/opt/private-app service=private-app health=http://127.0.0.1:8804/healthz  files="app.py static"  ssh_key=/etc/ha-deploy/keys/private-app
 
-# ---------------------------------------------------------------- release mode (opt in per line)
-#sample          name="Sample"         mode=release repo=example/app  src=/srv/apps/app  dest=/opt/sample  service=sample  user=sample  health=http://127.0.0.1:8900/healthz  checks="test (3.12),test (3.13)"
-
-# ---------------------------------------------------------------- steam
-backlog-triage  name="Backlog Triage" recipe=copy  src=/srv/steam/steam-backlog-triage  dest=/opt/steam-backlog-triage  service=backlog-triage  health=http://127.0.0.1:8484/healthz  files="steam_backlog_export.py backlog_server.py backlog_query.py ask.py access_jwt.py run-export.sh backlog.html"
-wishlist-deals  name="Wishlist Deals" recipe=copy  src=/srv/steam/steam-wishlist-deals  dest=/opt/steam-wishlist-deals  service=wishlist-deals  health=http://127.0.0.1:8485/healthz  files="wishlist_deals.py deals_server.py deals.html"
-
-# ---------------------------------------------------------------- MCP servers (wheel into /opt/<name>/venv)
-mcp-harmony     name="MCP Harmony"    recipe=wheel src=/srv/mcp/mcp-server-harmony    dest=/opt/mcp-server-harmony  service=mcp-server-harmony  health=http://192.0.2.10:8713/healthz
-mcp-sofabaton   name="MCP Sofabaton"  recipe=wheel src=/srv/mcp/mcp-server-sofabaton  dest=/opt/mcp-server-sofabaton  service=mcp-server-sofabaton  health=http://192.0.2.10:8714/healthz
-mcp-webos       name="MCP webOS"      recipe=wheel src=/srv/mcp/mcp-server-webos      dest=/opt/mcp-server-webos  service=mcp-server-webos  health=http://192.0.2.10:8715/healthz
-mcp-steam-backlog name="MCP Steam Backlog" recipe=wheel src=/srv/mcp/mcp-server-steam-backlog dest=/opt/mcp-server-steam-backlog service=mcp-server-steam-backlog health=http://192.0.2.10:8486/healthz
-# Phase 2c (after each is installed once with its deploy/alpine/install.sh):
-#mcp-onkyo      name="MCP Onkyo"      recipe=wheel src=/srv/mcp/mcp-server-onkyo      dest=/opt/mcp-server-onkyo  service=mcp-server-onkyo  health=http://192.0.2.10:8711/healthz
-#mcp-shieldtv   name="MCP Shield TV"  recipe=wheel src=/srv/mcp/mcp-server-shieldtv   dest=/opt/mcp-server-shieldtv  service=mcp-server-shieldtv  health=http://192.0.2.10:8712/healthz
-#mcp-misterfpga name="MCP MiSTer"     recipe=wheel src=/srv/mcp/mcp-server-misterfpga dest=/opt/mcp-server-misterfpga  service=mcp-server-misterfpga,mcp-server-misterfpga-track  health=http://192.0.2.10:8716/healthz
-#mcp-batocera   name="MCP Batocera"   recipe=wheel src=/srv/mcp/mcp-server-batocera   dest=/opt/mcp-server-batocera  service=mcp-server-batocera  health=http://192.0.2.10:8717/healthz
-#mcp-pixelcade  name="MCP Pixelcade"  recipe=wheel src=/srv/mcp/mcp-server-pixelcade  dest=/opt/mcp-server-pixelcade  service=mcp-server-pixelcade  health=http://192.0.2.10:8718/healthz
+# ---------------------------------------------------------------- release mode (every green merge to main)
+#sample      name="Sample"      mode=release repo=example/app  src=/srv/apps/app  dest=/opt/sample  service=sample  user=sample  health=http://127.0.0.1:8900/healthz  checks="test (3.12),test (3.13)"

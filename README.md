@@ -322,19 +322,21 @@ existing install keeps its entities without any step in Home Assistant.
 git clone https://github.com/SDNick484/ha-deploy /tmp/ha-deploy && sh /tmp/ha-deploy/install.sh
 su -s /bin/sh deploy -c 'git clone https://github.com/SDNick484/ha-deploy /srv/ops/ha-deploy'
 su -s /bin/sh deploy -c 'ha-deploy list'
-su -s /bin/sh deploy -c 'ha-deploy baseline cookbooks'   # per project, once
+su -s /bin/sh deploy -c 'ha-deploy baseline <id>'   # per project, once
 ```
 
 Upgrading ha-deploy itself: `su -s /bin/sh deploy -c 'git -C /srv/ops/ha-deploy pull --ff-only'`
 then `sh /srv/ops/ha-deploy/install.sh` as root. (ha-deploy never deploys itself from HA.)
-`install.sh` never overwrites `/etc/ha-deploy/projects.conf`, so changes to
-`conf/projects.conf.example` reach the live registry only when you copy them across by hand.
+A first install copies `conf/projects.conf.example` to `/etc/ha-deploy/projects.conf`: every line
+in it is a commented-out example, so a new host starts with no projects. `install.sh` never
+overwrites that file afterwards. Set `MQTT_HOST` and `MQTT_PASSWORD` in
+`/etc/ha-deploy/ha-deploy.env` by hand; the service is not started until both are there.
 Upgrade first, then use a newer registry key such as `noship=`: the older code rejects an
 unknown key, which breaks `reload` and the doas-rule sync.
 
 ## Add a project
 
-1. Clone it as deploy: `su -s /bin/sh deploy -c 'git clone https://github.com/SDNick484/<repo> /srv/<group>/<repo>'`
+1. Clone it as deploy: `su -s /bin/sh deploy -c 'git clone https://github.com/<owner>/<repo> /srv/<group>/<repo>'`
 2. Install it once with its own installer, so `/opt/<name>`, its user and its OpenRC service exist.
 3. Add one line to `/etc/ha-deploy/projects.conf` (see `conf/projects.conf.example`). For
    `copy`/`node`, `files=` must list every top-level module and asset the repo ships; anything

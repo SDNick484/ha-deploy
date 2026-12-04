@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import tarfile
 import time
@@ -11,15 +12,29 @@ from hadeploy import cli, discovery, guard, jobs, registry, rootctl
 from hadeploy.validate import Command, HoldCommand, Rejection, is_hold_topic, validate, validate_hold
 
 EXAMPLE = os.path.join(os.path.dirname(__file__), "..", "conf", "projects.conf.example")
+FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "projects.conf")
 
 
 @pytest.fixture
 def projects():
-    with open(EXAMPLE, encoding="utf-8") as f:
+    with open(FIXTURE, encoding="utf-8") as f:
         return registry.parse(f.read())
 
 
 # ---------------------------------------------------------------- registry
+
+def test_shipped_example_has_no_live_project_and_every_example_line_parses():
+    # install.sh copies the example to /etc/ha-deploy/projects.conf on a first install, so it must
+    # not hand a new host projects it does not have.
+    with open(EXAMPLE, encoding="utf-8") as f:
+        text = f.read()
+    assert registry.parse(text) == {}
+    examples = [l[1:] for l in text.splitlines() if re.match(r"#[a-z0-9-]+ +name=", l)]
+    parsed = registry.parse("\n".join(examples))
+    assert {p.recipe for p in parsed.values() if p.mode != "release"} == {"copy", "node", "wheel"}
+    assert [p.id for p in parsed.values() if p.mode == "release"] == ["sample"]
+    assert parsed["private-app"].ssh_key == "/etc/ha-deploy/keys/private-app"
+
 
 def test_example_registry_parses(projects):
     assert len(projects) == 14

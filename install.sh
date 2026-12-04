@@ -103,24 +103,6 @@ if [ ! -f "$ETC/ha-deploy.env" ]; then
 	echo "    created $ETC/ha-deploy.env"
 fi
 chown root:deploy "$ETC/ha-deploy.env"; chmod 0640 "$ETC/ha-deploy.env"
-setenv() {  # setenv KEY VALUE: only fills a key that is empty
-	if grep -q "^$1=$" "$ETC/ha-deploy.env"; then
-		awk -v k="$1" -v v="$2" 'BEGIN{FS=OFS="="} $1==k && $2=="" {$0=k"="v} {print}' \
-			"$ETC/ha-deploy.env" > "$ETC/ha-deploy.env.new"
-		cat "$ETC/ha-deploy.env.new" > "$ETC/ha-deploy.env"; rm -f "$ETC/ha-deploy.env.new"
-		echo "    set $1"
-	fi
-}
-# Broker address: reuse the one the Sofabaton MCP server already talks to.
-HOST=$(sed -n 's#^SOFABATON_MQTT_URL=mqtts\{0,1\}://\([^@]*@\)\{0,1\}\([^:/]*\).*#\2#p' \
-	/etc/mcp-server-sofabaton/env 2>/dev/null | head -n1)
-[ -n "$HOST" ] && setenv MQTT_HOST "$HOST"
-# Password generated in Phase 1 (never typed into chat); the line is removed once used.
-LOGINS=/root/mqtt-new-logins.txt
-if [ -f "$LOGINS" ] && grep -q '^ha-deploy ' "$LOGINS"; then
-	setenv MQTT_PASSWORD "$(awk '$1=="ha-deploy"{print $2}' "$LOGINS")"
-	sed -i '/^ha-deploy /d' "$LOGINS"
-fi
 if [ ! -f "$ETC/projects.conf" ]; then
 	install -m 0644 -o root -g root "$HERE/conf/projects.conf.example" "$ETC/projects.conf"
 	echo "    created $ETC/projects.conf"
@@ -171,6 +153,6 @@ if grep -q '^MQTT_PASSWORD=.' "$ETC/ha-deploy.env" && grep -q '^MQTT_HOST=.' "$E
 	rc-service ha-deploy status >/dev/null 2>&1 && rc-service ha-deploy restart || rc-service ha-deploy start
 	sleep 3; tail -n 5 /var/log/ha-deploy/listener.log
 else
-	echo "    MQTT_HOST / MQTT_PASSWORD not set in $ETC/ha-deploy.env yet; service not started"
+	echo "    set MQTT_HOST and MQTT_PASSWORD in $ETC/ha-deploy.env, then: rc-service ha-deploy start"
 fi
 say "Done. Version $("$PREFIX/venv/bin/python3" -I -c 'import hadeploy; print(hadeploy.VERSION)')"
