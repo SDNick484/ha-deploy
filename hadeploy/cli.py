@@ -22,7 +22,7 @@
                                           skipping held and known-bad ones, then publish failures and
                                           problems over MQTT; --dry-run only reports
   ha-deploy pub <id> <action> [--age S] [--retain] [--raw JSON]
-                                          publish a test command (Phase 2 rejection tests)
+                                          publish a test command (to see what the listener rejects)
 """
 from __future__ import annotations
 
