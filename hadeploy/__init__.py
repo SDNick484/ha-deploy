@@ -1,6 +1,6 @@
 """ha-deploy: MQTT-driven deploy control plane for the self-hosted apps on one host."""
 
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 
 # Fixed filesystem layout. Nothing here is configurable on purpose: the root
 # helper trusts these paths, so they must not come from a writable file.
