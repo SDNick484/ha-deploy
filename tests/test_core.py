@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import signal
 import subprocess
 import tarfile
 import time
@@ -832,3 +833,111 @@ def test_a_message_that_raises_does_not_escape_on_message(tmp_path, monkeypatch,
     with caplog.at_level("ERROR", logger="ha-deploy"):
         lst.on_message(None, None, msg)       # must not raise
     assert any("could not handle a message" in r.getMessage() for r in caplog.records)
+
+
+# ---------------------------------------------------------------- Job.run time limits
+
+@pytest.fixture
+def runner(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs, "LOG_DIR", str(tmp_path / "log"))
+    monkeypatch.setattr(jobs, "STATE_DIR", str(tmp_path / "state"))
+    p = registry.parse_line("x name=X recipe=copy src=/srv/apps/x dest=/opt/x service=x files=a", 1)
+    job = jobs.Job(p, "build", "t", lambda _p, _s: None)
+    monkeypatch.setattr(job, "push", lambda: None)
+    return job
+
+
+def _alive(pid):
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            return not any(l.startswith("State:") and l.split()[1] in ("Z", "X") for l in f)
+    except OSError:                         # gone, even while its status was being read
+        return False
+
+
+def _gone(pid, within=3.0):
+    end = time.monotonic() + within
+    while time.monotonic() < end:
+        if not _alive(pid):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_job_run_returns_output_and_fails_on_a_nonzero_exit(runner):
+    assert runner.run(["sh", "-c", r"printf 'a\nb\r\nc'"]) == ["a", "b", "c"]
+    assert list(runner.tail)[-3:] == ["  a", "  b", "  c"]
+    assert runner.run(["sh", "-c", "printf 'caf\\303\\251\\n\\377\\n'"]) == ["caf\u00e9", "\ufffd"]
+    with pytest.raises(jobs.StepFailed, match="^sh exited 3$"):
+        runner.run(["sh", "-c", "echo out; exit 3"])
+    assert list(runner.tail)[-1] == "  out"
+
+
+def test_job_run_fails_a_silent_command_at_its_timeout(runner):
+    t0 = time.monotonic()
+    with pytest.raises(jobs.StepFailed, match="sh timed out after 1s"):
+        runner.run(["sh", "-c", "echo $$; sleep 30"], timeout=1)
+    assert 0.9 < time.monotonic() - t0 < 4
+    pid = int(list(runner.tail)[-1].strip())
+    assert _gone(pid)
+
+
+def test_job_run_kills_the_whole_group_at_its_timeout(runner):
+    with pytest.raises(jobs.StepFailed, match="timed out"):
+        runner.run(["sh", "-c", "sleep 30 & echo $!; wait"], timeout=1)
+    pid = int(list(runner.tail)[-1].strip())
+    assert _gone(pid)
+
+
+def test_job_run_returns_when_a_grandchild_keeps_its_output_open(runner):
+    t0 = time.monotonic()
+    lines = runner.run(["sh", "-c", "sleep 30 & echo $!"], timeout=60)
+    assert time.monotonic() - t0 < jobs.EXIT_GRACE + 3
+    assert _gone(int(lines[0]))
+    assert any("still holds its output" in l for l in runner.tail)
+
+
+def _refuse_kill(monkeypatch, killed):
+    """What a doas command looks like from the deploy side: it runs as root, so no signal lands."""
+    def killpg(pgid, sig):
+        killed.append(pgid)
+        raise PermissionError(1, "Operation not permitted")
+    monkeypatch.setattr(jobs.os, "killpg", killpg)
+
+
+def test_job_run_fails_on_time_when_the_command_cannot_be_killed(runner, monkeypatch):
+    killed: list[int] = []
+    _refuse_kill(monkeypatch, killed)
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(jobs.StepFailed, match="timed out"):
+            runner.run(["sh", "-c", "echo $$; sleep 30"], timeout=1)
+        assert time.monotonic() - t0 < 3          # no wait for a process it cannot stop
+        assert killed and any("could not stop" in l for l in runner.tail)
+    finally:
+        monkeypatch.undo()
+        os.killpg(int(list(runner.tail)[1].strip()), signal.SIGKILL)   # sh leads its group
+
+
+def test_job_run_returns_when_an_unkillable_descendant_keeps_its_output_open(runner, monkeypatch):
+    killed: list[int] = []
+    _refuse_kill(monkeypatch, killed)
+    lines = []
+    try:
+        t0 = time.monotonic()
+        lines = runner.run(["sh", "-c", "sleep 30 & echo $!"], timeout=60)
+        assert time.monotonic() - t0 < jobs.EXIT_GRACE + 3
+        assert any("could not stop" in l for l in runner.tail)
+    finally:
+        monkeypatch.undo()
+        if lines:
+            os.kill(int(lines[0]), signal.SIGKILL)
+
+
+def test_job_ends_and_releases_its_locks_when_a_step_times_out(runner, monkeypatch):
+    monkeypatch.setattr(runner, "do_build", lambda: runner.run(["sleep", "30"], timeout=1))
+    final = runner.execute()
+    assert final["status"] == "failed" and "timed out" in final["error"]
+    for lock in (os.path.join(jobs.project_dir(runner.p), "lock"),
+                 os.path.join(jobs.STATE_DIR, "build.lock")):
+        assert jobs.FileLock(lock).acquire()

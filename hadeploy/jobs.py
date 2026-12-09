@@ -10,14 +10,18 @@ snapshot, restore, activate and migrate, each run as `ha-deploy-root <verb> <id>
 """
 from __future__ import annotations
 
+import codecs
 import collections
 import datetime as dt
 import errno
 import fcntl
+import io
 import json
 import logging
 import os
+import selectors
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
@@ -34,6 +38,9 @@ PUBLISH_INTERVAL = 2.0
 BUILD_LOCK_WAIT = 900      # seconds a job waits for another project's build
 HEALTH_WAIT = 45           # seconds to wait for the health URL after a restart
 CMD_TIMEOUT = 900
+EXIT_GRACE = 2.0           # seconds to keep reading after a command exits (its last output)
+KILL_WAIT = 5.0            # seconds to wait for a killed command to go away
+POLL_EVERY = 0.5           # how often Job.run checks whether a silent command has exited
 DOAS = "/usr/bin/doas"
 
 log = logging.getLogger("ha-deploy")
@@ -243,23 +250,90 @@ class Job:
     # -- commands
     def run(self, argv: list[str], cwd: str | None = None, env: dict | None = None,
             timeout: int = CMD_TIMEOUT) -> list[str]:
-        """Run argv, logging its output (stderr included); the output lines when it exits 0."""
+        """Run argv, logging its output (stderr included); the output lines when it exits 0.
+
+        The limit is kept by the clock, whether or not output arrives. The command runs in its
+        own session, so on a timeout its whole process group is killed. A doas command runs as
+        root and cannot be signalled from here: the step still fails on time, and the job goes on
+        without waiting for it. Once the command exits, its output is read for EXIT_GRACE more
+        seconds at most: anything it left running that still holds the pipe is killed where it
+        can be, and never waited for."""
         self.log("$ " + " ".join(argv))
         proc = subprocess.Popen(argv, cwd=cwd, env=env or git_env(self.p), stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, errors="replace")
-        deadline = time.monotonic() + timeout
+                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                start_new_session=True)
         assert proc.stdout is not None
-        lines = []
-        for line in proc.stdout:
-            self.log("  " + line)
-            lines.append(line.rstrip("\n"))
-            if time.monotonic() > deadline:
-                proc.kill()
-                raise StepFailed(f"{argv[0]} timed out after {timeout}s")
-        rc = proc.wait()
+        deadline = time.monotonic() + timeout
+        decoder = io.IncrementalNewlineDecoder(_utf8_decoder(), translate=True)
+        lines: list[str] = []
+        pending = ""
+
+        def take(text: str, final: bool = False) -> None:
+            nonlocal pending
+            pending += text
+            *done, pending = pending.split("\n")
+            if final and pending:
+                done.append(pending)
+                pending = ""
+            for line in done:
+                self.log("  " + line)
+                lines.append(line)
+
+        sel = selectors.DefaultSelector()
+        fd = proc.stdout.fileno()
+        sel.register(fd, selectors.EVENT_READ)
+        exited_at = None
+        try:
+            while True:
+                now = time.monotonic()
+                if now >= deadline:
+                    take(decoder.decode(b"", final=True), final=True)
+                    self._stop(proc, argv)
+                    raise StepFailed(f"{argv[0]} timed out after {timeout}s")
+                if exited_at is None and proc.poll() is not None:
+                    exited_at = now
+                if exited_at is not None and now - exited_at >= EXIT_GRACE:
+                    take(decoder.decode(b"", final=True), final=True)
+                    self.log(f"  {os.path.basename(argv[0])} exited, but something it started "
+                             "still holds its output")
+                    self._stop(proc, argv)
+                    break
+                limit = deadline if exited_at is None else min(deadline, exited_at + EXIT_GRACE)
+                if not sel.select(min(limit - now, POLL_EVERY)):
+                    continue
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    take(decoder.decode(b"", final=True), final=True)
+                    break
+                take(decoder.decode(chunk))
+            try:
+                rc = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                self._stop(proc, argv)
+                raise StepFailed(f"{argv[0]} timed out after {timeout}s") from None
+        finally:
+            sel.close()
+            proc.stdout.close()
         if rc != 0:
             raise StepFailed(f"{os.path.basename(argv[0])} exited {rc}")
         return lines
+
+    def _stop(self, proc: subprocess.Popen, argv: list[str]) -> None:
+        """Kill proc's process group, waiting at most KILL_WAIT; never block on what is left."""
+        name = os.path.basename(argv[0])
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass                                # the group is already gone
+        except PermissionError:
+            self.log(f"  could not stop {name} (pid {proc.pid}): not ours to signal; "
+                     "leaving it running")
+            return
+        try:
+            proc.wait(timeout=KILL_WAIT)
+        except subprocess.TimeoutExpired:
+            self.log(f"  could not stop {name} (pid {proc.pid}) within {KILL_WAIT:g}s; "
+                     "leaving it running")
 
     def git(self, *args: str) -> None:
         self.run(["git", "-C", self.p.src, *args])
@@ -517,6 +591,10 @@ class Job:
 
     def promote(self) -> None:
         self.run([DOAS, "-n", ROOT_HELPER, "promote", self.p.id])
+
+
+def _utf8_decoder():
+    return codecs.getincrementaldecoder("utf-8")(errors="replace")
 
 
 def _reset_owner(ti: tarfile.TarInfo) -> tarfile.TarInfo:

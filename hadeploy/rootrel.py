@@ -44,11 +44,13 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 from . import APK, BACKUP_DIR, BUILD_DIR, BUILD_USER, RC_SERVICE, REGISTRY, ROOT_TMP, STATE_DIR, SU_EXEC
 from . import manifest as mf
@@ -57,6 +59,7 @@ from . import rootctl
 
 ROOT = "/"
 ROOT_UID = 0
+PROC = "/proc"
 INITD = "/etc/init.d"
 PERIODIC = "/etc/periodic"
 ADDUSER = "/usr/sbin/adduser"
@@ -72,6 +75,13 @@ MAX_DEPTH = 128                    # directory depth in a build output or a data
 BUILD_TIMEOUT = 900
 SQLITE_TIMEOUT = 600
 MIGRATE_TIMEOUT = 900
+APK_TIMEOUT = 600                  # apk add, which downloads
+APK_INFO_TIMEOUT = 60              # apk info -e, local
+USER_TIMEOUT = 60                  # adduser, addgroup
+STOP_TIMEOUT = 120                 # rc-service <service> stop in restore
+KILL_WAIT = 10                     # seconds to wait for a killed process group's leader
+SWEEP_ROUNDS = 50                  # passes over /proc when stopping what the build left running
+SWEEP_PAUSE = 0.05
 SQLITE_MAGIC = b"SQLite format 3\x00"
 SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 BUILD_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -86,8 +96,87 @@ class RelError(Exception):
 
 
 def _run(argv: list[str], **kw) -> subprocess.CompletedProcess:
-    """Every external command goes through here, so tests can replace it."""
-    return subprocess.run(argv, **kw)
+    """Every external command goes through here, so tests can replace it.
+
+    Takes subprocess.run's arguments. With start_new_session=True and a timeout, the command is
+    its own process group, and a timeout kills that whole group, not only the command, before
+    TimeoutExpired is raised as subprocess.run raises it."""
+    if not kw.get("start_new_session") or kw.get("timeout") is None:
+        return subprocess.run(argv, **kw)
+    kw = dict(kw)
+    timeout = kw.pop("timeout")
+    if kw.pop("capture_output", False):
+        kw["stdout"] = kw["stderr"] = subprocess.PIPE
+    proc = subprocess.Popen(argv, **kw)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except BaseException:                   # the timeout, or an interrupt: leave nothing behind
+        _kill_group(proc)
+        raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=KILL_WAIT)
+    except subprocess.TimeoutExpired:
+        print(f"{os.path.basename(proc.args[0])} (pid {proc.pid}) did not stop after SIGKILL",
+              file=sys.stderr)
+    for f in (proc.stdout, proc.stderr):
+        if f is not None:
+            f.close()
+
+
+def _uid_pids(uid: int) -> list[int]:
+    """Live processes whose real, effective, or saved uid is `uid`, read from /proc."""
+    pids = []
+    for name in os.listdir(PROC):
+        if not name.isdigit():
+            continue
+        try:
+            with open(os.path.join(PROC, name, "status"), encoding="utf-8", errors="replace") as f:
+                fields = dict(line.split(":", 1) for line in f if ":" in line)
+        except OSError:                     # gone since the listing
+            continue
+        state, uids = fields.get("State", "").split(), fields.get("Uid", "").split()
+        if not state or state[0] in ("Z", "X") or len(uids) < 3:
+            continue                        # a zombie is already dead; its parent reaps it
+        try:
+            if uid in {int(u) for u in uids[:3]}:
+                pids.append(int(name))
+        except ValueError:
+            continue
+    return pids
+
+
+def _sweep_uid(uid: int) -> int:
+    """Kill every process owned by `uid`; the number of processes signalled.
+
+    Only for BUILD_USER after a build: one build runs at a time (the global lock), and nothing
+    else runs as that user, so whatever is left is the build's. Repeats until a pass over /proc
+    finds nothing, so a process that forks while it is being killed is caught on the next pass."""
+    if uid in (0, os.getuid()):
+        raise RelError(f"refusing to stop every process of uid {uid}")
+    killed: set[int] = set()
+    for _ in range(SWEEP_ROUNDS):
+        pids = _uid_pids(uid)
+        if not pids:
+            return len(killed)
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                killed.add(pid)
+            except ProcessLookupError:
+                pass
+        time.sleep(SWEEP_PAUSE)
+    if left := _uid_pids(uid):
+        print(f"{len(left)} processes of {BUILD_USER} are still running after "
+              f"{SWEEP_ROUNDS} passes: {' '.join(map(str, left[:10]))}", file=sys.stderr)
+    return len(killed)
 
 
 def _load_projects() -> dict[str, reg.Project]:
@@ -441,9 +530,15 @@ def build(pid: str) -> int:
                 print(f"building {p.id} {sha[:7]} as {BUILD_USER}: {' '.join(m.build)}", flush=True)
                 try:
                     r = _run([SU_EXEC, BUILD_USER, *m.build], cwd=src, env=env,
-                             stdin=subprocess.DEVNULL, timeout=BUILD_TIMEOUT)
+                             stdin=subprocess.DEVNULL, timeout=BUILD_TIMEOUT,
+                             start_new_session=True)
                 except subprocess.TimeoutExpired:
                     raise RelError(f"build timed out after {BUILD_TIMEOUT} s") from None
+                finally:
+                    # Before the output is copied and the scratch removed, whatever the result:
+                    # the build user runs the build and nothing else, so nothing outlives it.
+                    if n := _sweep_uid(build_uid):
+                        print(f"stopped {n} processes the build left running", flush=True)
                 if r.returncode != 0:
                     raise RelError(f"build exited {r.returncode}")
 
@@ -476,10 +571,22 @@ def build(pid: str) -> int:
 
 # ---------------------------------------------------------------- apply-system
 
-def _check(argv: list[str], what: str) -> None:
-    r = _run(argv, stdin=subprocess.DEVNULL)
+def _check(argv: list[str], what: str, timeout: int) -> None:
+    try:
+        r = _run(argv, stdin=subprocess.DEVNULL, timeout=timeout, start_new_session=True)
+    except subprocess.TimeoutExpired:
+        raise RelError(f"{what} timed out after {timeout} s: {' '.join(argv)}") from None
     if r.returncode != 0:
         raise RelError(f"{what} failed: {' '.join(argv)} exited {r.returncode}")
+
+
+def _apk_has(pkg: str) -> bool:
+    try:
+        r = _run([APK, "info", "-e", pkg], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                 stderr=subprocess.DEVNULL, timeout=APK_INFO_TIMEOUT, start_new_session=True)
+    except subprocess.TimeoutExpired:
+        raise RelError(f"apk info -e {pkg} timed out after {APK_INFO_TIMEOUT} s") from None
+    return r.returncode == 0
 
 
 def _install(path: str, data: bytes, mode: int) -> bool:
@@ -575,17 +682,16 @@ def apply_system(pid: str) -> int:
 
     user = m.service_user
     if not _group_exists(user):
-        _check([ADDGROUP, "-S", user], "creating the group")
+        _check([ADDGROUP, "-S", user], "creating the group", USER_TIMEOUT)
         changed.add("user")
     if not _user_exists(user):
-        _check([ADDUSER, "-S", "-D", "-H", "-s", "/sbin/nologin", "-G", user, user], "creating the user")
+        _check([ADDUSER, "-S", "-D", "-H", "-s", "/sbin/nologin", "-G", user, user],
+               "creating the user", USER_TIMEOUT)
         changed.add("user")
 
-    missing = [pkg for pkg in m.apk_packages
-               if _run([APK, "info", "-e", pkg], stdin=subprocess.DEVNULL,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0]
+    missing = [pkg for pkg in m.apk_packages if not _apk_has(pkg)]
     if missing:
-        _check([APK, "add", "--no-cache", *missing], "apk add")
+        _check([APK, "add", "--no-cache", *missing], "apk add", APK_TIMEOUT)
         changed.add("packages")
 
     for service, data in init.items():
@@ -741,7 +847,8 @@ class _Snap:
             try:
                 r = _run([SU_EXEC, self.user, PYTHON, "-I", "-c", _SQLITE_BACKUP, host],
                          stdin=subprocess.DEVNULL, stdout=out, cwd="/",
-                         env={"PATH": BUILD_PATH, "HOME": "/"}, timeout=SQLITE_TIMEOUT)
+                         env={"PATH": BUILD_PATH, "HOME": "/"}, timeout=SQLITE_TIMEOUT,
+                         start_new_session=True)
             except subprocess.TimeoutExpired:
                 raise RelError(f"SQLite backup of {logical} timed out") from None
             if r.returncode != 0:
@@ -910,7 +1017,7 @@ def restore(pid: str) -> int:
 
         for s in p.services:
             if os.path.lexists(os.path.join(INITD, s)):
-                _check([RC_SERVICE, s, "stop"], f"stopping {s}")
+                _check([RC_SERVICE, s, "stop"], f"stopping {s}", STOP_TIMEOUT)
         walker = _Restore(m.snapshot_exclude)
         for sfd, dfd, d in fds:
             walker.dir(sfd, dfd, d, 0)
@@ -963,7 +1070,7 @@ def migrate(pid: str) -> int:
     print(f"migrating {p.id} {sha[:7]} as {m.service_user}: {' '.join(m.migrate)}", flush=True)
     try:
         r = _run([SU_EXEC, m.service_user, *m.migrate], cwd=_host(release_dir(p, sha)), env=env,
-                 stdin=subprocess.DEVNULL, timeout=MIGRATE_TIMEOUT)
+                 stdin=subprocess.DEVNULL, timeout=MIGRATE_TIMEOUT, start_new_session=True)
     except subprocess.TimeoutExpired:
         raise RelError(f"migrate timed out after {MIGRATE_TIMEOUT} s") from None
     if r.returncode != 0:

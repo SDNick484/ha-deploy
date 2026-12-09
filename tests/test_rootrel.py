@@ -10,11 +10,13 @@ import io
 import itertools
 import json
 import os
+import signal
 import socket
 import sqlite3
 import stat
 import subprocess
 import tarfile
+import time
 import types
 
 import pytest
@@ -94,6 +96,7 @@ def world(tmp_path, monkeypatch):
     w.runs, w.users, w.groups, w.packages = [], set(), set(), set()
     w.build_impl = _default_build
     w.fail_build = 0
+    w.sweeps = []
 
     for name, value in {"ROOT": str(w.root), "STATE_DIR": str(w.state), "BUILD_DIR": str(w.build_dir),
                         "BACKUP_DIR": str(w.backups), "ROOT_TMP": str(w.root_tmp),
@@ -131,6 +134,9 @@ def world(tmp_path, monkeypatch):
         return ok
 
     monkeypatch.setattr(rootrel, "_run", fake_run)
+    # The build user is mapped to us here, so a real sweep by uid would kill the test run.
+    monkeypatch.setattr(rootrel, "_sweep_uid", lambda uid: w.sweeps.append(
+        (uid, len(w.runs), (w.build_dir / "sample").is_dir())) or 0)
     clock = itertools.count()
     monkeypatch.setattr(rootrel, "_now", lambda: dt.datetime(2026, 12, 3, 10, 0, 0) + dt.timedelta(seconds=next(clock)))
 
@@ -314,6 +320,48 @@ def test_build_output_not_written_by_the_build_user_is_refused(world, monkeypatc
         monkeypatch.setattr(os, "chown", lambda *a, **k: None)
     with pytest.raises(rootrel.RelError, match="not written by"):
         rootrel.build("sample")
+
+
+def test_build_is_started_in_its_own_session_with_a_time_limit(world):
+    rootrel.build("sample")
+    [(argv, kw)] = [(a, k) for a, k in world.runs if a[:2] == [SU_EXEC, "deploy-build"]]
+    assert kw["start_new_session"] is True and kw["timeout"] == rootrel.BUILD_TIMEOUT
+
+
+def test_build_user_is_swept_after_a_passing_build_before_the_scratch_goes(world):
+    rootrel.build("sample")
+    assert (world.release / "COMMIT").is_file()
+    # once, right after the build command, while the scratch directory is still there
+    assert world.sweeps == [(os.getuid(), 1, True)]
+    assert not (world.build_dir / "sample").exists() or not os.listdir(world.build_dir / "sample")
+
+
+def test_build_user_is_swept_after_a_failing_build(world):
+    world.fail_build = 2
+    with pytest.raises(rootrel.RelError, match="exited 2"):
+        rootrel.build("sample")
+    assert world.sweeps == [(os.getuid(), 1, True)]
+
+
+def test_build_user_is_swept_after_a_timed_out_build(world, monkeypatch):
+    run = rootrel._run
+
+    def timing_out(argv, **kw):
+        if argv[:2] == [SU_EXEC, "deploy-build"]:
+            world.runs.append((argv, kw))
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+        return run(argv, **kw)
+    monkeypatch.setattr(rootrel, "_run", timing_out)
+    with pytest.raises(rootrel.RelError, match="timed out"):
+        rootrel.build("sample")
+    assert world.sweeps == [(os.getuid(), 1, True)]
+    assert not (world.dest / "releases").exists() or not os.listdir(world.dest / "releases")
+
+
+def test_build_reports_the_processes_the_sweep_stopped(world, monkeypatch, capsys):
+    monkeypatch.setattr(rootrel, "_sweep_uid", lambda uid: 3)
+    rootrel.build("sample")
+    assert "stopped 3 processes the build left running" in capsys.readouterr().out
 
 
 def test_build_refuses_a_dest_others_can_write(world):
@@ -829,3 +877,143 @@ def test_main_refuses_promote_for_a_release_project(world, monkeypatch, capsys):
     monkeypatch.setattr(registry, "load", lambda *a, **k: world.projects)
     assert rootctl.main(["promote", "sample"]) == 1
     assert "release" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- process control
+
+def _alive(pid):
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            return not any(l.startswith("State:") and l.split()[1] in ("Z", "X") for l in f)
+    except OSError:                         # gone, even while its status was being read
+        return False
+
+
+def _gone(pid, within=3.0):
+    end = time.monotonic() + within
+    while time.monotonic() < end:
+        if not _alive(pid):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_run_timeout_kills_the_whole_process_group(tmp_path):
+    pidfile = tmp_path / "pid"
+    t0 = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        rootrel._run(["sh", "-c", 'sleep 30 & echo $! > "$1"; wait', "sh", str(pidfile)],
+                     stdin=subprocess.DEVNULL, timeout=1, start_new_session=True)
+    assert time.monotonic() - t0 < 5
+    grandchild = int(pidfile.read_text())
+    assert _gone(grandchild)
+
+
+def test_run_without_a_session_returns_like_subprocess_run():
+    r = rootrel._run(["sh", "-c", "echo out; exit 3"], capture_output=True, text=True, timeout=10)
+    assert (r.returncode, r.stdout) == (3, "out\n")
+    r = rootrel._run(["sh", "-c", "echo out; exit 4"], capture_output=True, text=True, timeout=10,
+                     start_new_session=True)
+    assert (r.returncode, r.stdout) == (4, "out\n")
+
+
+def _fake_proc(tmp_path, entries):
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    (proc / "self").mkdir()
+    for pid, (state, uids) in entries.items():
+        (proc / str(pid)).mkdir()
+        (proc / str(pid) / "status").write_text(
+            f"Name:\tx\nState:\t{state} (x)\nUid:\t{uids}\nGid:\t0\t0\t0\t0\n")
+    return proc
+
+
+def test_sweep_kills_every_live_process_of_the_uid(tmp_path, monkeypatch):
+    proc = _fake_proc(tmp_path, {
+        101: ("S", "4242\t4242\t4242\t4242"),     # the build user's
+        102: ("Z", "4242\t4242\t4242\t4242"),     # a zombie: already dead
+        103: ("R", "1000\t1000\t1000\t1000"),     # someone else's
+        104: ("S", "4242\t0\t0\t0"),              # a setuid program the build user ran
+        105: ("S", "1000\t1000\t4242\t1000"),     # saved uid
+    })
+    killed = []
+
+    def kill(pid, sig):
+        assert sig == signal.SIGKILL
+        killed.append(pid)
+        (proc / str(pid) / "status").unlink()
+        (proc / str(pid)).rmdir()
+    monkeypatch.setattr(rootrel, "PROC", str(proc))
+    monkeypatch.setattr(rootrel, "SWEEP_PAUSE", 0)
+    monkeypatch.setattr(os, "kill", kill)
+    assert rootrel._sweep_uid(4242) == 3
+    assert sorted(killed) == [101, 104, 105]
+
+
+def test_sweep_gives_up_after_its_passes_and_says_so(tmp_path, monkeypatch, capsys):
+    proc = _fake_proc(tmp_path, {101: ("S", "4242\t4242\t4242\t4242")})
+    kills = []
+    monkeypatch.setattr(rootrel, "PROC", str(proc))
+    monkeypatch.setattr(rootrel, "SWEEP_PAUSE", 0)
+    monkeypatch.setattr(os, "kill", lambda pid, sig: kills.append(pid))
+    assert rootrel._sweep_uid(4242) == 1
+    assert len(kills) == rootrel.SWEEP_ROUNDS
+    assert "still running" in capsys.readouterr().err
+
+
+def test_sweep_refuses_root_and_its_own_uid(monkeypatch):
+    monkeypatch.setattr(os, "kill", lambda pid, sig: pytest.fail("signalled something"))
+    for uid in {0, os.getuid()}:
+        with pytest.raises(rootrel.RelError, match="refusing"):
+            rootrel._sweep_uid(uid)
+
+
+def test_the_sqlite_backup_runs_in_its_own_session(live):
+    live.sweeps.clear()
+    snap(live)
+    sqlite_runs = [kw for a, kw in live.runs if a[0] == SU_EXEC and a[2] == rootrel.PYTHON]
+    assert sqlite_runs and all(kw["start_new_session"] and kw["timeout"] for kw in sqlite_runs)
+    assert not live.sweeps                  # the app runs as the service user: never swept
+
+
+def test_migrate_runs_in_its_own_session(world):
+    world.build(SHA, MIGRATE)
+    world.sweeps.clear()
+    world.runs.clear()
+    rootrel.migrate("sample")
+    [(_, kw)] = world.runs
+    assert kw["start_new_session"] is True and kw["timeout"] == rootrel.MIGRATE_TIMEOUT
+    assert not world.sweeps
+
+
+def test_every_external_command_has_a_time_limit(built, live, monkeypatch):
+    snap(live)
+    (live.initd / "sample").write_text("#!/sbin/openrc-run\n")
+    built.users.clear()
+    built.groups.clear()
+    built.packages.clear()
+    built.runs.clear()
+    rootrel.apply_system("sample")
+    live.request(snapshot=sorted(n for n in os.listdir(live.backups / "sample")
+                                 if rootrel.SNAP_RE.match(n))[-1])
+    rootrel.restore("sample")
+    names = {os.path.basename(a[0]) for a, _ in built.runs}
+    assert {"addgroup", "adduser", "apk", "rc-service"} <= names
+    assert all(kw.get("timeout") and kw.get("start_new_session") for _, kw in built.runs)
+
+
+@pytest.mark.parametrize("cmd, verb", [(rootrel.APK, "apply_system"), (rootctl.RC_SERVICE, "restore")])
+def test_a_command_over_its_time_limit_is_an_error(live, monkeypatch, cmd, verb):
+    name = snap(live)
+    (live.initd / "sample").write_text("#!/sbin/openrc-run\n")
+    live.packages.clear()
+    run = rootrel._run
+
+    def slow(argv, **kw):
+        if argv[0] == cmd:
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+        return run(argv, **kw)
+    monkeypatch.setattr(rootrel, "_run", slow)
+    live.request(snapshot=name)
+    with pytest.raises(rootrel.RelError, match="timed out"):
+        getattr(rootrel, verb)("sample")
