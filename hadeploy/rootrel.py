@@ -725,15 +725,26 @@ def apply_system(pid: str) -> int:
 # ---------------------------------------------------------------- snapshot and restore
 
 # Run as the service user: back up one database with the online backup API to a private
-# temporary file, then stream it to stdout, which is a root-owned file in the snapshot.
+# temporary file, check that copy with PRAGMA quick_check (never the live database), then
+# stream it to stdout, which is a root-owned file in the snapshot. A failed check exits 1
+# with one line on stderr starting "quick_check failed: ".
 _SQLITE_BACKUP = """\
 import pathlib, shutil, sqlite3, sys, tempfile
 src = sqlite3.connect(pathlib.Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True, timeout=30)
 with tempfile.TemporaryDirectory() as d:
     dst = sqlite3.connect(d + "/copy.db")
-    src.backup(dst)
+    try:
+        src.backup(dst)
+    except sqlite3.DatabaseError as e:
+        sys.exit("backup failed: " + " ".join(str(e).split()))
+    try:
+        verdict = [row[0] for row in dst.execute("PRAGMA quick_check")]
+    except sqlite3.DatabaseError as e:
+        verdict = [str(e)]
     dst.close()
     src.close()
+    if verdict != ["ok"]:
+        sys.exit("quick_check failed: " + " ".join(" ".join(verdict).split()))
     with open(d + "/copy.db", "rb") as f:
         shutil.copyfileobj(f, sys.stdout.buffer)
 """
@@ -846,13 +857,15 @@ class _Snap:
         with os.fdopen(wfd, "wb") as out:
             try:
                 r = _run([SU_EXEC, self.user, PYTHON, "-I", "-c", _SQLITE_BACKUP, host],
-                         stdin=subprocess.DEVNULL, stdout=out, cwd="/",
+                         stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.PIPE, cwd="/",
                          env={"PATH": BUILD_PATH, "HOME": "/"}, timeout=SQLITE_TIMEOUT,
                          start_new_session=True)
             except subprocess.TimeoutExpired:
                 raise RelError(f"SQLite backup of {logical} timed out") from None
             if r.returncode != 0:
-                raise RelError(f"SQLite backup of {logical} as {self.user} exited {r.returncode}")
+                lines = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+                why = f": {lines[-1][:300]}" if lines else ""
+                raise RelError(f"SQLite backup of {logical} as {self.user} exited {r.returncode}{why}")
             out.flush()
             _keep_attrs(out.fileno(), st)
         with open(target, "rb") as f:
