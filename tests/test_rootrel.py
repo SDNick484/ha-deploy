@@ -623,6 +623,30 @@ def test_snapshot_copies_sqlite_with_the_online_backup(live):
     assert sqlite_runs and all(a[1] == "sample" for a, _ in sqlite_runs)     # never as root
 
 
+def _damaged_db(path):
+    """Page 2 gets an invalid page type: the online backup copies it, PRAGMA quick_check does not."""
+    _db(path, rows=[(i, "x" * 200) for i in range(400)])
+    data = bytearray(path.read_bytes())
+    page_size = int.from_bytes(data[16:18], "big") or 65536
+    data[page_size] = 0x07
+    path.write_bytes(bytes(data))
+
+
+def test_snapshot_checks_the_sqlite_copy_with_quick_check(live):
+    name = snap(live)
+    assert rows(live.backups / "sample" / name / "0" / "app.db") == ORIGINAL_ROWS
+    scripts = [a[-2] for a, _ in live.runs if a[0] == SU_EXEC and a[2] == rootrel.PYTHON]
+    assert scripts and all("PRAGMA quick_check" in s for s in scripts)
+
+
+def test_snapshot_fails_on_a_damaged_sqlite_copy_and_leaves_no_snapshot(live):
+    (live.data / "app.db").unlink()
+    _damaged_db(live.data / "app.db")
+    with pytest.raises(rootrel.RelError, match=r"/var/lib/sample/app\.db.*quick_check failed"):
+        rootrel.snapshot("sample")
+    assert os.listdir(live.backups / "sample") == []      # no final snapshot, no .partial
+
+
 def test_snapshot_copies_other_files_with_owner_and_mode(live):
     name = snap(live)
     copy = live.backups / "sample" / name / "0"
