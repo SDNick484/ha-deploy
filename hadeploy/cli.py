@@ -5,6 +5,13 @@
                                           top-level files in a checkout that files= doesn't list
                                           (silence deliberate ones with noship=)
   ha-deploy list                          projects with checkout / deployed / remote SHAs
+  ha-deploy list --json                   the same as JSON; a release-mode project shows running, target,
+                                          waiting reason, hold, the number of bad commits, and last result
+                                          (the table shows those too)
+  ha-deploy doctor                        read-only health report of the deployer: crond, the poll's cron
+                                          line, heartbeat, event outbox, build lock, logrotate, GITHUB_TOKEN,
+                                          and each release-mode app; OK, WARN, or FAIL per line, exit 1
+                                          when any FAIL
   ha-deploy run <id> <action>             run an action locally (same locks as the listener)
   ha-deploy baseline <id> [--sha SHA]     record what is installed in /opt today
                                           (default: work it out from /opt and the git history)
@@ -42,6 +49,7 @@ import time
 import uuid
 
 from . import ACTIONS, ENV_FILE, REGISTRY, discovery, guard, holds, jobs, manifest, mqttclient, registry
+from . import DEPLOY_USER
 
 
 def _blob_sha(path: str) -> str:
@@ -157,13 +165,47 @@ def cmd_check(projects, env) -> int:
     return 1 if missing or bad_id or tls_errors else 0
 
 
-def cmd_list(projects) -> int:
-    print(f"{'project':18} {'recipe':6} {'checkout':8} {'deployed':8} {'origin':8} behind dirty")
-    for p in projects.values():
-        info, st = jobs.git_info(p), jobs.StateStore(p).load()
-        print(f"{p.id:18} {p.recipe:6} {str(info.get('sha'))[:7]:8} "
-              f"{str(st.get('deployed_sha'))[:7]:8} {str(info.get('remote_sha'))[:7]:8} "
-              f"{str(info.get('behind')):6} {info.get('dirty')}" + (f"  !! {info['error']}" if info.get("error") else ""))
+def _list_row(p: registry.Project) -> dict:
+    """One project as the `list` table and `list --json` show it; release mode reads only the status
+    and hold files, recipe mode also the checkout."""
+    if p.mode == "release":
+        from . import status
+        st = status.read(p)
+        hold = holds.get(p)
+        return {"id": p.id, "mode": "release", "recipe": p.recipe, "running": st["running"],
+                "target": st["target"], "waiting": st["waiting"]["reason"] if st["waiting"] else None,
+                "waiting_since": st["waiting"]["since"] if st["waiting"] else None,
+                "held": hold is not None, "hold": hold, "bad": len(st["bad"]),
+                "result": st["result"], "result_at": st["result_at"]}
+    info, st = jobs.git_info(p), jobs.StateStore(p).load()
+    row = {"id": p.id, "mode": "recipe", "recipe": p.recipe, "checkout": info.get("sha"),
+           "deployed": st.get("deployed_sha"), "origin": info.get("remote_sha"),
+           "behind": info.get("behind"), "dirty": info.get("dirty")}
+    if info.get("error"):
+        row["error"] = info["error"]
+    return row
+
+
+def cmd_list(projects, as_json: bool = False) -> int:
+    rows = [_list_row(p) for p in projects.values()]
+    if as_json:
+        print(json.dumps(rows, indent=1))
+        return 0
+    recipe = [r for r in rows if r["mode"] == "recipe"]
+    release = [r for r in rows if r["mode"] == "release"]
+    if recipe or not release:
+        print(f"{'project':18} {'recipe':6} {'checkout':8} {'deployed':8} {'origin':8} behind dirty")
+    for r in recipe:
+        print(f"{r['id']:18} {r['recipe']:6} {str(r['checkout'])[:7]:8} "
+              f"{str(r['deployed'])[:7]:8} {str(r['origin'])[:7]:8} "
+              f"{str(r['behind']):6} {r['dirty']}" + (f"  !! {r['error']}" if r.get("error") else ""))
+    if release:
+        if recipe:
+            print()
+        print(f"{'project':18} {'running':8} {'target':8} {'waiting':19} {'held':5} {'bad':3} result")
+        for r in release:
+            print(f"{r['id']:18} {str(r['running'])[:7]:8} {str(r['target'])[:7]:8} "
+                  f"{str(r['waiting'] or '-'):19} {'yes' if r['held'] else 'no':5} {r['bad']:<3} {r['result'] or '-'}")
     return 0
 
 
@@ -355,13 +397,291 @@ def cmd_manifest_check(path: str, project_id: str | None) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- doctor
+
+CRONTAB = f"/etc/crontabs/{DEPLOY_USER}"
+PROC = "/proc"
+HEARTBEAT_MAX_AGE = 30 * 60       # seconds; Workbench flags the deployer at the same age
+OUTBOX_FAIL_AGE = 6 * 3600        # events undelivered this long: several poll runs could not reach the broker
+CHECK_TIMEOUT = 60                # seconds for the one probe that runs other code (`check`)
+LOGROTATE_PATH = "/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin"
+
+
+def _age(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 90:
+        return f"{seconds}s"
+    if seconds < 90 * 60:
+        return f"{round(seconds / 60)}m"
+    if seconds < 48 * 3600:
+        return f"{round(seconds / 3600)}h"
+    return f"{round(seconds / 86400)}d"
+
+
+def _read_json(path: str):
+    """(data, None), or (None, why) when the file is missing, unreadable, or not JSON."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f), None
+    except FileNotFoundError:
+        return None, "missing"
+    except PermissionError:
+        return None, "not readable by this user"
+    except (OSError, ValueError) as e:
+        return None, f"unreadable ({e.__class__.__name__})"
+
+
+def _deadline(seconds: int):
+    import contextlib
+    import signal
+
+    @contextlib.contextmanager
+    def guard():
+        def alarm(_signum, _frame):
+            raise TimeoutError(f"no result within {seconds}s")
+        old = signal.signal(signal.SIGALRM, alarm)
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        try:
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old)
+    return guard()
+
+
+def _doctor_config(projects, env) -> tuple[str, str]:
+    """`check`, as it is, with its output captured: FAIL when it exits 1, WARN when it printed a warning."""
+    import contextlib
+    import io
+    buf = io.StringIO()
+    try:
+        with _deadline(CHECK_TIMEOUT), contextlib.redirect_stdout(buf):
+            rc = cmd_check(projects, env)
+    except Exception as e:  # noqa: BLE001 - a probe that cannot run is a warning, with the reason
+        return "WARN", f"ha-deploy check could not run: {e.__class__.__name__}: {e}"
+    lines = [ln.strip() for ln in buf.getvalue().splitlines() if ln.strip()]
+    first = f"{len(projects)} projects, env file read"
+    if rc:
+        return "FAIL", "ha-deploy check fails:\n" + "\n".join(lines)
+    if any("WARNING" in ln for ln in lines):
+        return "WARN", first + "; ha-deploy check warns:\n" + "\n".join(ln for ln in lines if "WARNING" in ln)
+    return "OK", first
+
+
+def _doctor_crond() -> tuple[str, str]:
+    try:
+        entries = os.listdir(PROC)
+    except OSError as e:
+        return "WARN", f"cannot look for crond, {PROC} is not readable: {e.strerror or e}"
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            with open(os.path.join(PROC, name, "comm"), encoding="utf-8") as f:
+                comm = f.read().strip()
+        except OSError:
+            continue                    # the process ended, or belongs to someone hidepid hides
+        if comm == "crond":
+            return "OK", f"running (pid {name})"
+    return "FAIL", "crond is not running, so nothing polls (rc-update add crond default && rc-service crond start)"
+
+
+def _doctor_crontab() -> tuple[str, str]:
+    try:
+        with open(CRONTAB, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return "FAIL", f"{CRONTAB} does not exist, so nothing polls (install.sh creates it)"
+    except PermissionError:
+        return "WARN", f"{CRONTAB} cannot be read as {DEPLOY_USER} (crontabs are usually root-only); check it as root"
+    except OSError as e:
+        return "WARN", f"{CRONTAB} cannot be read: {e.strerror or e}"
+    active = [ln for ln in lines if "ha-deploy poll" in ln and not ln.lstrip().startswith("#")]
+    if active:
+        return "OK", f"poll line present in {CRONTAB}"
+    if any("ha-deploy poll" in ln for ln in lines):
+        return "FAIL", f"the poll line in {CRONTAB} is commented out: automatic deploys are paused"
+    return "FAIL", f"{CRONTAB} has no ha-deploy poll line"
+
+
+def _doctor_heartbeat(now: float) -> tuple[str, str]:
+    from . import notify, status
+    path = os.path.join(status.STATUS_DIR, "heartbeat.json")
+    hb, why = _read_json(path)
+    if why == "missing":
+        return "FAIL", f"{path} does not exist: no poll run has finished on this host"
+    if why:
+        return "WARN", f"{path} is {why}"
+    at = notify._epoch(hb.get("at")) if isinstance(hb, dict) else None
+    if at is None:
+        return "FAIL", f"{path} has no valid time"
+    age = now - at
+    problems = hb.get("problems") if isinstance(hb.get("problems"), list) else []
+    named = ", ".join(str(s) for s in problems)
+    if age > HEARTBEAT_MAX_AGE:
+        return "FAIL", f"last run finished {_age(age)} ago (more than {HEARTBEAT_MAX_AGE // 60} minutes)" + \
+            (f"; its problems: {named}" if named else "")
+    if age < -300:
+        return "WARN", f"the heartbeat is dated {_age(-age)} in the future; check the clock"
+    if problems or hb.get("ok") is False:
+        return "WARN", f"last run {_age(age)} ago, problems: {named or 'ok is false'}"
+    return "OK", f"last run {_age(age)} ago, no problems"
+
+
+def _doctor_outbox(now: float) -> tuple[str, str]:
+    from . import notify
+    path = os.path.join(jobs.STATE_DIR, "outbox.json")
+    data, why = _read_json(path)
+    if why == "missing":
+        return "OK", "empty"
+    if why:
+        return "WARN", f"{path} is {why}"
+    entries = data if isinstance(data, list) else []
+    times = [t for t in (notify._epoch(e["payload"].get("at")) for e in entries
+                         if isinstance(e, dict) and isinstance(e.get("payload"), dict)) if t is not None]
+    if not entries:
+        return "OK", "empty"
+    if not times:
+        return "WARN", f"{len(entries)} entries waiting, none with a readable time"
+    age = now - min(times)
+    text = f"{len(entries)} events waiting, the oldest {_age(age)} old (the broker was unreachable)"
+    return ("FAIL" if age > OUTBOX_FAIL_AGE else "WARN"), text
+
+
+def _doctor_build_lock() -> tuple[str, str]:
+    import fcntl
+    from . import poll
+    path = poll._lock_path()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return "OK", "free"
+    except OSError as e:
+        return "WARN", f"{path} cannot be opened: {e.strerror or e}"
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        except OSError as e:
+            return "WARN", f"cannot test {path}: {e.strerror or e}"
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return "OK", "free"
+    finally:
+        os.close(fd)
+    rec = poll._load_json(path)
+    started, pid = rec.get("started"), rec.get("pid")
+    if type(started) in (int, float) and poll._pid_alive(pid):
+        held = time.time() - started
+        if held >= poll.LOCK_STALE_AFTER:
+            return "FAIL", f"held by poll run pid {pid} for {_age(held)} (a run should take minutes)"
+        return "OK", f"held by poll run pid {pid} for {_age(held)}"
+    return "WARN", "held by a job that left no record (a button deploy or `ha-deploy run`); cannot tell for how long"
+
+
+def _doctor_logrotate() -> tuple[str, str]:
+    import shutil
+    path = os.pathsep.join(filter(None, [os.environ.get("PATH"), LOGROTATE_PATH]))
+    found = shutil.which("logrotate", path=path)
+    if found:
+        return "OK", found
+    return "WARN", "logrotate is not installed, so listener.log and poll.log grow without bound (apk add logrotate)"
+
+
+def _doctor_token(projects, env) -> tuple[str, str]:
+    release = [p for p in projects.values() if p.mode == "release"]
+    if (env.get("GITHUB_TOKEN") or "").strip():
+        return "OK", "GITHUB_TOKEN is set"
+    if len(release) > 1:
+        return "WARN", (f"{len(release)} release-mode projects poll GitHub without GITHUB_TOKEN, so they share "
+                        "the unauthenticated limit of 60 requests an hour; set it in the env file")
+    return "OK", "not needed (at most one release-mode project)"
+
+
+def _doctor_project(p: registry.Project) -> tuple[str, str]:
+    from . import status
+    st = status.read(p)
+    if st["result"] is None:
+        return "WARN", f"not adopted, so the poll skips it (ha-deploy adopt {p.id})"
+    held = " (held)" if holds.get(p) else ""
+    running = st["running"]
+    if not running:
+        return "FAIL", f"adopted, but the state file has no running release{held}"
+    try:
+        link = os.readlink(os.path.join(p.dest, "current"))
+    except OSError as e:
+        return "FAIL", f"adopted, but {p.dest}/current cannot be read: {e.strerror or e}{held}"
+    if link not in (f"releases/{running}", f"{p.dest}/releases/{running}"):
+        return "FAIL", (f"{p.dest}/current points at {link}, but the state file says {running[:7]} is running; "
+                        f"check the app by hand{held}")
+    return "OK", f"adopted, {p.dest}/current matches running {running[:7]}{held}"
+
+
+def doctor_results(projects, env, now: float, load_error: str | None = None) -> list[tuple[str, str, str]]:
+    """Every doctor check as (level, name, detail), in the order they are printed. `projects` and
+    `env` are None when they could not be loaded (that is the `config` line's FAIL)."""
+    out: list[tuple[str, str, str]] = []
+
+    def run(name, fn, *args):
+        try:
+            level, detail = fn(*args)
+        except Exception as e:  # noqa: BLE001 - a probe that cannot run is a warning, with the reason
+            level, detail = "WARN", f"could not run: {e.__class__.__name__}: {e}"
+        out.append((level, name, detail))
+
+    if load_error:
+        out.append(("FAIL", "config", load_error))
+    else:
+        run("config", _doctor_config, projects, env)
+    run("crond", _doctor_crond)
+    run("crontab", _doctor_crontab)
+    run("heartbeat", _doctor_heartbeat, now)
+    run("outbox", _doctor_outbox, now)
+    run("build lock", _doctor_build_lock)
+    run("logrotate", _doctor_logrotate)
+    if projects is not None:
+        run("github token", _doctor_token, projects, env or {})
+        for p in projects.values():
+            if p.mode == "release":
+                run(f"project {p.id}", _doctor_project, p)
+    return out
+
+
+def cmd_doctor() -> int:
+    """Read-only health report of the deployer itself; exit 1 when any line is a FAIL."""
+    from .listener import load_env
+    projects, env, load_error = None, None, None
+    try:
+        projects = registry.load(REGISTRY)
+    except (OSError, registry.RegistryError) as e:
+        load_error = f"cannot use the registry {REGISTRY}: {e}"
+    if projects is not None:
+        try:
+            env = load_env(ENV_FILE)
+        except OSError as e:
+            load_error = f"cannot read {ENV_FILE}: {e.strerror or e}"
+    results = doctor_results(projects, env, time.time(), load_error)
+    for level, name, detail in results:
+        head, *rest = detail.split("\n")
+        print(f"{level:4}  {name}: {head}")
+        for line in rest:
+            print(f"        {line}")
+    failed = sum(1 for level, _, _ in results if level == "FAIL")
+    warned = sum(1 for level, _, _ in results if level == "WARN")
+    print(f"{len(results)} checks: {failed} failed, {warned} warnings")
+    return 1 if failed else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="ha-deploy", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("serve")
     sub.add_parser("check")
-    sub.add_parser("list")
+    sub.add_parser("doctor")
+    ls = sub.add_parser("list")
+    ls.add_argument("--json", action="store_true")
     r = sub.add_parser("run")
     r.add_argument("project")
     r.add_argument("action", choices=ACTIONS)
@@ -399,6 +719,8 @@ def main(argv: list[str] | None = None) -> int:
     if os.geteuid() == 0:
         print("run ha-deploy as the deploy user: su -s /bin/sh deploy -c 'ha-deploy …'", file=sys.stderr)
         return 2
+    if a.cmd == "doctor":              # loads the registry itself: an unreadable one is a FAIL line
+        return cmd_doctor()
     projects = registry.load(REGISTRY)
 
     if a.cmd == "poll":
@@ -411,7 +733,7 @@ def main(argv: list[str] | None = None) -> int:
         from .listener import load_env
         return cmd_check(projects, load_env(ENV_FILE))
     if a.cmd == "list":
-        return cmd_list(projects)
+        return cmd_list(projects, a.json)
     if a.cmd == "pub":   # unknown projects allowed on purpose: that's one of the rejection tests
         from .listener import load_env
         return cmd_pub(load_env(ENV_FILE), a.project, a.action, a.age, a.retain, a.raw)
