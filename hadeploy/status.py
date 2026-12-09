@@ -12,6 +12,15 @@ STATUS_DIR/<id>.json is read by Workbench and logwatch, so its schema is a contr
 `result` is null until the project is adopted. `waiting` is null or {"reason", "since"};
 `hold` is null or {"reason", "by", "at", "pr"}. `bad` keeps the last 20 SHAs.
 
+STATUS_DIR/registry.json summarises the registry so a reader can tell which projects are still
+in recipe mode without reading /etc/ha-deploy/projects.conf:
+
+    {"schema": 1, "projects": [{"id": "sample", "name": "Sample", "mode": "recipe | release",
+      "recipe": "copy | node | wheel | release", "repo": "owner/name or null",
+      "src": "/srv/apps/app", "adopted": "true | false (release mode), null (recipe mode)"}]}
+
+It never carries health URLs, destinations, keys, or services.
+
 Every value is checked before it is written and an unknown field is a TypeError, so nothing
 else (a config value, a token, a health response) can reach the file by accident. Files are
 replaced atomically and are mode 0644: the directory is public on purpose.
@@ -148,6 +157,21 @@ def heartbeat(ok: bool, problems: list[str]) -> None:
         raise ValueError("heartbeat problems are short one-line names")
     _write_json(os.path.join(STATUS_DIR, "heartbeat.json"),
                 {"schema": SCHEMA, "at": utcnow(), "ok": bool(ok), "problems": list(problems)})
+
+
+def registry_summary(projects) -> dict:
+    """Write STATUS_DIR/registry.json: one entry per registered project, in registry order."""
+    entries = []
+    for p in (projects.values() if hasattr(projects, "values") else projects):
+        if not _line(p.name, 100):
+            raise ValueError(f"project {p.id}: name must be one short line")
+        release = p.mode == "release"
+        entries.append({"id": p.id, "name": p.name, "mode": p.mode, "recipe": p.recipe,
+                        "repo": p.repo if release else None, "src": p.src,
+                        "adopted": (read(p)["result"] is not None) if release else None})
+    out = {"schema": SCHEMA, "projects": entries}
+    _write_json(os.path.join(STATUS_DIR, "registry.json"), out)
+    return out
 
 
 def deploying(p: Project, on: bool) -> None:

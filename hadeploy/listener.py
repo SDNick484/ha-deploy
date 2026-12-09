@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import paho.mqtt.client as mqtt
 
-from . import ENV_FILE, REGISTRY, STATE_DIR, VERSION, discovery, holds, jobs, notify, registry
+from . import ENV_FILE, REGISTRY, STATE_DIR, VERSION, discovery, holds, jobs, notify, registry, status
 from .validate import Command, HoldCommand, Rejection, is_hold_topic, validate, validate_hold
 
 log = logging.getLogger("ha-deploy")
@@ -198,9 +198,16 @@ class Listener:
             return
         self.projects = new
         log.info("registry reloaded: %s", ", ".join(sorted(new)))
+        self.write_summary()
         if self.client.is_connected():
             self.publish_discovery()
             self.publish_everything()
+
+    def write_summary(self) -> None:
+        try:
+            status.registry_summary(self.projects)
+        except (OSError, ValueError) as e:
+            log.error("could not write the registry summary: %r", e)
 
     # ---------------------------------------------------------------- main loop
     def serve(self) -> None:
@@ -212,6 +219,7 @@ class Listener:
             signal.signal(signal.SIGHUP, lambda *_: threading.Thread(target=self.reload).start())
             signal.signal(signal.SIGTERM, shutdown)
             signal.signal(signal.SIGINT, shutdown)
+        self.write_summary()
         self.client.connect_async(self.host, self.port, keepalive=30)
         self.client.loop_start()
         log.info("ha-deploy %s listening on %s/+/set (%d projects)", VERSION, self.base, len(self.projects))

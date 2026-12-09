@@ -654,6 +654,13 @@ def test_heartbeat_is_written_at_the_end_of_every_run(world):
     assert hb["ok"] is False and hb["problems"] == ["sample:dirty_checkout"]
 
 
+def test_registry_summary_is_written_with_every_run(world):
+    path = os.path.join(status.STATUS_DIR, "registry.json")
+    world.run()
+    summary = json.load(open(path))
+    assert [(x["id"], x["mode"], x["adopted"]) for x in summary["projects"]] == [("sample", "release", True)]
+
+
 # ---------------------------------------------------------------- dry run
 
 def test_dry_run_writes_and_deploys_nothing(world):
@@ -664,6 +671,7 @@ def test_dry_run_writes_and_deploys_nothing(world):
     assert events == [Event("would_deploy", "sample", {"sha": NEW, "previous": OLD})]
     assert world.deploys == [] and open(os.path.join(status.STATUS_DIR, "sample.json")).read() == before
     assert not os.path.exists(os.path.join(status.STATUS_DIR, "heartbeat.json"))
+    assert not os.path.exists(os.path.join(status.STATUS_DIR, "registry.json"))
     assert not os.path.exists(os.path.join(jobs.STATE_DIR, "poll.json"))
     assert "target_seen" not in world.pstate()
 

@@ -102,3 +102,38 @@ def test_deploying_marker_on_and_off(p, tmp_path):
     status.deploying(p, False)
     assert not marker.exists()
     status.deploying(p, False)          # removing a missing marker is not an error
+
+
+# ---------------------------------------------------------------- registry summary
+
+RECIPE = ('notes name="Notes" recipe=copy src=/srv/apps/notes dest=/opt/notes service=notes '
+          'health=http://192.0.2.10:8801/healthz files="app.py static" ssh_key=/etc/ha-deploy/keys/notes')
+
+
+def test_registry_summary_lists_every_project_without_hosts_or_keys(p, tmp_path):
+    projects = registry.parse(RECIPE + "\n" + REL)
+    status.write(p, running=A, result="adopted")
+    out = status.registry_summary(projects)
+    path = tmp_path / "status" / "registry.json"
+    assert json.loads(path.read_text()) == out
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o644
+    assert out == {"schema": 1, "projects": [
+        {"id": "notes", "name": "Notes", "mode": "recipe", "recipe": "copy", "repo": None,
+         "src": "/srv/apps/notes", "adopted": None},
+        {"id": "sample", "name": "Sample", "mode": "release", "recipe": "release",
+         "repo": "example/app", "src": "/srv/apps/app", "adopted": True},
+    ]}
+    text = path.read_text()
+    assert "192.0.2.10" not in text and "keys" not in text and "/opt/" not in text
+
+
+def test_registry_summary_release_project_not_yet_adopted(p):
+    out = status.registry_summary({"sample": p})
+    assert out["projects"][0]["adopted"] is False
+
+
+def test_registry_summary_rejects_a_multi_line_name(p):
+    bad = registry.Project(**{**p.__dict__, "name": "two\nlines"})
+    with pytest.raises(ValueError):
+        status.registry_summary({"sample": bad})
+    assert not os.path.exists(os.path.join(status.STATUS_DIR, "registry.json"))

@@ -46,7 +46,7 @@ def commit(repo, files, msg):
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     import hadeploy
-    from hadeploy import cli, jobs, listener, registry, rootctl
+    from hadeploy import cli, jobs, listener, registry, rootctl, status
 
     root = tmp_path
     state, logs, rtmp, backups = (str(root / d) for d in ("state", "log", "roottmp", "backups"))
@@ -101,6 +101,7 @@ def world(tmp_path, monkeypatch):
                 monkeypatch.setattr(mod, name, val)
     for name, val in (("STATE_DIR", state), ("ROOT_TMP", rtmp), ("BACKUP_DIR", backups)):
         monkeypatch.setattr(rootctl, name, val)
+    monkeypatch.setattr(status, "STATUS_DIR", str(tmp_path / "status"))   # the listener writes registry.json
     monkeypatch.setattr(registry, "load", load)
     monkeypatch.setattr(rootctl.reg, "load", load)
     monkeypatch.setattr(jobs.Job, "promote", lambda self: (self.log("promote (in-process)"), rootctl.promote(self.p.id)))
