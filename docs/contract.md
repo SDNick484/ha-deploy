@@ -113,7 +113,12 @@ manifest is valid and inside the pins, and 1 otherwise, with each problem on std
 - `HADEPLOY_OUT` is an empty directory. Everything the app needs to run goes there. It is the
   whole release: nothing outside it is shipped.
 - `HADEPLOY_SHA` is the full 40 character commit being built.
-- The build has a 15 minute limit.
+- The build has a 15 minute limit. It runs in its own session, and at the limit its whole process
+  group is killed.
+- Nothing the build starts outlives it. When the build ends, whether it passed, failed, or ran out
+  of time, every process still running as `deploy-build` is killed, before the output is read. A
+  build that starts a server or daemon to test against must stop it before it exits, and must not
+  expect it to be there afterwards.
 - The output must be **relocatable**: it is built in one place and run from
   `/opt/<name>/releases/<sha>`. A Python app builds a venv inside `HADEPLOY_OUT` and starts with
   `/opt/<name>/current/venv/bin/python -m <module>`, never through a console script, because a
