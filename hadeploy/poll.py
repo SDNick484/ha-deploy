@@ -186,8 +186,12 @@ class Checkout:
         assert proc.stdout is not None
         data = proc.stdout.read(mf.MAX_BYTES + 1)
         proc.stdout.close()
-        if proc.poll() is None and len(data) > mf.MAX_BYTES:
+        if len(data) > mf.MAX_BYTES:
+            # Too large: hand back what was read so the parser rejects it as too large. Closing the
+            # pipe early may have killed git with SIGPIPE already, so its exit status means nothing.
             proc.kill()
+            proc.wait()
+            return data.decode("utf-8", "replace")
         if proc.wait() != 0:
             return None
         return data.decode("utf-8", "replace")
