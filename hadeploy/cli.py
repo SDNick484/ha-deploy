@@ -71,7 +71,7 @@ def _wheel_commit(p: registry.Project) -> str | None:
                 commit = json.load(f).get("vcs_info", {}).get("commit_id")
             if commit:
                 return commit
-    stamp = os.path.join(p.dest, ".deployed-commit")    # lanscape-atlas's own installer
+    stamp = os.path.join(p.dest, ".deployed-commit")    # written by a project's own installer, if it has one
     if os.path.isfile(stamp):
         with open(stamp, encoding="utf-8") as f:
             return f.read().strip() or None
