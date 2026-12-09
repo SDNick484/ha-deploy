@@ -582,3 +582,92 @@ def test_cli_adopt_refuses_a_recipe_project(world, monkeypatch, capsys):
     monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
     assert cli.main(["adopt", "x"]) == 2
     assert "release" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- reset
+
+def _cli_reset(world, monkeypatch, *argv):
+    from hadeploy import cli
+    monkeypatch.setattr(cli.registry, "load", lambda path: {"sample": world.p})
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(cli, "_tell_home_assistant", lambda p: None)
+    return cli.main(["reset", "sample", *argv])
+
+
+def test_reset_clears_running_target_and_waiting_and_keeps_the_rest(world, monkeypatch, capsys):
+    hold = {"reason": "rollback failed", "by": "cli", "at": "2026-12-01T10:00:00Z", "pr": None}
+    status.write(world.p, target=NEW, waiting={"reason": "ci_pending", "since": "2026-12-01T10:00:00Z"},
+                 bad=[NEW], result="rollback_failed", failed_sha=NEW, failed_step="verify", hold=hold)
+    before = status.read(world.p)
+    assert _cli_reset(world, monkeypatch, "--yes") == 0
+    after = status.read(world.p)
+    assert (after["running"], after["target"], after["waiting"]) == (None, None, None)
+    for k in before:
+        if k not in ("running", "target", "waiting"):
+            assert after[k] == before[k], k
+    assert after["previous"] == PREV and after["bad"] == [NEW] and after["hold"] == hold
+    assert os.readlink(world.link) == f"releases/{OLD}"           # nothing under the destination
+    out = capsys.readouterr().out
+    assert OLD in out and PREV in out and f"releases/{OLD}" in out
+    assert "ha-deploy adopt sample" in out and "--sha" in out
+    assert world.verbs == []
+
+
+def test_adopt_is_accepted_after_a_reset(world, monkeypatch):
+    with pytest.raises(jobs.StepFailed, match="already"):
+        release.adopt(world.job, OLD)
+    assert _cli_reset(world, monkeypatch, "--yes") == 0
+    assert release.adopt(world.new_job("adopt"), OLD) is Outcome.DEPLOYED
+    assert status.read(world.p)["running"] == OLD and status.read(world.p)["result"] == "adopted"
+
+
+def test_deploy_refusal_names_reset(world):
+    world.place(NEW)
+    os.unlink(world.link)
+    world.link.symlink_to(f"releases/{NEW}")
+    with pytest.raises(jobs.StepFailed, match="ha-deploy reset sample"):
+        release.deploy(world.job, "d" * 40)
+
+
+def test_reset_refuses_a_recipe_project(world, monkeypatch, capsys):
+    from hadeploy import cli
+    recipe = registry.parse_line("x name=X recipe=copy src=/srv/apps/x dest=/opt/x service=x files=a", 1)
+    monkeypatch.setattr(cli.registry, "load", lambda path: {"x": recipe})
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
+    assert cli.main(["reset", "x", "--yes"]) == 2
+    assert "release" in capsys.readouterr().err
+
+
+def test_reset_refuses_while_a_job_holds_the_project_lock(world, monkeypatch, capsys):
+    held = jobs.FileLock(os.path.join(jobs.project_dir(world.p), "lock"))
+    assert held.acquire()
+    try:
+        assert _cli_reset(world, monkeypatch, "--yes") == 3
+    finally:
+        held.release()
+    assert "busy" in capsys.readouterr().err
+    assert status.read(world.p)["running"] == OLD
+
+
+def test_reset_without_yes_needs_a_terminal_and_an_answer(world, monkeypatch, capsys):
+    from hadeploy import cli
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
+    assert _cli_reset(world, monkeypatch) == 2
+    assert "--yes" in capsys.readouterr().err and status.read(world.p)["running"] == OLD
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+    assert _cli_reset(world, monkeypatch) == 1
+    assert status.read(world.p)["running"] == OLD
+    monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+    assert _cli_reset(world, monkeypatch) == 0
+    assert status.read(world.p)["running"] is None
+
+
+def test_reset_republishes_the_retained_state(world, monkeypatch):
+    from hadeploy import cli
+    seen = []
+    monkeypatch.setattr(cli.registry, "load", lambda path: {"sample": world.p})
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(cli, "_tell_home_assistant", lambda p: seen.append(p.id))
+    assert cli.main(["reset", "sample", "--yes"]) == 0
+    assert seen == ["sample"]

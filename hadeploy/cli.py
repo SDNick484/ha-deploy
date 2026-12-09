@@ -17,6 +17,10 @@
                                           when valid and inside the pins; problems on stderr)
   ha-deploy hold <id> [--reason TEXT]     stop automatic deploys of a release-mode app until released
   ha-deploy release <id>                  clear that hold
+  ha-deploy reset <id> [--yes]            release mode: forget the running release in the state file
+                                          (running, target, and waiting become null; previous, bad, result,
+                                          and the hold stay) so `adopt` is accepted again; nothing under
+                                          the destination, the backups, or /etc is touched
   ha-deploy poll [--dry-run]              one poll run (cron does this every 5 minutes): deploy the
                                           newest green commit of every adopted release-mode project,
                                           skipping held and known-bad ones, then publish failures and
@@ -241,6 +245,49 @@ def cmd_release(p: registry.Project) -> int:
     return 0
 
 
+def cmd_reset(p: registry.Project, yes: bool) -> int:
+    """Forget the running release in the state file, so `adopt` can record the one that really is.
+    The way back from `rollback_failed` and from a `current` link that disagrees with the state
+    file. It changes only the state file's running, target, and waiting."""
+    from . import release, status
+    if p.mode != "release":
+        print(f"{p.id} is not a release-mode project; reset only applies to those", file=sys.stderr)
+        return 2
+    plock = jobs.FileLock(os.path.join(jobs.project_dir(p), "lock"))
+    if not plock.acquire():
+        print(f"busy: {p.id} already has a job running", file=sys.stderr)
+        return 3
+    try:
+        st = status.read(p)
+        try:
+            link = os.readlink(release._host(f"{p.dest}/current"))
+        except OSError:
+            link = None
+        print(f"{p.id}: state file says running {st['running'] or 'nothing'}, "
+              f"previous {st['previous'] or 'nothing'}, result {st['result'] or 'none'}")
+        print(f"{p.id}: {p.dest}/current points at {link or 'nothing'}")
+        if not yes:
+            if not sys.stdin.isatty():
+                print("refusing without --yes: stdin is not a terminal", file=sys.stderr)
+                return 2
+            try:
+                answer = input(f"Clear running, target, and waiting for {p.id}? [y/N] ")
+            except EOFError:
+                answer = ""
+            if answer.strip().lower() not in ("y", "yes"):
+                print("nothing changed")
+                return 1
+        status.write(p, running=None, target=None, waiting=None)
+        print(f"{p.id}: running, target, and waiting cleared; previous, bad, result, and the hold are "
+              "as they were")
+        print(f"next: check the app by hand; then `ha-deploy adopt {p.id}`, adding `--sha <commit>` when "
+              "the app does not report its commit")
+    finally:
+        plock.release()
+    _tell_home_assistant(p)
+    return 0
+
+
 def cmd_poll(projects, dry_run: bool) -> int:
     """One poll run with the real git, GitHub, clock, and deploy. Exit 0 whenever the run
     completed or quietly yielded to another; what needs a person is in the events and heartbeat.
@@ -322,6 +369,9 @@ def main(argv: list[str] | None = None) -> int:
     ho.add_argument("--reason", default="held from the command line")
     rl = sub.add_parser("release")
     rl.add_argument("project")
+    rs = sub.add_parser("reset")
+    rs.add_argument("project")
+    rs.add_argument("--yes", action="store_true")
     po = sub.add_parser("poll")
     po.add_argument("--dry-run", action="store_true")
     mc = sub.add_parser("manifest-check")
@@ -380,6 +430,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_hold(p, a.reason)
     if a.cmd == "release":
         return cmd_release(p)
+    if a.cmd == "reset":
+        return cmd_reset(p, a.yes)
     return 2
 
 

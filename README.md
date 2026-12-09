@@ -188,6 +188,17 @@ init scripts (copy each to `/etc/init.d/<service>` as root, after reading it), t
 the data taken before the switch (`/var/backups/ha-deploy/<id>/<name>/`), and the services to
 restart. Fix the cause and run `adopt` again; it is refused only once a release is running.
 
+### When a release-mode app is stuck
+
+`rollback_failed`, a `current` link that disagrees with the state file, a commit on the `bad`
+list that should be retried, a failed `adopt`, and a silent poll each have a short section in
+[docs/runbook.md](docs/runbook.md). `ha-deploy reset <id>` is the supported way to clear the state
+file's `running`, `target`, and `waiting` so `adopt` is accepted again: it takes the project's job
+lock (exit 3 when a job is running), prints what the state file and `<dest>/current` say, asks
+for confirmation (`--yes` skips it, and without a terminal `--yes` is required), and keeps
+`previous`, `bad`, `result`, and the hold. It touches nothing under the destination, the backups,
+or `/etc`.
+
 ## Release mode: continuous deploys (poll)
 
 Once a release-mode app is adopted, `ha-deploy poll` deploys every green merge to its branch.
@@ -388,6 +399,7 @@ ha-deploy baseline <id> [--sha SHA]
 ha-deploy adopt <id> [--sha SHA]       # release mode, once per app (see above)
 ha-deploy hold <id> [--reason TEXT]    # release mode: stop automatic deploys of one app
 ha-deploy release <id>                 # ... and lift that
+ha-deploy reset <id> [--yes]           # release mode: clear running, target, and waiting so adopt is accepted
 ha-deploy poll [--dry-run]             # one poll run; cron does this every 5 minutes
 ha-deploy pub <id> <action> [--age S] [--retain] [--raw JSON]   # test publishes
 ```
