@@ -131,3 +131,141 @@ After the listener restarts, or when Home Assistant restarts, both are republish
 
 Give the entities the `deploy` label like the buttons and add them to your dashboard. A hold
 reminder (`stale_hold`) comes through the automation above after 3 days, and every 24 hours after.
+
+# Home Assistant: a dashboard card
+
+Two cards that use only the cards built into Home Assistant (no custom cards). The examples use
+the project id `sample` for a recipe-mode project and `sample-app` for a release-mode project. The
+entity ids are `<oid>` = the project id with `-` replaced by `_`, so `sample-app` gives
+`sample_app`. Replace the ids with your own.
+
+Every entity id below comes from the discovery payload (`hadeploy/discovery.py`). The buttons
+are `button.deploy_<oid>_<action>` for the six actions `status`, `pull`, `build`, `restart`,
+`deploy`, and `rollback`.
+
+### A recipe-mode project
+
+Recipe mode has the status, commit, last-run, and update entities and the six buttons. It has no
+hold switch and no result sensor.
+
+```yaml
+type: vertical-stack
+cards:
+  - type: entities
+    title: Sample
+    entities:
+      - entity: sensor.deploy_sample_status
+      - entity: sensor.deploy_sample_commit
+      - entity: sensor.deploy_sample_last_run
+      - entity: binary_sensor.deploy_sample_update
+  - type: grid
+    columns: 3
+    square: false
+    cards:
+      - type: button
+        name: Status
+        icon: mdi:information-outline
+        tap_action:
+          action: perform-action
+          perform_action: button.press
+          target:
+            entity_id: button.deploy_sample_status
+      - type: button
+        name: Pull
+        icon: mdi:source-pull
+        tap_action:
+          action: perform-action
+          perform_action: button.press
+          target:
+            entity_id: button.deploy_sample_pull
+      - type: button
+        name: Build
+        icon: mdi:hammer-wrench
+        tap_action:
+          action: perform-action
+          perform_action: button.press
+          target:
+            entity_id: button.deploy_sample_build
+      - type: button
+        name: Restart
+        icon: mdi:restart
+        tap_action:
+          action: perform-action
+          perform_action: button.press
+          target:
+            entity_id: button.deploy_sample_restart
+      - type: button
+        name: Deploy
+        icon: mdi:rocket-launch
+        tap_action:
+          action: perform-action
+          perform_action: button.press
+          target:
+            entity_id: button.deploy_sample_deploy
+      - type: button
+        name: Rollback
+        icon: mdi:undo-variant
+        tap_action:
+          action: perform-action
+          perform_action: button.press
+          target:
+            entity_id: button.deploy_sample_rollback
+```
+
+### A release-mode project
+
+Release mode adds the hold switch and the result sensor. The markdown card reads three attributes
+of the result sensor: `waiting` (null, or `{reason, since}`), `target` (a commit SHA or null), and
+`hold` (null, or `{reason, by, at, pr}`). Its `reason` says why the project is held.
+
+```yaml
+type: vertical-stack
+cards:
+  - type: entities
+    title: Sample App
+    entities:
+      - entity: sensor.deploy_sample_app_result
+      - entity: switch.deploy_sample_app_hold
+      - entity: sensor.deploy_sample_app_commit
+  - type: markdown
+    content: >-
+      {% set w = state_attr('sensor.deploy_sample_app_result', 'waiting') %}
+      {% set t = state_attr('sensor.deploy_sample_app_result', 'target') %}
+      {% set h = state_attr('sensor.deploy_sample_app_result', 'hold') %}
+      **Waiting:** {{ w.reason if w else 'nothing' }}
+
+      **Target:** {{ t[:7] if t else 'none' }}
+
+      **Held:** {{ h.reason if h else 'no' }}
+  - type: grid
+    columns: 2
+    square: false
+    cards:
+      - type: button
+        name: Deploy
+        icon: mdi:rocket-launch
+        tap_action:
+          action: perform-action
+          perform_action: button.press
+          target:
+            entity_id: button.deploy_sample_app_deploy
+          confirmation:
+            text: Deploy sample-app now?
+      - type: button
+        name: Rollback
+        icon: mdi:undo-variant
+        tap_action:
+          action: perform-action
+          perform_action: button.press
+          target:
+            entity_id: button.deploy_sample_app_rollback
+          confirmation:
+            text: Roll sample-app back to the previous release?
+```
+
+### Confirming the deploy and rollback buttons
+
+`confirmation` is a key of `tap_action`, which is the card's own option. Set it to `true` for the
+default dialog, or to a map with `text`, `title`, `confirm_text`, `dismiss_text`, or `exemptions`
+(a list of `user` IDs that skip the dialog). It is set on this card's `tap_action`, so the dialog
+appears only for taps on this card. The button entity has no confirmation of its own.
