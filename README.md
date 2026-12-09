@@ -101,7 +101,7 @@ action, malformed JSON.
 | `/var/lib/ha-deploy/artifacts/<id>/` | deploy | recipe mode: the built artifact; release mode: `request.json` and `source.tar` for the root verbs |
 | `/var/lib/ha-deploy-root/` | root 0700 | staging for what the root helper copies out of `artifacts/` |
 | `/var/lib/ha-deploy-build/<id>/` | root 0711, job dir root:deploy-build 0750 | release-mode build scratch: `src/` (root, read-only), `out/` and `home/` (deploy-build 0700); emptied after every build |
-| `/var/lib/ha-deploy-status/` | deploy 0755 | release-mode public state: `<id>.json` (files 0644), `<id>.deploying` while a deploy runs, `heartbeat.json` |
+| `/var/lib/ha-deploy-status/` | deploy 0755 | public state: `<id>.json` (release mode, files 0644), `<id>.deploying` while a deploy runs, `heartbeat.json`, and `registry.json` (every project's mode; see [Registry summary](#registry-summary)) |
 | `/opt/<name>/releases/<sha>/` | root 0755 | release mode: one built release, with `COMMIT` and `.ha-deploy/app.toml`; the current and previous ones are kept |
 | `/opt/<name>/current` | root | release mode: link to `releases/<sha>`, switched atomically |
 | `/var/backups/ha-deploy/<id>/` | root 0700 | pre-deploy snapshots (last 5): SQLite files in recipe mode, whole data directories in release mode |
@@ -347,6 +347,28 @@ unknown key, which breaks `reload` and the doas-rule sync.
 5. `su -s /bin/sh deploy -c 'ha-deploy check'`: its registry lint warns about any shippable
    top-level file in the checkout that `files=` misses. Add it to `files=` (or `noship=`),
    reload again, and the warning goes away.
+
+The ids `heartbeat` and `registry` are reserved: their state files would clash with the status
+directory's own files.
+
+### Registry summary
+
+`/var/lib/ha-deploy-status/registry.json` lists every registered project, so anyone who can read
+the status directory can see which apps are still in recipe mode and which release-mode apps are
+not adopted yet, without reading `/etc/ha-deploy/projects.conf`. The listener writes it when it
+starts and on every reload, and each poll run writes it again.
+
+```json
+{"schema": 1, "projects": [
+ {"id": "notes", "name": "Notes", "mode": "recipe", "recipe": "copy", "repo": null,
+  "src": "/srv/apps/notes", "adopted": null},
+ {"id": "sample", "name": "Sample", "mode": "release", "recipe": "release",
+  "repo": "example/app", "src": "/srv/apps/app", "adopted": true}]}
+```
+
+`adopted` is null in recipe mode. The file never carries health URLs, destinations, services, or
+key paths. To list what is left to migrate:
+`jq -r '.projects[] | select(.mode == "recipe") | .id' /var/lib/ha-deploy-status/registry.json`.
 
 ## Revoke the listener
 

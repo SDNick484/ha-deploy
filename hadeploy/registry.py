@@ -45,6 +45,7 @@ RECIPE_ONLY_KEYS = ("recipe", "files", "noship", "venv", "guard", "db_dir")
 REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 RESERVED_USERS = ("root", "deploy", "deploy-build")
+RESERVED_IDS = ("heartbeat", "registry")   # their <id>.json would clash with the status directory's own files
 CHECK_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,100}$")
 
 SRC_PREFIXES = ("/srv/apps/", "/srv/mcp/", "/srv/steam/", "/srv/ops/")
@@ -105,6 +106,8 @@ def parse_line(line: str, lineno: int) -> Project:
     pid, kv = tokens[0], {}
     if not ID_RE.match(pid):
         raise RegistryError(f"line {lineno}: bad project id {pid!r}")
+    if pid in RESERVED_IDS:
+        raise RegistryError(f"line {lineno}: project id {pid!r} is reserved")
     for tok in tokens[1:]:
         if "=" not in tok:
             raise RegistryError(f"line {lineno}: expected key=value, got {tok!r}")

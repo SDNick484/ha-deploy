@@ -249,8 +249,9 @@ def run_once(projects, env: dict, *, remote_head: Callable[[Project], str],
         else:
             log.info("another run holds the lock; exiting")
         return run.events
+    projects = list(projects.values() if hasattr(projects, "values") else projects)
     try:
-        for p in (projects.values() if hasattr(projects, "values") else projects):
+        for p in projects:
             try:
                 run.project(p)
             except Exception as e:  # noqa: BLE001 - one project's failure never stops the others
@@ -261,6 +262,10 @@ def run_once(projects, env: dict, *, remote_head: Callable[[Project], str],
                 status.heartbeat(not run.problems, sorted(run.problems))
             except OSError as e:
                 log.error("could not write the heartbeat: %r", e)
+            try:
+                status.registry_summary(projects)
+            except (OSError, ValueError) as e:
+                log.error("could not write the registry summary: %r", e)
     finally:
         if not dry_run:
             lock.release()

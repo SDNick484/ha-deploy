@@ -80,6 +80,8 @@ def test_registry_noship_parses():
     ("x name=X recipe=wheel src=/srv/apps/x dest=/opt/x service=x evil=1", "unknown key"),
     ("x name=X recipe=copy src=/srv/apps/x dest=/opt/x service=x files=a noship=../b", "noship entries"),
     ("x name=X recipe=copy src=/srv/apps/x dest=/opt/x service=x files=a.py noship=a.py", "both files= and noship="),
+    ("heartbeat name=X recipe=wheel src=/srv/apps/x dest=/opt/x service=x", "reserved"),
+    ("registry name=X recipe=wheel src=/srv/apps/x dest=/opt/x service=x", "reserved"),
 ])
 def test_registry_rejects(line, msg):
     with pytest.raises(registry.RegistryError, match=msg):
