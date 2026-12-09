@@ -3,7 +3,8 @@
 Per project: 6 buttons, a status sensor (attributes = the state JSON),
 a commit sensor, a last-run timestamp sensor and an update-available
 binary sensor. A release-mode project also gets a hold switch and a result sensor
-(`result` from the state file, which the retained state carries; the whole state as attributes). Entity IDs are fixed via default_entity_id so dashboards
+(`result` from the state file, which the retained state carries; the whole state as
+attributes). Entity IDs are fixed via default_entity_id so dashboards
 and automations can rely on them: button.deploy_<oid>_<action>,
 sensor.deploy_<oid>_status|commit|last_run, binary_sensor.deploy_<oid>_update,
 and for release mode switch.deploy_<oid>_hold and sensor.deploy_<oid>_result.

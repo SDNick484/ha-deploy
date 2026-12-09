@@ -67,6 +67,8 @@ if [ -f "$OLD_DISC" ] && [ -f "$ETC/ha-deploy.env" ] && ! grep -q '^DEVICE_ID = 
 	OLD_ID=$(sed -n 's/.*"dev": {"ids": \["\([A-Za-z0-9_-]\{1,64\}\)"\].*/\1/p' "$OLD_DISC" | head -n1)
 	OLD_NAME=$(sed -n 's/.*"dev": {"ids": \[[^]]*\], "name": "\([^"]*\)".*/\1/p' "$OLD_DISC" | head -n1)
 	if [ -n "$OLD_ID" ]; then
+		# The grep only reads the file before the append lands, so there is no race.
+		# shellcheck disable=SC2094
 		{
 			echo "# Kept by install.sh on the upgrade to 0.7.0: the identity Home Assistant already knows."
 			echo "DEVICE_ID=$OLD_ID"
@@ -153,6 +155,8 @@ su -s /bin/sh deploy -c "cd / && HOME=/var/lib/ha-deploy $PREFIX/bin/ha-deploy c
 
 rc-update add ha-deploy default >/dev/null 2>&1 || true
 if grep -q '^MQTT_PASSWORD=.' "$ETC/ha-deploy.env" && grep -q '^MQTT_HOST=.' "$ETC/ha-deploy.env"; then
+	# Restart if it runs, else start. A failed restart also falls through to start, which is intended.
+	# shellcheck disable=SC2015
 	rc-service ha-deploy status >/dev/null 2>&1 && rc-service ha-deploy restart || rc-service ha-deploy start
 	sleep 3; tail -n 5 /var/log/ha-deploy/listener.log
 else

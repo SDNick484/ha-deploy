@@ -19,6 +19,8 @@ STATE=/var/lib/ha-deploy-status/sample.json
 
 step() { printf '\n==== %s\n' "$*"; }
 dump() {
+	# The log names are fixed by the deployer (timestamps), so ls is safe here.
+	# shellcheck disable=SC2012
 	for f in $(ls -t /var/log/ha-deploy/sample/*.log 2>/dev/null | head -n 2); do
 		printf '\n---- %s\n' "$f"; tail -n 60 "$f"
 	done
@@ -98,6 +100,8 @@ step "2. deploy B"
 git_deploy "-C $WORK push -q $ORIGIN $B:refs/heads/main"
 as_deploy "ha-deploy run sample deploy" >/dev/null || fail "deploy of B failed"
 [ "$(health_commit)" = "$B" ] || fail "health reports '$(health_commit)', expected B"
+# Release names are commit SHAs, so ls is safe here.
+# shellcheck disable=SC2012
 [ "$(ls /opt/sample/releases | sort | tr '\n' ' ')" = "$(printf '%s\n%s\n' "$A" "$B" | sort | tr '\n' ' ')" ] ||
 	fail "releases holds $(ls /opt/sample/releases), expected A and B"
 [ "$(state '(s["result"], s["running"], s["previous"])')" = "('deployed', '$B', '$A')" ] ||

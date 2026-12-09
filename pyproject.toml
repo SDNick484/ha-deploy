@@ -1,0 +1,14 @@
+# Configuration for the linter only. ha-deploy is installed by install.sh, not packaged.
+[tool.ruff]
+line-length = 130
+target-version = "py312"
+extend-include = ["bin/ha-deploy-root"]
+
+[tool.ruff.lint]
+# E/W and F are pycodestyle and pyflakes. N, A, and BLE cover the existing `noqa` markers
+# (N802, A001, BLE001); E731 is part of E.
+select = ["E", "W", "F", "N", "A", "BLE"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests use `l` for a line in a comprehension and `id` as a fake-argument name.
+"tests/**" = ["E741", "A002"]
