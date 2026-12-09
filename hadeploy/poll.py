@@ -19,7 +19,11 @@ run that finds the lock held for more than 30 minutes can say so.
 
 Problems a person has to look at become `stuck` events, repeated at most every 24 hours per
 reason, and a hold that has gone stale becomes a `stale_hold` event on the same footing: this
-module is the only place that decides an event has already been sent. `ha-deploy poll` hands the
+module is the only place that decides an event has already been sent.
+
+Once per run, after the projects, the poll also looks at ha-deploy itself (hadeploy/selfupdate.py):
+whether `main` has a green commit that is not installed. That is only reported (status/self.json and
+the update entity), never acted on, and a failure in it is logged and changes nothing else. `ha-deploy poll` hands the
 events to notify.publish after the run (the lock is already released by then). `run_once` only
 decides and returns Events; everything outside the decision (git, the
 GitHub API, the clock, the deploy itself) is passed in, so no test reaches the network.
@@ -35,7 +39,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Callable
 
-from . import github, holds, jobs, release, status
+from . import github, holds, jobs, release, selfupdate, status
 from . import manifest as mf
 from .registry import Project
 
@@ -234,13 +238,14 @@ def run_deploy(p: Project, sha: str) -> release.Outcome:
 def run_once(projects, env: dict, *, remote_head: Callable[[Project], str],
              deploy: Callable[[Project, str], release.Outcome], fetch: github.Fetch,
              now: Callable[[], float], checkout: Checkout | None = None,
-             dry_run: bool = False) -> list[Event]:
+             dry_run: bool = False, self_probe: selfupdate.Probe | None = None) -> list[Event]:
     """One poll run over `projects` (a registry dict or an iterable of Projects).
 
     `remote_head(p)` is the branch head on the remote, `deploy(p, sha)` runs the deploy and
     returns its Outcome (or raises jobs.Busy or jobs.StepFailed), `fetch` is the GitHub fetch,
     `now()` is the epoch time, `checkout` the git reads. With dry_run nothing is written or
-    deployed: the events say what would happen."""
+    deployed: the events say what would happen. `self_probe` reads what ha-deploy itself has
+    installed and what its remote head is; without one the self update check is skipped."""
     run = _Run(env, remote_head, deploy, fetch, now, checkout or Checkout(), dry_run)
     lock = _RunLock()
     if not dry_run and not lock.acquire(now()):
@@ -260,6 +265,8 @@ def run_once(projects, env: dict, *, remote_head: Callable[[Project], str],
                 log.error("%s: %r", p.id, e)
                 run.stuck(p, "internal_error", f"unexpected {type(e).__name__}; see the poll log")
         if not dry_run:
+            if self_probe is not None:
+                run.self_update(self_probe)
             try:
                 status.heartbeat(not run.problems, sorted(run.problems))
             except OSError as e:
@@ -444,6 +451,23 @@ class _Run:
         if self.ignorable(p, st, m, head):
             return
         self.start(p, st, head)
+
+    def self_update(self, probe: selfupdate.Probe) -> None:
+        """Look at ha-deploy itself once per run and record the answer. Whatever goes wrong is logged
+        and nothing else is touched: the apps and the heartbeat do not depend on it."""
+        try:
+            data = _load_json(_poll_json())
+            cache = data.get("self_update") if isinstance(data.get("self_update"), dict) else {}
+            before = dict(cache)
+            result = selfupdate.check(probe, self.token, self.fetch, self.now, cache)
+            if cache != before:
+                data["self_update"] = cache
+                _save_json(_poll_json(), data)
+            status.write_self(installed=result.installed, latest_green=result.latest_green,
+                              checked_at=_iso(self.now()))
+            log.info("self update: %s", result.state)
+        except Exception as e:  # noqa: BLE001 - never stops the run
+            log.error("self update check failed: %r", e)
 
     def remind(self, p: Project, hold: dict, head: str, t: float) -> None:
         if _age(hold["at"], t) >= HOLD_REMIND_AFTER and self.due(f"{p.id}:stale_hold"):

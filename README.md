@@ -68,6 +68,7 @@ users, then install it as described there.
 |---|---|---|
 | `homelab/deploy/<id>/set` | never | HA (buttons) |
 | `homelab/deploy/<id>/state` | yes | listener |
+| `homelab/deploy/self/state` | yes | listener, poll (the update entity for ha-deploy itself) |
 | `homelab/deploy/availability` | yes (LWT `offline`) | listener |
 | `homeassistant/device/<DEVICE_ID>/config` | yes | listener (discovery) |
 
@@ -81,12 +82,16 @@ action, malformed JSON.
 `sensor.deploy_<oid>_status` (attributes = state JSON), `sensor.deploy_<oid>_commit`,
 `sensor.deploy_<oid>_last_run`, `binary_sensor.deploy_<oid>_update`.
 
+One more entity belongs to the device, not to a project: `update.deploy_self`, which shows when
+ha-deploy itself is behind a green `main` (see [Knowing when ha-deploy is behind](#knowing-when-ha-deploy-is-behind)).
+
 ## Files on the host
 
 | path | owner | what |
 |---|---|---|
 | `/srv/ops/ha-deploy` | deploy | this repo |
 | `/opt/ha-deploy/{lib,bin,venv}` | root | installed code |
+| `/opt/ha-deploy/COMMIT` | root 0644 | written by `install.sh`: the commit it installed from (SHA, checkout path, and `owner/name`, one per line); absent when the checkout was dirty or not a GitHub clone |
 | `/etc/ha-deploy/projects.conf` | root 0644 | registry |
 | `/etc/ha-deploy/ha-deploy.env` | root:deploy 0640 | MQTT settings (broker, login, `MQTT_TLS`, `MQTT_CA`) |
 | `/etc/ha-deploy/keys/` | deploy 0600 | read-only GitHub deploy keys (private repos) |
@@ -103,7 +108,7 @@ action, malformed JSON.
 | `/var/lib/ha-deploy/artifacts/<id>/` | deploy | recipe mode: the built artifact; release mode: `request.json` and `source.tar` for the root verbs |
 | `/var/lib/ha-deploy-root/` | root 0700 | staging for what the root helper copies out of `artifacts/` |
 | `/var/lib/ha-deploy-build/<id>/` | root 0711, job dir root:deploy-build 0750 | release-mode build scratch: `src/` (root, read-only), `out/` and `home/` (deploy-build 0700); emptied after every build |
-| `/var/lib/ha-deploy-status/` | deploy 0755 | public state: `<id>.json` (release mode, files 0644), `<id>.deploying` while a deploy runs, `heartbeat.json`, and `registry.json` (every project's mode; see [Registry summary](#registry-summary)) |
+| `/var/lib/ha-deploy-status/` | deploy 0755 | public state: `<id>.json` (release mode, files 0644), `<id>.deploying` while a deploy runs, `heartbeat.json`, `self.json` (whether ha-deploy is behind a green `main`; see [Knowing when ha-deploy is behind](#knowing-when-ha-deploy-is-behind)), and `registry.json` (every project's mode; see [Registry summary](#registry-summary)) |
 | `/opt/<name>/releases/<sha>/` | root 0755 | release mode: one built release, with `COMMIT` and `.ha-deploy/app.toml`; the current and previous ones are kept |
 | `/opt/<name>/current` | root | release mode: link to `releases/<sha>`, switched atomically |
 | `/var/backups/ha-deploy/<id>/` | root 0700 | pre-deploy snapshots (last 5): SQLite files in recipe mode, whole data directories in release mode |
@@ -378,6 +383,47 @@ sh /srv/ops/ha-deploy/install.sh
 A checkout of a tag is detached, so `git pull --ff-only` stops working there. To go back to `main`,
 run `git checkout main` in the same checkout, then pull.
 
+### Knowing when ha-deploy is behind
+
+The device has one `update` entity, `update.deploy_self`. It shows the installed commit and, when
+`main` has a newer commit whose checks all passed, that commit as the available version, with a link
+to the GitHub compare view. It never installs anything: it has no Install button, no command topic,
+and nothing in ha-deploy runs `git pull` or `install.sh` for you. Its root helper is the code `doas`
+trusts, so upgrading it stays your decision: `git pull --ff-only` as deploy, then `sh install.sh`
+as root, as above.
+
+How it knows:
+
+- `install.sh` writes `/opt/ha-deploy/COMMIT` (root-owned, 0644): the full SHA it installed from, the
+  checkout's path, and `owner/name` from that checkout's `origin` URL (a plain `github.com` URL).
+  A checkout with local changes, or one that is not a git clone of a GitHub repository, writes no
+  file and removes an older one, and the entity then shows unknown instead of guessing. A file the
+  deploy user could write is never read.
+- Once per poll run (not per project) the poll runs a read-only `git ls-remote origin refs/heads/main`
+  in that checkout and, when the head is not what is installed, asks GitHub whether its checks all
+  passed (with `GITHUB_TOKEN` when one is set). A green head is asked about once; any other answer
+  at most once an hour per head, so a rate limit costs nothing. An unreachable remote or GitHub is
+  "unknown", never "update available", and a failure here never stops the apps' deploys or the
+  heartbeat; it is only logged in `poll.log`.
+- A head you have installed makes the entity read "up to date" at once after `install.sh` and a
+  listener restart, before the next poll run looks again. The listener also publishes the entity's
+  state at start, so it is never empty after a restart.
+
+The first run of `install.sh` after upgrading to this version records the commit; until then the
+entity shows unknown. The retained state is `homelab/deploy/self/state` (JSON with
+`installed_version`, `latest_version`, `title`, `release_url`, and `in_progress`, both versions
+being the first seven characters of a SHA), and the same answer is written for other tools to
+`/var/lib/ha-deploy-status/self.json`:
+
+```json
+{"schema": 1, "installed": "<40 hex or null>", "latest_green": "<40 hex or null>",
+ "checked_at": "2026-12-03T10:00:00Z"}
+```
+
+`latest_green` is the head of `main` when it is green and not what is installed, and null when the
+install is current or nothing is known; `checked_at` is when the poll last looked. The file is
+world-readable on purpose and carries no tokens or paths. The id `self` is reserved for it.
+
 ## Add a project
 
 1. Clone it as deploy: `su -s /bin/sh deploy -c 'git clone https://github.com/<owner>/<repo> /srv/<group>/<repo>'`
@@ -393,7 +439,7 @@ run `git checkout main` in the same checkout, then pull.
    top-level file in the checkout that `files=` misses. Add it to `files=` (or `noship=`),
    reload again, and the warning goes away.
 
-The ids `heartbeat` and `registry` are reserved: their state files would clash with the status
+The ids `heartbeat`, `registry`, and `self` are reserved: their state files would clash with the status
 directory's own files.
 
 ### Registry summary
@@ -435,7 +481,7 @@ ha-deploy adopt <id> [--sha SHA]       # release mode, once per app (see above)
 ha-deploy hold <id> [--reason TEXT]    # release mode: stop automatic deploys of one app
 ha-deploy release <id>                 # ... and lift that
 ha-deploy reset <id> [--yes]           # release mode: clear running, target, and waiting so adopt is accepted
-ha-deploy poll [--dry-run]             # one poll run; cron does this every 5 minutes
+ha-deploy poll [--dry-run]             # one poll run; cron does this every 5 minutes (also notes whether ha-deploy is behind main)
 ha-deploy pub <id> <action> [--age S] [--retain] [--raw JSON]   # test publishes
 ```
 

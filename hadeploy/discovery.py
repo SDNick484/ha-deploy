@@ -9,6 +9,10 @@ and automations can rely on them: button.deploy_<oid>_<action>,
 sensor.deploy_<oid>_status|commit|last_run, binary_sensor.deploy_<oid>_update,
 and for release mode switch.deploy_<oid>_hold and sensor.deploy_<oid>_result.
 
+The device also has one `update` entity for ha-deploy itself, update.deploy_self: it shows when
+`main` has a green commit that is not installed, and it has no command topic, so Home Assistant
+offers no Install button (see hadeploy/selfupdate.py).
+
 The device id (DEVICE_ID in the env file) names the discovery topic and prefixes every
 unique_id, so it is what Home Assistant knows the entities by: changing it on a running install
 makes Home Assistant create a second set. DEVICE_NAME is only the device's display name.
@@ -22,6 +26,7 @@ from .registry import Project
 
 ICONS = {"status": "mdi:information-outline", "pull": "mdi:source-pull", "build": "mdi:hammer-wrench",
          "restart": "mdi:restart", "deploy": "mdi:rocket-launch", "rollback": "mdi:undo-variant"}
+SELF_KEY = "self_update"       # no project's components can use it: the id `self` is reserved
 STATUSES = ["idle", "running", "succeeded", "failed"]
 
 DEVICE_ID = "ha_deploy"
@@ -52,6 +57,11 @@ def config_topic(prefix: str, device_id: str = DEVICE_ID) -> str:
 def state_topic(base: str, pid: str) -> str:
     """The retained JSON state of a project: published by the listener and by notify."""
     return f"{base}/{pid}/state"
+
+
+def self_state_topic(base: str) -> str:
+    """The retained JSON state of the `update` entity for ha-deploy itself (the id `self` is reserved)."""
+    return f"{base}/self/state"
 
 
 def hold_state_topic(base: str, pid: str) -> str:
@@ -125,6 +135,17 @@ def components(p: Project, base: str, device_id: str = DEVICE_ID) -> dict[str, d
     return out
 
 
+def self_component(base: str, device_id: str = DEVICE_ID) -> dict:
+    """The `update` entity for ha-deploy itself. Deliberately no cmd_t and no payload_install: it
+    reports, and nothing in Home Assistant can make ha-deploy install itself."""
+    return {
+        "p": "update", "name": "Self update", "icon": "mdi:package-up",
+        "unique_id": f"{device_id}_self_update",
+        "default_entity_id": "update.deploy_self",
+        "stat_t": self_state_topic(base),
+    }
+
+
 def device_payload(projects: dict[str, Project], base: str,
                    previous: dict[str, str] | None = None, *,
                    device_id: str = DEVICE_ID, device_name: str = DEVICE_NAME) -> dict:
@@ -132,6 +153,7 @@ def device_payload(projects: dict[str, Project], base: str,
     cmps: dict[str, dict] = {}
     for p in sorted(projects.values(), key=lambda x: x.id):
         cmps.update(components(p, base, device_id))
+    cmps[SELF_KEY] = self_component(base, device_id)
     # A component dropped from the registry is removed by sending it with its platform only.
     for key, platform in sorted((previous or {}).items()):
         if key not in cmps:

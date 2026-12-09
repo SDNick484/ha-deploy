@@ -83,6 +83,7 @@ def test_registry_noship_parses():
     ("x name=X recipe=copy src=/srv/apps/x dest=/opt/x service=x files=a.py noship=a.py", "both files= and noship="),
     ("heartbeat name=X recipe=wheel src=/srv/apps/x dest=/opt/x service=x", "reserved"),
     ("registry name=X recipe=wheel src=/srv/apps/x dest=/opt/x service=x", "reserved"),
+    ("self name=X recipe=wheel src=/srv/apps/x dest=/opt/x service=x", "reserved"),
 ])
 def test_registry_rejects(line, msg):
     with pytest.raises(registry.RegistryError, match=msg):
@@ -512,7 +513,7 @@ def test_check_prints_lint_warnings_and_keeps_the_exit_status(tmp_path, monkeypa
 def test_discovery_payload(projects):
     d = discovery.device_payload(projects, "homelab/deploy")
     cmps = d["cmps"]
-    assert len(cmps) == 14 * 10
+    assert len(cmps) == 14 * 10 + 1          # the projects' entities, and the update entity for ha-deploy itself
     b = cmps["dinner_log_btn_deploy"]
     assert b["default_entity_id"] == "button.deploy_dinner_log_deploy"
     assert b["cmd_t"] == "homelab/deploy/dinner-log/set" and b["retain"] is False
@@ -808,7 +809,7 @@ def test_publish_everything_carries_on_past_one_projects_failure(tmp_path, monke
     monkeypatch.setattr(jobs, "snapshot", snap)
     with caplog.at_level("ERROR", logger="ha-deploy"):
         lst.publish_everything()
-    assert [t for t, _ in published] == ["homelab/deploy/u/state"]
+    assert [t for t, _ in published] == ["homelab/deploy/u/state", "homelab/deploy/self/state"]
     assert any("t" in r.getMessage() for r in caplog.records)
 
 

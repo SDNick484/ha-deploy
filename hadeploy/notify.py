@@ -42,7 +42,7 @@ import os
 import threading
 import time
 
-from . import REGISTRY, discovery, holds, jobs, mqttclient, status
+from . import REGISTRY, discovery, holds, jobs, mqttclient, selfupdate, status
 from .poll import Event
 from .registry import Project
 
@@ -132,6 +132,11 @@ def retained_messages(base: str, p: Project) -> list[tuple[str, str, bool]]:
     if p.mode == "release":
         out.append((discovery.hold_state_topic(base, p.id), hold_payload(p), True))
     return out
+
+
+def self_state_message(base: str) -> tuple[str, str, bool]:
+    """The retained state of the update entity for ha-deploy itself (hadeploy/selfupdate.py)."""
+    return discovery.self_state_topic(base), json.dumps(selfupdate.state(), separators=(",", ":")), True
 
 
 def states(projects) -> dict[str, dict]:
@@ -319,12 +324,13 @@ def publish_state(env: dict, projects, client_factory=None) -> bool:
 
 
 def publish(env: dict, events, client_factory=None, *, projects=None, republish=(),
-            heartbeat: bool = False, now=time.time) -> int:
+            heartbeat: bool = False, now=time.time, self_state: bool = False) -> int:
     """Send the outbox (oldest first), then publish the publishable `events`, then republish the
     retained state of each project they name and of each id in `republish`. An event that is not
     acknowledged is queued in the outbox for the next call. Returns how many events were delivered,
     queued ones included (0 when the broker could not be used; never raises). `projects` is the
-    registry (loaded when not given). With nothing to send and an empty outbox it does not connect."""
+    registry (loaded when not given). `self_state` also republishes the retained state of the update
+    entity for ha-deploy itself. With nothing to send and an empty outbox it does not connect."""
     out = [e for e in events if e.kind in KINDS]
     ids = list(dict.fromkeys([e.project for e in out if e.project] + list(republish)))
     lock, held = None, False
@@ -336,15 +342,15 @@ def publish(env: dict, events, client_factory=None, *, projects=None, republish=
     if not held:
         log.warning("another publisher holds the event outbox; going on without waiting")
     try:
-        return _publish(env, out, ids, client_factory, projects, heartbeat, now)
+        return _publish(env, out, ids, client_factory, projects, heartbeat, now, self_state)
     finally:
         if held and lock is not None:
             lock.release()
 
 
-def _publish(env, out, ids, client_factory, projects, heartbeat, now) -> int:
+def _publish(env, out, ids, client_factory, projects, heartbeat, now, self_state=False) -> int:
     queued = _load_outbox(now())
-    if not out and not ids and not queued:
+    if not out and not ids and not queued and not self_state:
         _save_outbox([])                  # nothing to send; clears an outbox emptied by the age limit
         return 0
     projects = projects if projects is not None else _registry()
@@ -358,6 +364,8 @@ def _publish(env, out, ids, client_factory, projects, heartbeat, now) -> int:
     for pid in ids:
         if pid in projects:
             messages.extend(retained_messages(base, projects[pid]))
+    if self_state:
+        messages.append(self_state_message(base))
     done = _send_each(env, messages, client_factory)
     n_events = len(queued) + len(fresh)
     delivered = done[:n_events]

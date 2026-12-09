@@ -51,6 +51,21 @@ apk info -e logrotate >/dev/null || fail "install.sh did not install logrotate"
 logrotate -d /etc/logrotate.d/ha-deploy >/dev/null 2>&1 || fail "logrotate -d /etc/logrotate.d/ha-deploy does not parse"
 ok "logrotate is installed and the ha-deploy config parses"
 
+step "install.sh records the commit it installed from"
+# /src is a checkout only when it is a clean clone with a GitHub origin (CI); a local worktree
+# mounted here has a .git file that points outside the container, so nothing is recorded.
+if [ -f /opt/ha-deploy/COMMIT ]; then
+	[ "$(sed -n 1p /opt/ha-deploy/COMMIT)" = "$(git -c safe.directory=/src -C /src rev-parse HEAD)" ] ||
+		fail "COMMIT line 1 is not /src's HEAD"
+	[ "$(sed -n 2p /opt/ha-deploy/COMMIT)" = /src ] || fail "COMMIT line 2 is $(sed -n 2p /opt/ha-deploy/COMMIT)"
+	[ "$(stat -c '%U:%G %a' /opt/ha-deploy/COMMIT)" = "root:root 644" ] || fail "COMMIT is $(stat -c '%U:%G %a' /opt/ha-deploy/COMMIT)"
+	ok "COMMIT records /src's HEAD (step 7 checks the file in full)"
+else
+	echo "note: /src is not a clean GitHub clone here, so install.sh recorded nothing (step 7 covers the file)"
+fi
+# Every poll below must stay off the real GitHub, so it runs without a record, as a dirty install would.
+rm -f /opt/ha-deploy/COMMIT
+
 step "Registry: one release-mode project"
 cat >/etc/ha-deploy/projects.conf <<'EOF'
 sample name="Sample" mode=release repo=example/app src=/srv/apps/app dest=/opt/sample service=sample user=sample health=http://127.0.0.1:8900/healthz
@@ -90,6 +105,10 @@ as_deploy "ha-deploy poll" >/tmp/poll.out 2>/tmp/poll.err || { cat /tmp/poll.err
 [ "$(python3 -c 'import json; print(json.load(open("/var/lib/ha-deploy-status/heartbeat.json"))["ok"])')" = True ] ||
 	fail "heartbeat is not ok"
 [ "$(health_commit)" = "$A" ] || fail "poll changed what runs"
+SELF=/var/lib/ha-deploy-status/self.json
+[ "$(python3 -c 'import json; s = json.load(open("'$SELF'")); print(s["schema"], s["installed"], s["latest_green"])')" = "1 None None" ] ||
+	fail "self.json without a COMMIT file is: $(cat $SELF)"
+[ "$(stat -c '%a' $SELF)" = 644 ] || fail "self.json is mode $(stat -c '%a' $SELF)"
 as_deploy "ha-deploy hold sample --reason rehearsal" >/dev/null || fail "hold failed"
 [ "$(state 's["hold"]["by"]')" = cli ] || fail "state file has no cli hold"
 as_deploy "ha-deploy release sample" >/dev/null || fail "release failed"
@@ -173,5 +192,47 @@ sum1=$(md5sum < "$ENVF")
 sh "$SRC/install.sh" >/tmp/upgrade.out 2>&1 || { cat /tmp/upgrade.out; fail "the third run of install.sh failed"; }
 [ "$(md5sum < "$ENVF")" = "$sum1" ] || fail "re-running install.sh changed the env file"
 ok "fresh: ha_deploy; upgrade: the installed id and name are kept, once, and nothing else changes"
+
+step "7. install.sh records the commit, and nothing when the checkout is dirty; the poll reports without installing"
+SELFSRC=/srv/ops/ha-deploy-src
+SELFORIGIN=/srv/origin/ha-deploy-self.git
+install -d -o deploy -g deploy "$SELFSRC"
+for f in hadeploy bin conf openrc install.sh .gitignore; do cp -r "$SRC/$f" "$SELFSRC/"; done
+find "$SELFSRC" -name __pycache__ -prune -exec rm -rf {} +
+chown -R deploy:deploy "$SELFSRC"
+git_deploy "init -q -b main $SELFSRC"
+git_deploy "init -q --bare -b main $SELFORIGIN"
+# A GitHub URL in the checkout, served from the local bare repository: the poll stays off the network.
+git_deploy "-C $SELFSRC remote add origin https://github.com/example/ha-deploy.git"
+git_deploy "-C $SELFSRC config url.$SELFORIGIN.insteadOf https://github.com/example/ha-deploy.git"
+git_deploy "-C $SELFSRC add -A"
+git_deploy "-C $SELFSRC commit -q -m self"
+git_deploy "-C $SELFSRC push -q $SELFORIGIN main"
+SELFSHA=$(as_deploy "git -C $SELFSRC rev-parse HEAD")
+projsum=$(md5sum < /etc/ha-deploy/projects.conf)
+sum1=$(md5sum < "$ENVF")
+statesum=$(md5sum < "$STATE")
+sh "$SELFSRC/install.sh" >/tmp/self-install.out 2>&1 || { cat /tmp/self-install.out; fail "install.sh from the checkout failed"; }
+[ "$(cat /opt/ha-deploy/COMMIT)" = "$(printf '%s\n%s\n%s' "$SELFSHA" "$SELFSRC" example/ha-deploy)" ] ||
+	fail "COMMIT is: $(cat /opt/ha-deploy/COMMIT)"
+[ "$(stat -c '%U:%G %a' /opt/ha-deploy/COMMIT)" = "root:root 644" ] || fail "COMMIT is $(stat -c '%U:%G %a' /opt/ha-deploy/COMMIT)"
+if su-exec deploy sh -c 'echo x >> /opt/ha-deploy/COMMIT' 2>/dev/null; then fail "deploy can write COMMIT"; fi
+[ "$(md5sum < "$ENVF")" = "$sum1" ] || fail "install.sh changed the env file"
+[ "$(md5sum < /etc/ha-deploy/projects.conf)" = "$projsum" ] || fail "install.sh changed projects.conf"
+[ "$(md5sum < "$STATE")" = "$statesum" ] || fail "install.sh changed a project's state file"
+ok "COMMIT holds the SHA, the checkout, and the repo, root-owned 0644; config and state are untouched"
+as_deploy "ha-deploy poll" >/tmp/poll.out 2>/tmp/poll.err || { cat /tmp/poll.err; fail "poll exited non-zero"; }
+[ ! -s /tmp/poll.out ] || { cat /tmp/poll.out; fail "poll printed events"; }
+[ "$(python3 -c 'import json; s = json.load(open("'$SELF'")); print(s["installed"], s["latest_green"])')" = "$SELFSHA None" ] ||
+	fail "self.json after the poll is: $(cat $SELF)"
+[ "$(as_deploy "git -C $SELFSRC rev-parse HEAD")" = "$SELFSHA" ] || fail "the poll moved the checkout"
+ok "the poll read COMMIT and the remote head: installed, nothing newer, and the checkout was not touched"
+echo '# local edit' >> "$SELFSRC/hadeploy/__init__.py"
+sh "$SELFSRC/install.sh" >/tmp/self-install.out 2>&1 || { cat /tmp/self-install.out; fail "install.sh from a dirty checkout failed"; }
+[ ! -e /opt/ha-deploy/COMMIT ] || fail "a dirty checkout left a COMMIT file"
+as_deploy "ha-deploy poll" >/dev/null 2>&1 || fail "poll exited non-zero with no COMMIT"
+[ "$(python3 -c 'import json; s = json.load(open("'$SELF'")); print(s["installed"], s["latest_green"])')" = "None None" ] ||
+	fail "self.json with no COMMIT is: $(cat $SELF)"
+ok "a dirty checkout removes the record, and the poll then reports unknown"
 
 printf '\nALL OK\n'
