@@ -12,6 +12,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Added
 
+- An `update.deploy_self` entity and `status/self.json` show when ha-deploy itself is behind a green `main`; `install.sh` records the installed commit in `/opt/ha-deploy/COMMIT`, and nothing ever installs ha-deploy for you (#30).
 - `ha-deploy doctor` reports whether the deployer itself is healthy, and `ha-deploy list` shows release-mode state, with `--json` (#26).
 - CI lint job: ruff on the Python and shellcheck on the shell scripts, with ruff settings in `pyproject.toml` (#25).
 - `ha-deploy reset <id>` clears a release-mode project's `running`, `target`, and `waiting` so it can be adopted again, and `docs/runbook.md` covers the recovery cases (#22).
