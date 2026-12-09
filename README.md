@@ -349,6 +349,18 @@ overwrites that file afterwards. Set `MQTT_HOST` and `MQTT_PASSWORD` in
 Upgrade first, then use a newer registry key such as `noship=`: the older code rejects an
 unknown key, which breaks `reload` and the doas-rule sync.
 
+Versions are tagged `v<version>` from the first tag on, and [CHANGELOG.md](CHANGELOG.md) lists what
+changed in each one. Until a tag exists, `main` is the only version to install. To install a tagged
+version, check it out in the checkout before running `install.sh`:
+
+```sh
+su -s /bin/sh deploy -c 'git -C /srv/ops/ha-deploy fetch --tags && git -C /srv/ops/ha-deploy checkout v<version>'
+sh /srv/ops/ha-deploy/install.sh
+```
+
+A checkout of a tag is detached, so `git pull --ff-only` stops working there. To go back to `main`,
+run `git checkout main` in the same checkout, then pull.
+
 ## Add a project
 
 1. Clone it as deploy: `su -s /bin/sh deploy -c 'git clone https://github.com/<owner>/<repo> /srv/<group>/<repo>'`
