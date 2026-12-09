@@ -185,7 +185,7 @@ def _check_current(job: Job, running: str) -> None:
     if target != f"releases/{running}":
         raise StepFailed(f"{job.p.dest}/current points at {target or 'nothing'}, but the state file "
                          f"says {running[:7]} is running; check the app by hand, then run "
-                         f"`ha-deploy adopt {job.p.id}` after clearing the state file's running")
+                         f"`ha-deploy reset {job.p.id}` and `ha-deploy adopt {job.p.id}`")
 
 
 def _commits(job: Job, old: str, new: str) -> int:
@@ -294,7 +294,8 @@ def _rollback(job: Job, to: str, snap: str | None, failed_sha: str, failed_step:
         job.store.update(rolled_back_from=failed_sha)
         job.log(f"== ROLLBACK FAILED at {e.step}: {p.id} is not running {to[:7]}. Fix it by hand: "
                 f"{p.dest}/current, the snapshot {snap or '(none)'} in "
-                f"/var/backups/ha-deploy/{p.id}/, then `ha-deploy adopt {p.id}`")
+                f"/var/backups/ha-deploy/{p.id}/, then `ha-deploy adopt {p.id}` "
+                f"(docs/runbook.md)")
         return Outcome.ROLLBACK_FAILED
 
     previous = st["previous"] if st["previous"] != to else None
@@ -316,7 +317,7 @@ def manual_rollback(job: Job) -> Outcome:
     running, to = st["running"], st["previous"]
     if running is None:
         raise StepFailed(f"{p.id} has no known running release; fix it by hand, then "
-                         f"`ha-deploy adopt {p.id}`")
+                         f"`ha-deploy adopt {p.id}` (see docs/runbook.md)")
     if to is None:
         raise StepFailed(f"{p.id} has no previous release recorded to roll back to")
     _check_current(job, running)
