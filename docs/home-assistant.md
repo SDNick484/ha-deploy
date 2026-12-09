@@ -100,7 +100,8 @@ services, MQTT, Configure, Listen to a topic.
 
 The `ha-deploy` login publishes the events and the retained state, so its ACL needs write access
 to `<base>/+/event` and `<base>/+/state`; see `conf/mosquitto/accesscontrollist.example`. Home
-Assistant's own login already reads everything.
+Assistant's own login already reads everything. The update entity for ha-deploy itself
+(`update.deploy_self`) uses `<base>/self/state`, which the same `<base>/+/state` rule covers.
 
 When the broker is unreachable the poll logs it and finishes the run, and an event it could not
 deliver waits in `outbox.json` under `/var/lib/ha-deploy` until a later run delivers it (every run
