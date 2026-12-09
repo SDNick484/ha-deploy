@@ -708,3 +708,127 @@ def test_git_archive_artifact_passes_member_check(tmp_path, monkeypatch):
     stage.mkdir()
     rootctl.promote_tree(p, str(tar), str(stage))
     assert sorted(os.listdir(p.dest)) == ["app.py", "static"]
+
+
+# ---------------------------------------------------------------- damaged private state
+
+@pytest.mark.parametrize("junk", [b"", b'{"deployed_sha": "abc', b"[1, 2]", b'"text"', b"\xff\xfe\x00"],
+                         ids=["empty", "truncated", "list", "string", "not-utf8"])
+def test_a_damaged_state_file_loads_empty_and_is_kept(tmp_path, monkeypatch, caplog, junk):
+    monkeypatch.setattr(jobs, "STATE_DIR", str(tmp_path))
+    store = jobs.StateStore(_proj(tmp_path))
+    with open(store.path, "wb") as f:
+        f.write(junk)
+    with caplog.at_level("WARNING", logger="ha-deploy"):
+        assert store.load() == {}
+    assert [r.levelname for r in caplog.records] == ["WARNING"]       # once per load
+    with open(store.path + ".damaged", "rb") as f:
+        assert f.read() == junk
+    assert store.load() == {}                                         # nothing left to complain about
+    store.update(deployed_sha="a" * 40)                               # and the next save starts clean
+    assert store.load() == {"deployed_sha": "a" * 40}
+    assert os.path.exists(store.path + ".damaged")
+
+
+def test_a_newer_damaged_state_file_replaces_the_older_copy(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs, "STATE_DIR", str(tmp_path))
+    store = jobs.StateStore(_proj(tmp_path))
+    for junk in (b"first", b"second"):
+        with open(store.path, "wb") as f:
+            f.write(junk)
+        assert store.load() == {}
+    with open(store.path + ".damaged", "rb") as f:
+        assert f.read() == b"second"
+
+
+def test_a_missing_state_file_is_not_damage(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(jobs, "STATE_DIR", str(tmp_path))
+    store = jobs.StateStore(_proj(tmp_path))
+    with caplog.at_level("WARNING", logger="ha-deploy"):
+        assert store.load() == {}
+    assert not caplog.records and not os.path.exists(store.path + ".damaged")
+
+
+def test_snapshot_works_with_a_damaged_state_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs, "STATE_DIR", str(tmp_path))
+    p = _proj(tmp_path)
+    open(jobs.StateStore(p).path, "w").write('{"last": {"status": "succ')
+    st = jobs.snapshot(p)
+    assert st["status"] == "idle" and st["deployed_sha"] is None
+    assert os.path.exists(jobs.StateStore(p).path + ".damaged")
+
+
+def test_state_store_save_fsyncs_before_the_rename_and_leaves_no_temp(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs, "STATE_DIR", str(tmp_path))
+    store = jobs.StateStore(_proj(tmp_path))
+    events = []
+    real_fsync, real_replace = os.fsync, os.replace
+    monkeypatch.setattr(os, "fsync", lambda fd: (events.append("fsync"), real_fsync(fd))[1])
+    monkeypatch.setattr(os, "replace", lambda a, b: (events.append("replace"), real_replace(a, b))[1])
+    store.save({"a": 1})
+    assert events == ["fsync", "replace"]
+    assert os.listdir(os.path.dirname(store.path)) == ["state.json"]
+    monkeypatch.setattr(os, "replace", lambda a, b: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError):
+        store.save({"a": 2})
+    assert os.listdir(os.path.dirname(store.path)) == ["state.json"]    # the temporary file is removed
+    assert store.load() == {"a": 1}
+
+
+def test_status_write_fsyncs_before_the_rename(tmp_path, monkeypatch):
+    from hadeploy import status
+    events = []
+    real_fsync, real_replace = os.fsync, os.replace
+    monkeypatch.setattr(os, "fsync", lambda fd: (events.append("fsync"), real_fsync(fd))[1])
+    monkeypatch.setattr(os, "replace", lambda a, b: (events.append("replace"), real_replace(a, b))[1])
+    status._write_json(str(tmp_path / "out" / "x.json"), {"a": 1})
+    assert events == ["fsync", "replace"]
+
+
+def _bare_listener(projects, published):
+    pytest.importorskip("paho.mqtt.client")
+    from hadeploy import listener
+    lst = object.__new__(listener.Listener)
+    lst.projects, lst.running, lst.base, lst.avail_t = projects, {}, "homelab/deploy", "homelab/deploy/availability"
+    lst.disc_prefix = "homeassistant"
+    lst.client = types.SimpleNamespace(publish=lambda topic, payload=None, **kw: published.append((topic, payload)))
+    return lst
+
+
+def test_publish_everything_carries_on_past_one_projects_failure(tmp_path, monkeypatch, caplog):
+    a, b = _proj(tmp_path), registry.Project(**{**_proj(tmp_path).__dict__, "id": "u"})
+    published = []
+    lst = _bare_listener({"t": a, "u": b}, published)
+
+    def snap(p):
+        if p.id == "t":
+            raise RuntimeError("boom")
+        return {"status": "idle"}
+    monkeypatch.setattr(jobs, "snapshot", snap)
+    with caplog.at_level("ERROR", logger="ha-deploy"):
+        lst.publish_everything()
+    assert [t for t, _ in published] == ["homelab/deploy/u/state"]
+    assert any("t" in r.getMessage() for r in caplog.records)
+
+
+def test_on_connect_publishes_online_when_discovery_and_state_fail(tmp_path, monkeypatch):
+    published = []
+    lst = _bare_listener({"t": _proj(tmp_path)}, published)
+    lst.host, lst.port = "h", 1
+    lst.client._client_id = b"c"
+    lst.client.subscribe = lambda *a, **k: None
+    monkeypatch.setattr(jobs, "snapshot", lambda p: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(type(lst), "publish_discovery", lambda self: (_ for _ in ()).throw(OSError("ro fs")))
+    lst.on_connect(lst.client, None, None, types.SimpleNamespace(is_failure=False), None)
+    assert published[-1] == ("homelab/deploy/availability", "online")
+
+
+def test_a_message_that_raises_does_not_escape_on_message(tmp_path, monkeypatch, caplog):
+    lst = _bare_listener({"t": _proj(tmp_path)}, [])
+    lst.max_age = 30.0
+    monkeypatch.setattr(lst, "dispatch", lambda cmd: (_ for _ in ()).throw(RuntimeError("boom")))
+    msg = types.SimpleNamespace(topic="homelab/deploy/t/set", retain=False,
+                                payload=json.dumps({"action": "status", "request_id": "r1", "ts": time.time()}).encode())
+    with caplog.at_level("ERROR", logger="ha-deploy"):
+        lst.on_message(None, None, msg)       # must not raise
+    assert any("could not handle a message" in r.getMessage() for r in caplog.records)

@@ -62,11 +62,20 @@ class Listener:
         log.info("connected to %s:%s as %s", self.host, self.port, client._client_id.decode())
         client.subscribe([(f"{self.base}/+/set", 1), (f"{self.base}/+/hold/set", 1),
                           (f"{self.disc_prefix}/status", 1)])
-        self.publish_discovery()
+        try:
+            self.publish_discovery()
+        except Exception:  # noqa: BLE001  # discovery must not keep the device unavailable
+            log.exception("could not publish discovery")
         self.publish_everything()
         client.publish(self.avail_t, "online", qos=1, retain=True)
 
     def on_message(self, _client, _ud, msg):
+        try:
+            self._on_message(msg)
+        except Exception:  # noqa: BLE001  # one bad message must not end the network loop
+            log.exception("could not handle a message on %s", getattr(msg, "topic", "?"))
+
+    def _on_message(self, msg):
         if msg.topic == f"{self.disc_prefix}/status":
             if msg.payload == b"online":
                 log.info("Home Assistant came online; republishing discovery and state")
@@ -112,9 +121,12 @@ class Listener:
 
     def publish_everything(self) -> None:
         for p in self.projects.values():
-            if p.id not in self.running:
-                self.publish_state(p, jobs.snapshot(p))
-            self.publish_hold(p)
+            try:
+                if p.id not in self.running:
+                    self.publish_state(p, jobs.snapshot(p))
+                self.publish_hold(p)
+            except Exception:  # noqa: BLE001  # one project's trouble must not hide the others
+                log.exception("could not publish state for %s", p.id)
 
     def reject(self, r: Rejection, msg) -> None:
         log.warning("REJECTED topic=%s retain=%s reason=%s payload=%r",
@@ -185,9 +197,12 @@ class Listener:
                                            device_id=self.device_id, device_name=self.device_name)
         self.client.publish(self.disc_t, json.dumps(payload, separators=(",", ":")), qos=1, retain=True)
         current = {k: v["p"] for k, v in payload["cmps"].items() if len(v) > 1}
-        with open(prev_path + ".tmp", "w", encoding="utf-8") as f:
-            json.dump(current, f)
-        os.replace(prev_path + ".tmp", prev_path)
+        try:
+            with open(prev_path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(current, f)
+            os.replace(prev_path + ".tmp", prev_path)
+        except OSError as e:
+            log.error("could not save %s: %r", prev_path, e)
         log.info("published discovery: %d projects, %d components", len(self.projects), len(current))
 
     def reload(self) -> None:

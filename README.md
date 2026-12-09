@@ -93,6 +93,7 @@ action, malformed JSON.
 | `/etc/doas.d/ha-deploy.conf` | root 0400 | generated: per project either `promote <id>` (recipe mode) or the six release verbs below (release mode), plus `rc-service <svc> restart` and `status` |
 | `/etc/init.d/ha-deploy` | root | OpenRC service |
 | `/var/lib/ha-deploy/<id>/state.json` | deploy | deployed SHA, previous SHA, last job; release mode: the names of the last 5 snapshots |
+| `/var/lib/ha-deploy/<id>/state.json.damaged` | deploy | the last `state.json` that was empty, cut short, or not a JSON object; kept when it is found so the deployed SHA can be recovered by hand (a newer one replaces it) |
 | `/var/lib/ha-deploy/<id>/hold.json` | deploy | release mode: the deploy hold, when there is one |
 | `/var/lib/ha-deploy/poll.json` | deploy | when each `stuck` and `stale_hold` event was last sent |
 | `/var/lib/ha-deploy/outbox.json` | deploy | events the broker did not acknowledge, resent by the next poll run |

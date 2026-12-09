@@ -266,6 +266,38 @@ def test_listener_end_to_end(world):
     c.loop_stop()
 
 
+def test_listener_comes_online_with_one_projects_state_damaged(world):
+    """A cut-short state.json for one project must not keep the device unavailable or hide the
+    other project's state."""
+    w = world
+    demo = w.load()["demo"]
+    other = demo.__class__(**{**demo.__dict__, "id": "other", "name": "Other"})
+    for p in (demo, other):
+        w.jobs.StateStore(p).update(deployed_sha=w.c1)
+    with open(w.jobs.StateStore(demo).path, "w") as f:
+        f.write('{"deployed_sha": "')              # what a crash between write and rename leaves
+    seen = {}
+    c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="damage-tester")
+    c.on_message = lambda _c, _u, m: seen.__setitem__(m.topic, m.payload.decode())
+    c.connect("127.0.0.1", w.port)
+    c.subscribe("homelab/deploy/#", 1)
+    c.loop_start()
+    lst = w.listener.Listener({**w.env})
+    lst.projects = {"demo": demo, "other": other}
+    threading.Thread(target=lst.serve, daemon=True).start()
+    end = time.time() + 15
+    while time.time() < end and not {"homelab/deploy/availability", "homelab/deploy/other/state"} <= seen.keys():
+        time.sleep(0.1)
+    try:
+        assert seen.get("homelab/deploy/availability") == "online"
+        assert json.loads(seen["homelab/deploy/other/state"])["deployed_sha"] == w.c1
+        assert json.loads(seen["homelab/deploy/demo/state"])["deployed_sha"] is None
+        assert os.path.exists(w.jobs.StateStore(demo).path + ".damaged")
+    finally:
+        lst.stop.set()
+        c.loop_stop()
+
+
 def test_event_through_the_real_broker(world):
     """notify.publish with the real paho client: an event arrives unretained on the event topic, and
     the retained state topic for the project is there for a client that connects afterwards."""

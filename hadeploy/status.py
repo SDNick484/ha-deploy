@@ -126,6 +126,8 @@ def _write_json(path: str, data: dict) -> None:
             os.fchmod(f.fileno(), 0o644)
             json.dump(data, f, indent=1, sort_keys=False)
             f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, path)
     except BaseException:
         try:
