@@ -1,0 +1,68 @@
+# Changelog
+
+All notable changes to ha-deploy are listed here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow the
+`VERSION` constant in `hadeploy/__init__.py`. Tagged versions (`v<version>`) start with the
+first tag; until then, `main` is the only version to install.
+
+Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed group. See
+[CONTRIBUTING.md](CONTRIBUTING.md#releasing) for how a version is cut.
+
+## [Unreleased]
+
+### Added
+
+- CI lint job: ruff on the Python and shellcheck on the shell scripts, with ruff settings in `pyproject.toml` (#25).
+- `ha-deploy reset <id>` clears a release-mode project's `running`, `target`, and `waiting` so it can be adopted again, and `docs/runbook.md` covers the recovery cases (#22).
+- SQLite copies in a snapshot are checked with `PRAGMA quick_check`; a damaged copy fails the deploy before the switch (#27).
+- Builds and snapshots are refused before they start when their filesystem is short of space, and builds run at lowered CPU and idle I/O priority (#28).
+- Dashboard card examples for a recipe-mode project and a release-mode project in `docs/home-assistant.md` (#21).
+
+### Changed
+
+- CI tests Python 3.14 as well as 3.12 and 3.13, moves `actions/checkout` to v7, and adds Dependabot for GitHub Actions (#25).
+- Comments and docstrings no longer describe one particular host; no behaviour change (#18).
+
+### Fixed
+
+- `install.sh` installs logrotate, checks the rotation config with `logrotate -d`, and warns when crond is not running, so the configured rotation runs (#20).
+- Every command a job runs stops at its time limit even when it prints nothing, a timed-out build's whole process group is killed, and processes a build leaves behind are killed when it ends (#24).
+- A damaged private `state.json` no longer stops the listener, a job, or the poll; it is kept as `state.json.damaged`, and state files are fsynced before the rename (#19).
+- An oversized `deploy/app.toml` is reported as too large, not as missing (#4).
+
+## [0.7.3] - 2026-12-08
+
+### Added
+
+- A registry summary at `/var/lib/ha-deploy-status/registry.json` lists every registered project's id, name, mode, recipe, repo, checkout, and adoption state. It is written when the listener starts or reloads, and on each poll run (#3).
+
+### Changed
+
+- The project ids `heartbeat` and `registry` are reserved, so no project's state file can clash with the status files (#3).
+
+## [0.7.2] - 2026-12-04
+
+### Fixed
+
+- `apply-system` removes only the `/etc/periodic` cron files it wrote for a project, not a root-run job that shares the project-id prefix (#2).
+
+## [0.7.1] - 2026-12-03
+
+### Changed
+
+- The example registry is all commented out, so a new host starts with no projects. The registry that the tests read moved to `tests/fixtures` (#1).
+- `install.sh` no longer reads the broker address or a password from another service's files. Set `MQTT_HOST` and `MQTT_PASSWORD` in `/etc/ha-deploy/ha-deploy.env` by hand. An existing install is unaffected (#1).
+- Removed `scripts/onboard-mcp.sh` and the implementation plan under `docs/superpowers`, which only applied to the original host (#1).
+
+## [0.7.0] - 2026-12-03
+
+### Added
+
+- Initial public release: an MQTT deploy control plane for self-hosted apps on one Alpine host, driven from Home Assistant buttons.
+- Release mode: deploys from green merges to `main`, with verification, rollback, and holds.
+
+[Unreleased]: https://github.com/SDNick484/ha-deploy/compare/v0.7.3...HEAD
+[0.7.3]: https://github.com/SDNick484/ha-deploy/compare/v0.7.2...v0.7.3
+[0.7.2]: https://github.com/SDNick484/ha-deploy/compare/v0.7.1...v0.7.2
+[0.7.1]: https://github.com/SDNick484/ha-deploy/compare/v0.7.0...v0.7.1
+[0.7.0]: https://github.com/SDNick484/ha-deploy/tree/v0.7.0
