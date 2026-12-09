@@ -37,10 +37,12 @@ directory. Fixed paths are module constants for the same reason.
 """
 from __future__ import annotations
 
+import ctypes
 import datetime as dt
 import json
 import os
 import re
+import platform
 import secrets
 import shlex
 import shutil
@@ -82,6 +84,23 @@ STOP_TIMEOUT = 120                 # rc-service <service> stop in restore
 KILL_WAIT = 10                     # seconds to wait for a killed process group's leader
 SWEEP_ROUNDS = 50                  # passes over /proc when stopping what the build left running
 SWEEP_PAUSE = 0.05
+# Free space that must be there before a build or a snapshot starts. A release can be
+# MAX_RELEASE (2 GiB) and the deployer keeps two, but the limit is a ceiling and most apps are a
+# fraction of it: a floor that demanded the ceiling would refuse every deploy on a small host.
+# 1 GiB leaves room for a typical build (source, output, and the copy of the output) and, with
+# the floor on the scratch filesystem as well, keeps the apps that are running from being starved
+# of disk by a build that fills it.
+MIN_FREE_BUILD = 1024**3           # on the filesystem of the releases, and on the one of BUILD_DIR
+# A snapshot is about the size of the last one. The margin covers growth since then.
+SNAPSHOT_MARGIN = 128 * 1024**2    # added to the newest snapshot's size
+MIN_FREE_SNAPSHOT = 256 * 1024**2  # the whole requirement when the project has no snapshot yet
+BUILD_NICE = 10                    # CPU priority of the build child, on top of its own (0 to 19)
+IOPRIO_CLASS_IDLE = 3              # the I/O scheduler serves the idle class only when no one else waits
+IOPRIO_CLASS_SHIFT = 13
+IOPRIO_WHO_PROCESS = 1
+# ioprio_set has no libc wrapper. Its number by machine; an unknown machine skips the I/O class.
+IOPRIO_SET = {"x86_64": 251, "aarch64": 30, "arm64": 30, "riscv64": 30, "i386": 289, "i686": 289,
+              "armv7l": 314, "armv8l": 314, "ppc64le": 273, "s390x": 282}
 SQLITE_MAGIC = b"SQLite format 3\x00"
 SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 BUILD_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -295,6 +314,59 @@ def _rmtree(path: str) -> None:
 
 # ---------------------------------------------------------------- shared
 
+def _free_bytes(path: str) -> int:
+    """Bytes a non-root writer can still use on the filesystem holding `path`, which need not
+    exist yet: the nearest directory above it that does is asked."""
+    while not os.path.lexists(path) and os.path.dirname(path) != path:
+        path = os.path.dirname(path)
+    st = os.statvfs(path)
+    return st.f_bavail * st.f_frsize
+
+
+def _need_space(path: str, need: int, what: str, then: str) -> None:
+    free = _free_bytes(path)
+    if free < need:
+        raise RelError(f"not enough free space on {path} for {what}: {free} bytes free, "
+                       f"{need} needed; {then}")
+
+
+def _tree_size(path: str) -> int:
+    """Bytes of regular-file content under `path`. Nothing is followed: a link, even one to a
+    directory, counts for nothing, and a directory that is a link is not entered."""
+    if not stat.S_ISDIR(os.lstat(path).st_mode):
+        return 0
+    total, todo = 0, [path]
+    while todo:
+        with os.scandir(todo.pop()) as it:
+            for e in it:
+                st = e.stat(follow_symlinks=False)
+                if stat.S_ISDIR(st.st_mode):
+                    todo.append(e.path)
+                elif stat.S_ISREG(st.st_mode):
+                    total += st.st_size
+    return total
+
+
+def _lowered_priority():
+    """The pre-exec step for the build child: lowers its CPU priority and puts it in the idle
+    I/O class, and both are inherited through su-exec and everything the build starts. It is
+    for the child only; the helper keeps its own priority. libc is loaded here, before the fork,
+    so the step between fork and exec only calls into it. A host that refuses the I/O class
+    (a kernel or sandbox without ioprio_set) is not an error."""
+    nr = IOPRIO_SET.get(platform.machine())
+    try:
+        syscall = ctypes.CDLL(None, use_errno=True).syscall if nr is not None else None
+    except (OSError, AttributeError):
+        syscall = None
+
+    def lower() -> None:
+        os.nice(BUILD_NICE)
+        if syscall is not None:
+            syscall(nr, IOPRIO_WHO_PROCESS, 0, IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT)
+
+    return lower
+
+
 def release_dir(p: reg.Project, sha: str) -> str:
     return f"{p.dest}/releases/{sha}"
 
@@ -504,6 +576,12 @@ def build(pid: str) -> int:
             return 0
         build_uid, build_gid = _ids(BUILD_USER)
         scratch = os.path.join(BUILD_DIR, p.id)
+        # Before anything is written: a build that fills the disk takes the running apps with it.
+        # A refusal marks the commit bad like any failed build; it can be deployed by hand later.
+        for where in (releases, BUILD_DIR):
+            _need_space(where, MIN_FREE_BUILD, f"building {sha[:7]}",
+                        f"the commit is marked bad and will not be retried; free some space, "
+                        f"then run `ha-deploy run {p.id} deploy` to deploy it by hand")
         new = os.path.join(releases, f"{sha}.new")
         try:
             _rmtree(scratch)
@@ -531,7 +609,7 @@ def build(pid: str) -> int:
                 try:
                     r = _run([SU_EXEC, BUILD_USER, *m.build], cwd=src, env=env,
                              stdin=subprocess.DEVNULL, timeout=BUILD_TIMEOUT,
-                             start_new_session=True)
+                             start_new_session=True, preexec_fn=_lowered_priority())
                 except subprocess.TimeoutExpired:
                     raise RelError(f"build timed out after {BUILD_TIMEOUT} s") from None
                 finally:
@@ -891,6 +969,11 @@ def snapshot(pid: str) -> int:
     m = load_manifest(p, running)
     name = f"{_now():%Y%m%d-%H%M%S}-{running[:7]}"
     base = os.path.join(BACKUP_DIR, p.id)
+    newest = sorted(n for n in os.listdir(base) if SNAP_RE.match(n)) if os.path.isdir(base) else []
+    need = (_tree_size(os.path.join(base, newest[-1])) + SNAPSHOT_MARGIN) if newest else MIN_FREE_SNAPSHOT
+    _need_space(base, need, f"a snapshot of {p.id}",
+                f"the commit is marked bad and will not be retried; free some space, "
+                f"then run `ha-deploy run {p.id} deploy` to deploy it by hand")
     os.makedirs(base, mode=0o700, exist_ok=True)
     os.chmod(base, 0o700)
     final, partial = os.path.join(base, name), os.path.join(base, f"{name}.partial")

@@ -113,6 +113,13 @@ manifest is valid and inside the pins, and 1 otherwise, with each problem on std
 - `HADEPLOY_OUT` is an empty directory. Everything the app needs to run goes there. It is the
   whole release: nothing outside it is shipped.
 - `HADEPLOY_SHA` is the full 40 character commit being built.
+- Before the source is unpacked, the filesystems holding the releases and the build scratch
+  directory must each have 1 GiB free. If not, the build is refused with the path, what is free,
+  and what is needed; like any failed build, that marks the commit bad, so it is deployed by hand
+  once space is freed.
+- The build runs at lowered CPU priority (nice 10) and in the idle I/O class, inherited by
+  everything it starts, so the apps on a small host keep answering. A host that cannot set the I/O
+  class builds without it. `migrate` and the SQLite backup keep normal priority.
 - The build has a 15 minute limit. It runs in its own session, and at the limit its whole process
   group is killed.
 - Nothing the build starts outlives it. When the build ends, whether it passed, failed, or ran out
@@ -143,6 +150,8 @@ manifest is valid and inside the pins, and 1 otherwise, with each problem on std
 ```
 
 The deployer keeps the current and the previous release directories, and the last 5 snapshots.
+Before a snapshot, the backup filesystem must have free the size of the project's newest snapshot
+plus 128 MiB, or 256 MiB when there is none yet; if not, the deploy fails before the switch.
 The init script runs the app from `/opt/<name>/current`.
 
 An init script that follows this layout:
