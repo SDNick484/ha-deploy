@@ -343,7 +343,8 @@ unknown key, which breaks `reload` and the doas-rule sync.
    deliberately not deployed goes in `noship=`.
 4. `su -s /bin/sh deploy -c 'ha-deploy baseline <id>'` then `rc-service ha-deploy reload`
    (validates the registry, regenerates the doas rules, republishes discovery). The new
-   device entities appear in HA; label them `deploy` and add a card.
+   device entities appear in HA; label them `deploy` and add a card (examples are in
+   `docs/home-assistant.md`, section "Home Assistant: a dashboard card").
 5. `su -s /bin/sh deploy -c 'ha-deploy check'`: its registry lint warns about any shippable
    top-level file in the checkout that `files=` misses. Add it to `files=` (or `noship=`),
    reload again, and the warning goes away.
