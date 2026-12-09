@@ -781,6 +781,31 @@ def test_checkout_reads(repo):
     assert len(co.manifest(repo.p, d)) == mf_max() + 1           # never reads the whole thing
 
 
+@pytest.mark.parametrize("rc", [-13, 141, None])   # killed by SIGPIPE, sh's 128+13, still running
+def test_an_oversized_manifest_is_returned_even_when_git_dies_first(repo, monkeypatch, rc):
+    """Closing the pipe early can kill `git show` with SIGPIPE before poll() looks; the read must
+    still come back as text (so the manifest parser says it is too large), never as None (missing)."""
+    import io
+
+    class Gone:
+        def __init__(self, *a, **kw):
+            self.stdout, self.rc, self.killed = io.BytesIO(b"x" * (mf_max() + 10)), rc, False
+
+        def poll(self):
+            return self.rc
+
+        def kill(self):
+            self.killed = True
+            if self.rc is None:
+                self.rc = -9
+
+        def wait(self):
+            return self.rc
+
+    monkeypatch.setattr(poll.subprocess, "Popen", Gone)
+    assert len(poll.Checkout().manifest(repo.p, "d" * 40)) == mf_max() + 1
+
+
 def mf_max():
     from hadeploy import manifest as m
     return m.MAX_BYTES
