@@ -88,7 +88,7 @@ action, malformed JSON.
 | `/srv/ops/ha-deploy` | deploy | this repo |
 | `/opt/ha-deploy/{lib,bin,venv}` | root | installed code |
 | `/etc/ha-deploy/projects.conf` | root 0644 | registry |
-| `/etc/ha-deploy/ha-deploy.env` | root:deploy 0640 | MQTT settings |
+| `/etc/ha-deploy/ha-deploy.env` | root:deploy 0640 | MQTT settings (broker, login, `MQTT_TLS`, `MQTT_CA`) |
 | `/etc/ha-deploy/keys/` | deploy 0600 | read-only GitHub deploy keys (private repos) |
 | `/etc/doas.d/ha-deploy.conf` | root 0400 | generated: per project either `promote <id>` (recipe mode) or the six release verbs below (release mode), plus `rc-service <svc> restart` and `status` |
 | `/etc/init.d/ha-deploy` | root | OpenRC service |
@@ -328,6 +328,23 @@ not depend on it. Two hosts on one broker each need their own `DEVICE_ID`, `BASE
 Releases before 0.7.0 had the identity fixed in the code. On the upgrade, `install.sh` reads it
 from the installed copy and appends it to the env file before replacing the code, so an
 existing install keeps its entities without any step in Home Assistant.
+
+## Broker TLS
+
+Two optional keys in `/etc/ha-deploy/ha-deploy.env` set up a TLS broker. The listener, the poll's
+one-shot publisher, and `ha-deploy pub` all build their client the same way, so both keys apply to
+all three.
+
+| key | default | what it is |
+|---|---|---|
+| `MQTT_TLS` | `0` | `1` connects with TLS (use the broker's TLS port, usually `8883`) and always verifies the broker's certificate against the system trust store |
+| `MQTT_CA` | unset | the absolute path of a PEM file of CA certificates to trust, for a broker whose certificate comes from a private or self-signed authority; read only when `MQTT_TLS=1` |
+
+There is no setting that turns certificate verification off. An `MQTT_CA` that is not an absolute
+path, does not exist, or cannot be read by the `deploy` user is an error: the listener does not
+start, `ha-deploy pub` refuses to connect, the poll's publisher logs it as a failed publish, and
+`ha-deploy check` names it and exits 1. `ha-deploy check` also warns about `MQTT_TLS=1` with port `1883`,
+the plain-text port.
 
 ## Install / upgrade
 

@@ -941,3 +941,68 @@ def test_job_ends_and_releases_its_locks_when_a_step_times_out(runner, monkeypat
     for lock in (os.path.join(jobs.project_dir(runner.p), "lock"),
                  os.path.join(jobs.STATE_DIR, "build.lock")):
         assert jobs.FileLock(lock).acquire()
+
+
+class _PubClient:
+    """A paho client that is already 'connected': on_connect fires from connect()."""
+
+    def __init__(self, refuse=False):
+        self.refuse, self.sent, self.on_connect = refuse, [], None
+
+    def connect(self, host, port):
+        rc = types.SimpleNamespace(is_failure=self.refuse)
+        self.on_connect(self, None, None, rc, None)
+
+    def loop_start(self):
+        pass
+
+    def loop_stop(self):
+        pass
+
+    def disconnect(self):
+        pass
+
+    def publish(self, topic, payload, qos=0, retain=False):
+        self.sent.append((topic, payload, qos, retain))
+        return types.SimpleNamespace(wait_for_publish=lambda timeout=None: None)
+
+
+PUB_ENV = {"MQTT_HOST": "192.0.2.10", "MQTT_USER": "ha-deploy", "MQTT_PASSWORD": "hunter2-not-real"}
+
+
+def test_pub_builds_its_client_with_the_shared_helper(monkeypatch, capsys):
+    from hadeploy import mqttclient
+    client, seen = _PubClient(), []
+    monkeypatch.setattr(mqttclient, "build_client", lambda env, cid: seen.append((env, cid)) or client)
+    env = {**PUB_ENV, "MQTT_TLS": "1", "MQTT_PORT": "8883", "BASE_TOPIC": "sample/deploy"}
+    assert cli.cmd_pub(env, "sample", "deploy", 0, False, None) == 0
+    assert seen == [(env, f"ha-deploy-cli-{os.getpid()}")]
+    assert [(t, q, r) for t, _p, q, r in client.sent] == [("sample/deploy/sample/set", 1, False)]
+    assert "published to sample/deploy/sample/set" in capsys.readouterr().out
+
+
+def test_pub_reports_a_broker_refusal(monkeypatch, capsys):
+    from hadeploy import mqttclient
+    monkeypatch.setattr(mqttclient, "build_client", lambda env, cid: _PubClient(refuse=True))
+    assert cli.cmd_pub(PUB_ENV, "sample", "deploy", 0, False, None) == 1
+    assert "broker refused ha-deploy@192.0.2.10" in capsys.readouterr().err
+
+
+def test_pub_stops_on_an_unusable_ca_file_instead_of_connecting(capsys):
+    env = {**PUB_ENV, "MQTT_TLS": "1", "MQTT_PORT": "8883", "MQTT_CA": "/nonexistent/ca.pem"}
+    assert cli.cmd_pub(env, "sample", "deploy", 0, False, None) == 1
+    assert "cannot connect: MQTT_CA '/nonexistent/ca.pem' cannot be read" in capsys.readouterr().err
+
+
+def test_check_fails_on_an_unusable_ca_and_warns_about_tls_on_the_plain_port(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(cli, "subprocess", types.SimpleNamespace(
+        run=lambda *a, **k: types.SimpleNamespace(returncode=1)))     # no doas in the test box
+    ok_env = {"MQTT_HOST": "h", "MQTT_USER": "u", "MQTT_PASSWORD": "p"}
+    assert cli.cmd_check({}, {**ok_env, "MQTT_TLS": "1"}) == 0        # a warning never changes the status
+    assert "  WARNING env: MQTT_TLS=1 with MQTT_PORT=1883" in capsys.readouterr().out
+    bad = {**ok_env, "MQTT_TLS": "1", "MQTT_PORT": "8883", "MQTT_CA": str(tmp_path / "missing.pem")}
+    assert cli.cmd_check({}, bad) == 1
+    assert "env: MQTT_CA" in capsys.readouterr().out
+    good = tmp_path / "ca.pem"
+    good.write_text("x")
+    assert cli.cmd_check({}, {**bad, "MQTT_CA": str(good)}) == 0

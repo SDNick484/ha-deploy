@@ -9,9 +9,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-import paho.mqtt.client as mqtt
-
-from . import ENV_FILE, REGISTRY, STATE_DIR, VERSION, discovery, holds, jobs, notify, registry, status
+from . import ENV_FILE, REGISTRY, STATE_DIR, VERSION, discovery, holds, jobs, mqttclient, notify, registry, status
 from .validate import Command, HoldCommand, Rejection, is_hold_topic, validate, validate_hold
 
 log = logging.getLogger("ha-deploy")
@@ -41,12 +39,7 @@ class Listener:
         self.pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="job")
         self.running: dict[str, str] = {}
         self.lock = threading.Lock()
-        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
-                                  client_id=env.get("MQTT_CLIENT_ID", "ha-deploy"),
-                                  clean_session=True, protocol=mqtt.MQTTv311)
-        self.client.username_pw_set(env["MQTT_USER"], env["MQTT_PASSWORD"])
-        if env.get("MQTT_TLS", "0") == "1":
-            self.client.tls_set()
+        self.client = mqttclient.build_client(env, env.get("MQTT_CLIENT_ID", "ha-deploy"))
         self.client.will_set(self.avail_t, "offline", qos=1, retain=True)
         self.client.reconnect_delay_set(1, 60)
         self.client.on_connect = self.on_connect

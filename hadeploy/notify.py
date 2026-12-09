@@ -42,7 +42,7 @@ import os
 import threading
 import time
 
-from . import REGISTRY, discovery, holds, jobs, status
+from . import REGISTRY, discovery, holds, jobs, mqttclient, status
 from .poll import Event
 from .registry import Project
 
@@ -148,15 +148,10 @@ def changed_since(before: dict[str, dict], projects) -> list[str]:
 
 def _paho_client(env: dict):
     """A connected paho client (loop running). Raises when the broker cannot be used."""
-    import paho.mqtt.client as mqtt
     host, user = env.get("MQTT_HOST"), env.get("MQTT_USER")
     if not host or not user:
         raise RuntimeError("MQTT_HOST and MQTT_USER are not set in the env file")
-    c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"ha-deploy-notify-{os.getpid()}",
-                    clean_session=True, protocol=mqtt.MQTTv311)
-    c.username_pw_set(user, env.get("MQTT_PASSWORD", ""))
-    if env.get("MQTT_TLS", "0") == "1":
-        c.tls_set()
+    c = mqttclient.build_client(env, f"ha-deploy-notify-{os.getpid()}")
     done, result = threading.Event(), {}
 
     def on_connect(_c, _u, _f, reason, _p):
