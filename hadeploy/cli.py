@@ -41,7 +41,7 @@ import sys
 import time
 import uuid
 
-from . import ACTIONS, ENV_FILE, REGISTRY, discovery, guard, holds, jobs, manifest, registry
+from . import ACTIONS, ENV_FILE, REGISTRY, discovery, guard, holds, jobs, manifest, mqttclient, registry
 
 
 def _blob_sha(path: str) -> str:
@@ -147,9 +147,14 @@ def cmd_check(projects, env) -> int:
     print("env OK" if not missing else f"env missing: {missing}")
     if bad_id:
         print(f"env: {bad_id}")
+    tls_errors, tls_warnings = mqttclient.check(env)
+    for e in tls_errors:
+        print(f"env: {e}")
+    for w in tls_warnings:
+        print(f"  WARNING env: {w}")
     r = subprocess.run(["doas", "-n", "true"], capture_output=True)
     print("doas: deploy has no blanket root (good)" if r.returncode else "doas: WARNING deploy can run anything as root!")
-    return 1 if missing or bad_id else 0
+    return 1 if missing or bad_id or tls_errors else 0
 
 
 def cmd_list(projects) -> int:
@@ -163,11 +168,13 @@ def cmd_list(projects) -> int:
 
 
 def cmd_pub(env, pid, action, age, retain, raw) -> int:
-    import paho.mqtt.client as mqtt
     payload = raw or json.dumps({"action": action, "request_id": f"cli-{uuid.uuid4().hex[:8]}",
                                  "ts": time.time() - age})
-    c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"ha-deploy-cli-{os.getpid()}")
-    c.username_pw_set(env["MQTT_USER"], env["MQTT_PASSWORD"])
+    try:
+        c = mqttclient.build_client(env, f"ha-deploy-cli-{os.getpid()}")
+    except mqttclient.MqttConfigError as e:
+        print(f"cannot connect: {e}", file=sys.stderr)
+        return 1
     result = {}
     c.on_connect = lambda _c, _u, _f, rc, _p: result.setdefault("rc", rc)
     c.connect(env["MQTT_HOST"], int(env.get("MQTT_PORT", "1883")))

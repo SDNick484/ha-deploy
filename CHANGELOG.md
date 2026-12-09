@@ -20,6 +20,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Changed
 
+- Every MQTT client is built in one place (`hadeploy/mqttclient.py`), so `ha-deploy pub` honours `MQTT_TLS`, and a new `MQTT_CA` setting names a private CA file (#23).
 - CI tests Python 3.14 as well as 3.12 and 3.13, moves `actions/checkout` to v7, and adds Dependabot for GitHub Actions (#25).
 - Comments and docstrings no longer describe one particular host; no behaviour change (#18).
 

@@ -7,7 +7,7 @@ import types
 
 import pytest
 
-from hadeploy import cli, holds, jobs, listener, notify, poll, registry, status
+from hadeploy import cli, holds, jobs, listener, mqttclient, notify, poll, registry, status
 from hadeploy.poll import Event
 
 OLD, NEW = "a" * 40, "b" * 40
@@ -683,3 +683,111 @@ def test_a_poll_run_that_loses_the_broker_queues_its_events(cli_world, monkeypat
     cli_world.events = []
     assert cli.main(["poll"]) == 0
     assert [b["kind"] for _t, b in event_msgs(cli_world)] == ["rolled_back"] and outbox() == []
+
+
+# ---------------------------------------------------------------- the one client helper
+
+@pytest.fixture
+def tls_calls(monkeypatch):
+    """Records every Client.tls_set call (args, kwargs) without touching a socket or a certificate."""
+    import paho.mqtt.client as paho
+    calls = []
+    monkeypatch.setattr(paho.Client, "tls_set", lambda self, *a, **k: calls.append((a, k)))
+    return calls
+
+
+@pytest.fixture
+def ca_pem(tmp_path):
+    path = tmp_path / "broker-ca.pem"
+    path.write_text("-----BEGIN CERTIFICATE-----\nnot a real certificate\n-----END CERTIFICATE-----\n")
+    return str(path)
+
+
+def test_the_client_helper_hands_tls_set_the_ca_file_when_both_keys_are_set(tls_calls, ca_pem):
+    c = mqttclient.build_client({**ENV, "MQTT_TLS": "1", "MQTT_CA": ca_pem}, "sample-client")
+    assert tls_calls == [((), {"ca_certs": ca_pem})]
+    assert c._client_id == b"sample-client" and not c.is_connected()
+
+
+def test_the_client_helper_uses_the_system_store_when_only_tls_is_set(tls_calls):
+    mqttclient.build_client({**ENV, "MQTT_TLS": "1"}, "sample-client")
+    assert tls_calls == [((), {})]
+    mqttclient.build_client({**ENV, "MQTT_TLS": "1", "MQTT_CA": ""}, "sample-client")
+    assert tls_calls == [((), {})] * 2                                # an empty MQTT_CA is unset
+
+
+@pytest.mark.parametrize("extra", [{}, {"MQTT_TLS": "0"}, {"MQTT_TLS": "0", "MQTT_CA": "/nonexistent/ca.pem"}])
+def test_the_client_helper_does_not_call_tls_set_without_mqtt_tls(tls_calls, extra):
+    mqttclient.build_client({**ENV, **extra}, "sample-client")
+    assert tls_calls == []
+
+
+def test_the_client_helper_sets_the_login(tls_calls):
+    c = mqttclient.build_client(ENV, "sample-client")
+    assert c._username == b"ha-deploy" and c._password == b"hunter2-not-real"
+
+
+@pytest.mark.parametrize("ca", ["/nonexistent/ca.pem", "relative/ca.pem", "ca.pem"])
+def test_the_client_helper_raises_for_an_unusable_ca_file(tls_calls, ca):
+    with pytest.raises(mqttclient.MqttConfigError, match="MQTT_CA"):
+        mqttclient.build_client({**ENV, "MQTT_TLS": "1", "MQTT_CA": ca}, "sample-client")
+    assert tls_calls == []                                            # never falls back to a plain tls_set()
+
+
+def test_the_client_helper_raises_for_a_directory_as_the_ca_file(tls_calls, tmp_path):
+    with pytest.raises(mqttclient.MqttConfigError, match="cannot be read"):
+        mqttclient.build_client({**ENV, "MQTT_TLS": "1", "MQTT_CA": str(tmp_path)}, "sample-client")
+
+
+def test_the_client_helper_raises_for_an_unreadable_ca_file(tls_calls, ca_pem, monkeypatch):
+    real_open = open
+
+    def deny(path, *a, **k):                    # root reads any file, so deny the open itself
+        if path == ca_pem:
+            raise PermissionError(13, "Permission denied")
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr("builtins.open", deny)
+    with pytest.raises(mqttclient.MqttConfigError, match="Permission denied"):
+        mqttclient.build_client({**ENV, "MQTT_TLS": "1", "MQTT_CA": ca_pem}, "sample-client")
+    assert tls_calls == []
+
+
+def test_the_publisher_builds_its_client_with_the_helper(monkeypatch, ca_pem):
+    seen = []
+
+    def fake_build(env, client_id):
+        seen.append((env, client_id))
+        raise mqttclient.MqttConfigError("MQTT_CA 'x' cannot be read")
+
+    monkeypatch.setattr(mqttclient, "build_client", fake_build)
+    env = {**ENV, "MQTT_TLS": "1", "MQTT_CA": ca_pem}
+    with pytest.raises(mqttclient.MqttConfigError):
+        notify._paho_client(env)
+    assert seen == [(env, f"ha-deploy-notify-{os.getpid()}")]
+    assert notify._send_each(env, [("t", "p", False)]) == [False]     # logged, never raised into a poll
+
+
+def test_the_listener_builds_its_client_with_the_helper(monkeypatch, tmp_path):
+    seen = []
+    sentinel = types.SimpleNamespace(will_set=lambda *a, **k: None, reconnect_delay_set=lambda *a: None)
+    monkeypatch.setattr(mqttclient, "build_client", lambda env, cid: seen.append((env, cid)) or sentinel)
+    reg = tmp_path / "projects.conf"
+    reg.write_text(REL + "\n")
+    monkeypatch.setattr(listener, "REGISTRY", str(reg))
+    env = {**ENV, "MQTT_TLS": "1", "MQTT_CLIENT_ID": "sample-listener"}
+    lst = listener.Listener(env)
+    assert lst.client is sentinel and seen == [(env, "sample-listener")]
+    listener.Listener(ENV)
+    assert seen[-1][1] == "ha-deploy"
+
+
+def test_tls_check_reports_the_plain_text_port_and_a_bad_ca(ca_pem):
+    assert mqttclient.check({**ENV, "MQTT_TLS": "1", "MQTT_PORT": "8883", "MQTT_CA": ca_pem}) == ([], [])
+    errors, warnings = mqttclient.check({**ENV, "MQTT_TLS": "1"})
+    assert errors == [] and "MQTT_TLS=1 with MQTT_PORT=1883" in warnings[0]
+    errors, _ = mqttclient.check({**ENV, "MQTT_TLS": "1", "MQTT_PORT": "8883", "MQTT_CA": "/nonexistent/ca.pem"})
+    assert errors and "/nonexistent/ca.pem" in errors[0]
+    assert mqttclient.check(ENV) == ([], [])
+    errors, warnings = mqttclient.check({**ENV, "MQTT_CA": ca_pem})
+    assert errors == [] and "ignored" in warnings[0]
