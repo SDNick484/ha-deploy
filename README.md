@@ -97,6 +97,7 @@ action, malformed JSON.
 | `/var/lib/ha-deploy/poll.json` | deploy | when each `stuck` and `stale_hold` event was last sent |
 | `/var/lib/ha-deploy/outbox.json` | deploy | events the broker did not acknowledge, resent by the next poll run |
 | `/etc/crontabs/deploy` | root 0600 | the poll's cron line; created once by `install.sh`, never overwritten |
+| `/etc/logrotate.d/ha-deploy` | root | weekly rotation of `listener.log` and `poll.log`; written by `install.sh`, checked with `logrotate -d` |
 | `/var/lib/ha-deploy/<id>/adopt/` | deploy | release mode: the init scripts `adopt` replaced, kept for a hand recovery |
 | `/var/lib/ha-deploy/artifacts/<id>/` | deploy | recipe mode: the built artifact; release mode: `request.json` and `source.tar` for the root verbs |
 | `/var/lib/ha-deploy-root/` | root 0700 | staging for what the root helper copies out of `artifacts/` |
@@ -193,7 +194,9 @@ restart. Fix the cause and run `adopt` again; it is refused only once a release 
 Once a release-mode app is adopted, `ha-deploy poll` deploys every green merge to its branch.
 `install.sh` creates `/etc/crontabs/deploy` (only when it is absent) with one line that runs it
 every 5 minutes as `deploy` and appends to `/var/log/ha-deploy/poll.log` (rotated weekly). It
-needs busybox `crond` running: `rc-update add crond default && rc-service crond start`.
+needs busybox `crond` running: `rc-update add crond default && rc-service crond start`. The
+weekly log rotation (`logrotate`, installed by `install.sh`) also depends on `crond`, as does the
+daily cleanup of per-job logs. `install.sh` prints a note when `crond` is not running.
 
 For each adopted release-mode project one run asks the remote for the branch head
 (`git ls-remote`) and then:

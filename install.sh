@@ -35,7 +35,7 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 cd /   # every `su deploy` below must start somewhere deploy can enter (not /root)
 
 say "Packages"
-apk add --no-cache python3 py3-pip git doas sqlite openssh-client su-exec >/dev/null </dev/null
+apk add --no-cache python3 py3-pip git doas sqlite openssh-client su-exec logrotate >/dev/null </dev/null
 python3 -c 'import sys; assert sys.version_info >= (3, 12)' || die "need Python 3.12+ (tarfile data filter)"
 
 say "User deploy"
@@ -121,6 +121,9 @@ cat > /etc/logrotate.d/ha-deploy <<'EOF'
 	copytruncate
 }
 EOF
+# An unparsable config leaves both logs growing without bound, with no sign of it.
+logrotate -d /etc/logrotate.d/ha-deploy >/dev/null 2>&1 ||
+	die "/etc/logrotate.d/ha-deploy does not parse: run logrotate -d /etc/logrotate.d/ha-deploy to see why"
 cat > /etc/periodic/daily/ha-deploy-cleanup <<'EOF'
 #!/bin/sh
 # ha-deploy: drop per-job logs older than 90 days
@@ -155,4 +158,8 @@ if grep -q '^MQTT_PASSWORD=.' "$ETC/ha-deploy.env" && grep -q '^MQTT_HOST=.' "$E
 else
 	echo "    set MQTT_HOST and MQTT_PASSWORD in $ETC/ha-deploy.env, then: rc-service ha-deploy start"
 fi
+# The poll, the log rotation, and the daily cleanup all need busybox crond. The installer does not
+# enable it: that stays the owner's step (see README).
+pidof crond >/dev/null 2>&1 ||
+	echo "NOTE: crond is not running. The poll, log rotation, and daily cleanup need it: rc-update add crond default && rc-service crond start"
 say "Done. Version $("$PREFIX/venv/bin/python3" -I -c 'import hadeploy; print(hadeploy.VERSION)')"

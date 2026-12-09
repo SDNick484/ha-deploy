@@ -45,6 +45,9 @@ mkdir -p /etc/init.d /etc/logrotate.d /etc/periodic/15min /etc/periodic/hourly /
 
 step "install.sh"
 sh "$SRC/install.sh"
+apk info -e logrotate >/dev/null || fail "install.sh did not install logrotate"
+logrotate -d /etc/logrotate.d/ha-deploy >/dev/null 2>&1 || fail "logrotate -d /etc/logrotate.d/ha-deploy does not parse"
+ok "logrotate is installed and the ha-deploy config parses"
 
 step "Registry: one release-mode project"
 cat >/etc/ha-deploy/projects.conf <<'EOF'
