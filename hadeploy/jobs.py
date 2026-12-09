@@ -15,6 +15,7 @@ import datetime as dt
 import errno
 import fcntl
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -34,6 +35,8 @@ BUILD_LOCK_WAIT = 900      # seconds a job waits for another project's build
 HEALTH_WAIT = 45           # seconds to wait for the health URL after a restart
 CMD_TIMEOUT = 900
 DOAS = "/usr/bin/doas"
+
+log = logging.getLogger("ha-deploy")
 
 
 class StepFailed(Exception):
@@ -66,17 +69,46 @@ class StateStore:
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
 
     def load(self) -> dict:
+        """The saved state; {} when there is none or the file is damaged. A damaged file (empty,
+        cut short by a crash, or not a JSON object) is kept as state.json.damaged so the deployed
+        SHA can be recovered by hand, and a recipe-mode deploy then stops at "no deployed
+        baseline recorded", which is the safe outcome."""
         try:
             with open(self.path, encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
         except FileNotFoundError:
             return {}
+        except ValueError as e:             # JSONDecodeError and UnicodeDecodeError
+            return self._damaged(f"not valid JSON ({e})")
+        if not isinstance(data, dict):
+            return self._damaged(f"a JSON {type(data).__name__}, not an object")
+        return data
+
+    def _damaged(self, why: str) -> dict:
+        kept = self.path + ".damaged"
+        try:
+            os.replace(self.path, kept)
+            log.warning("state file %s is damaged: %s; kept as %s and starting empty",
+                        self.path, why, kept)
+        except OSError as e:
+            log.warning("state file %s is damaged: %s; could not keep a copy (%r); treating it as empty",
+                        self.path, why, e)
+        return {}
 
     def save(self, data: dict) -> None:
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, sort_keys=True)
-        os.replace(tmp, self.path)
+        tmp = f"{self.path}.{os.getpid()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, sort_keys=True)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            raise
 
     def update(self, **kw) -> dict:
         data = self.load()
