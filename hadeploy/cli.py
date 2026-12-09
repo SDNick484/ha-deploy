@@ -31,7 +31,9 @@
   ha-deploy poll [--dry-run]              one poll run (cron does this every 5 minutes): deploy the
                                           newest green commit of every adopted release-mode project,
                                           skipping held and known-bad ones, then publish failures and
-                                          problems over MQTT; --dry-run only reports
+                                          problems over MQTT; --dry-run only reports. It also records
+                                          whether ha-deploy itself is behind a green main (notify only:
+                                          the update entity and status/self.json; it never installs)
   ha-deploy pub <id> <action> [--age S] [--retain] [--raw JSON]
                                           publish a test command (to see what the listener rejects)
 """
@@ -343,21 +345,23 @@ def cmd_poll(projects, dry_run: bool) -> int:
     The events and any changed state go to the broker afterwards, after the outbox of events an
     earlier run could not deliver (even when this run has nothing new to say). The broker being away
     changes nothing about the run: undelivered events are queued and the heartbeat gets `mqtt`."""
-    from . import github, notify, poll
+    from . import github, notify, poll, selfupdate
     from .listener import load_env
     try:
         env = load_env(ENV_FILE)
     except OSError:
         env = {}                    # the token is optional; without MQTT settings nothing is published
     before = None if dry_run else notify.states(projects)
+    self_before = None if dry_run else selfupdate.state()
     events = poll.run_once(projects, env, remote_head=poll.git_remote_head,
                            deploy=poll.run_deploy, fetch=github.http_fetch, now=time.time,
-                           dry_run=dry_run)
+                           dry_run=dry_run, self_probe=selfupdate.Probe())
     for e in events:
         print(f"{e.kind} {e.project or '-'} {json.dumps(e.fields, sort_keys=True)}")
     if before is not None:
         notify.publish(env, events, projects=projects, heartbeat=True,
-                       republish=notify.changed_since(before, projects))
+                       republish=notify.changed_since(before, projects),
+                       self_state=selfupdate.state() != self_before)
     return 0
 
 

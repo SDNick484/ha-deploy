@@ -5,6 +5,8 @@
 #
 # Layout:
 #   /opt/ha-deploy/{lib,bin,venv}      code (root:root, read-only to deploy)
+#   /opt/ha-deploy/COMMIT              the commit this install came from: SHA, checkout path, owner/name
+#                                      (root 0644; none when the checkout is dirty or not on GitHub)
 #   /etc/ha-deploy/                    env (root:deploy 0640), projects.conf (root 0644), keys/
 #   /etc/doas.d/ha-deploy.conf         generated from projects.conf (root 0400)
 #   /var/lib/ha-deploy/                deploy's state, artifacts, locks (deploy 0750)
@@ -79,6 +81,8 @@ if [ -f "$OLD_DISC" ] && [ -f "$ETC/ha-deploy.env" ] && ! grep -q '^DEVICE_ID = 
 		echo "    kept DEVICE_ID from the installed release in $ETC/ha-deploy.env"
 	fi
 fi
+# What is installed is about to change, so a record of the old install must not outlive it.
+rm -f "$PREFIX/COMMIT" "$PREFIX/COMMIT.new"
 rm -rf "$PREFIX/lib.new"
 mkdir -p "$PREFIX/lib.new"
 cp -r "$HERE/hadeploy" "$PREFIX/lib.new/"
@@ -91,6 +95,32 @@ chown -R root:root "$PREFIX/lib" "$PREFIX/bin"
 chmod -R go-w "$PREFIX/lib"
 # compile as root so deploy never needs to write __pycache__ next to the code
 python3 -m compileall -q "$PREFIX/lib"
+
+say "Installed commit"
+# Home Assistant shows when main has a green commit that is not this one (notify only: nothing
+# installs ha-deploy but you, running this script). A checkout that is dirty, not a git repository,
+# or not from GitHub records nothing, and the feature then reports "unknown" instead of guessing.
+# Written here, as root, after the code is in place, so the deploy user can never put a commit in it.
+record_commit() {
+	gitc() { git -c "safe.directory=$HERE" -c core.fsmonitor=false -C "$HERE" "$@"; }
+	sha=$(gitc rev-parse --verify HEAD 2>/dev/null) || { echo "    not a git checkout: no commit recorded"; return 0; }
+	case $sha in *[!0-9a-f]*) sha= ;; esac
+	[ "${#sha}" = 40 ] || { echo "    no 40 character commit id: none recorded"; return 0; }
+	changes=$(gitc status --porcelain 2>/dev/null) || { echo "    cannot read the checkout's status: no commit recorded"; return 0; }
+	[ -z "$changes" ] || { echo "    checkout has local changes: no commit recorded"; return 0; }
+	url=$(gitc config --get remote.origin.url 2>/dev/null) || url=
+	case $url in
+		https://github.com/*|ssh://git@github.com/*|git@github.com:*) repo=${url#*github.com[:/]} ;;
+		*) echo "    origin is not a plain GitHub URL: no commit recorded"; return 0 ;;
+	esac
+	repo=${repo%/}; repo=${repo%.git}
+	printf '%s\n' "$repo" | grep -Eq '^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$' || { echo "    origin is not owner/name: no commit recorded"; return 0; }
+	printf '%s\n%s\n%s\n' "$sha" "$HERE" "$repo" > "$PREFIX/COMMIT.new"
+	chown root:root "$PREFIX/COMMIT.new"; chmod 0644 "$PREFIX/COMMIT.new"
+	mv "$PREFIX/COMMIT.new" "$PREFIX/COMMIT"
+	echo "    recorded $(printf '%.7s' "$sha") from $HERE"
+}
+record_commit
 
 say "Python venv (paho-mqtt $PAHO_VERSION)"
 [ -x "$PREFIX/venv/bin/python3" ] || python3 -m venv "$PREFIX/venv"

@@ -15,6 +15,8 @@ BACKUP_DIR = "/var/backups/ha-deploy"     # root-owned: pre-deploy DB snapshots
 DOAS_RULES = "/etc/doas.d/ha-deploy.conf"
 RC_SERVICE = "/sbin/rc-service"
 ROOT_HELPER = f"{PREFIX}/bin/ha-deploy-root"
+# Written by install.sh, as root: the commit this install came from (see hadeploy/selfupdate.py).
+COMMIT_FILE = f"{PREFIX}/COMMIT"
 DEPLOY_USER = "deploy"
 
 # Release mode (see hadeploy/rootrel.py).

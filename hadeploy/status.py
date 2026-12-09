@@ -21,6 +21,16 @@ in recipe mode without reading /etc/ha-deploy/projects.conf:
 
 It never carries health URLs, destinations, keys, or services.
 
+STATUS_DIR/self.json says whether ha-deploy itself is behind a green `main` (see
+hadeploy/selfupdate.py). It is notify only: nothing ever installs ha-deploy from it.
+
+    {"schema": 1, "installed": "<40 hex or null>", "latest_green": "<40 hex or null>",
+     "checked_at": "2026-12-03T10:00:00Z"}
+
+`installed` is the commit install.sh recorded (null when it recorded none), `latest_green` is the
+head of `main` when it is green and not what is installed (null otherwise: up to date, or not
+known), and `checked_at` is when the poll last looked.
+
 Every value is checked before it is written and an unknown field is a TypeError, so nothing
 else (a config value, a token, a health response) can reach the file by accident. Files are
 replaced atomically and are mode 0644: the directory is public on purpose.
@@ -174,6 +184,50 @@ def registry_summary(projects) -> dict:
     out = {"schema": SCHEMA, "projects": entries}
     _write_json(os.path.join(STATUS_DIR, "registry.json"), out)
     return out
+
+
+SELF_FIELDS = ("installed", "latest_green", "checked_at")
+
+
+def _self_defaults() -> dict:
+    return {"schema": SCHEMA, "installed": None, "latest_green": None, "checked_at": None}
+
+
+def _check_self(field: str, v) -> None:
+    if not (v is None or (_time(v) if field == "checked_at" else _sha(v))):
+        raise ValueError(f"self.json field {field} has an invalid value")
+
+
+def read_self() -> dict:
+    """STATUS_DIR/self.json with every field present; a missing or damaged file reads as all null."""
+    out = _self_defaults()
+    try:
+        with open(os.path.join(STATUS_DIR, "self.json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return out
+    if isinstance(data, dict):
+        for k in SELF_FIELDS:
+            try:
+                _check_self(k, data.get(k))
+            except ValueError:
+                continue
+            out[k] = data.get(k)
+    return out
+
+
+def write_self(**fields) -> dict:
+    """Replace STATUS_DIR/self.json with `fields` (the others null); `checked_at` defaults to now.
+    An unknown field is a TypeError and an invalid value a ValueError, before anything is written."""
+    for k, v in fields.items():
+        if k not in SELF_FIELDS:
+            raise TypeError(f"unknown self.json field {k!r}")
+        _check_self(k, v)
+    data = _self_defaults()
+    data["checked_at"] = utcnow()
+    data.update(fields)
+    _write_json(os.path.join(STATUS_DIR, "self.json"), data)
+    return data
 
 
 def deploying(p: Project, on: bool) -> None:

@@ -120,6 +120,10 @@ class Listener:
                 self.publish_hold(p)
             except Exception:  # noqa: BLE001  # one project's trouble must not hide the others
                 log.exception("could not publish state for %s", p.id)
+        try:                  # never empty after a restart; read from files, so it costs no network
+            self.client.publish(*notify.self_state_message(self.base)[:2], qos=1, retain=True)
+        except Exception:  # noqa: BLE001
+            log.exception("could not publish the self update state")
 
     def reject(self, r: Rejection, msg) -> None:
         log.warning("REJECTED topic=%s retain=%s reason=%s payload=%r",
