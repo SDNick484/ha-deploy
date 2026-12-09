@@ -46,11 +46,11 @@ DOAS = "/usr/bin/doas"
 log = logging.getLogger("ha-deploy")
 
 
-class StepFailed(Exception):
+class StepFailed(Exception):  # noqa: N818 - public name, used across modules and tests
     pass
 
 
-class Busy(Exception):
+class Busy(Exception):  # noqa: N818 - public name, used across modules and tests
     pass
 
 

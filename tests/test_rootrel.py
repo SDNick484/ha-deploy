@@ -709,12 +709,15 @@ def test_snapshot_refuses_a_data_directory_that_is_a_link(live, tmp_path):
 
 def test_restore_makes_the_directory_match_exactly(live):
     name = snap(live)
-    (live.data / "new.txt").write_text("x"); (live.data / "app.db").write_bytes(b"junk"); (live.data / "app.db-wal").write_text("w")
+    (live.data / "new.txt").write_text("x")
+    (live.data / "app.db").write_bytes(b"junk")
+    (live.data / "app.db-wal").write_text("w")
     (live.data / "sub" / "deeper" / "f").write_text("changed")
     (live.data / "newdir").mkdir()
     (live.data / "newdir" / "x").write_text("x")
     os.chmod(live.data / "notes.txt", 0o600)
-    live.request(snapshot=name); rootrel.restore("sample")
+    live.request(snapshot=name)
+    rootrel.restore("sample")
     assert not (live.data / "new.txt").exists() and not (live.data / "app.db-wal").exists()
     assert rows(live.data / "app.db") == ORIGINAL_ROWS
     assert (live.data / "sub" / "deeper" / "f").read_text() == "deep"

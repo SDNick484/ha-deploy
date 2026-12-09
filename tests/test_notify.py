@@ -567,7 +567,7 @@ def test_only_what_is_delivered_leaves_the_outbox(world, monkeypatch):
 
     class Picky(Recorder):
         def publish(self, topic, payload, qos=0, retain=False):
-            info = super().publish(topic, payload, qos, retain)
+            super().publish(topic, payload, qos, retain)
             ok = json.loads(payload).get("reason") != "b" if topic.endswith("/event") else True
             return types.SimpleNamespace(wait_for_publish=lambda timeout=None: None, is_published=lambda: ok)
 

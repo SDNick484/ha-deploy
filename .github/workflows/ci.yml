@@ -17,11 +17,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12", "3.13"]
+        python-version: ["3.12", "3.13", "3.14"]
     steps:
       - name: Install git and mosquitto (the end-to-end tests skip without mosquitto)
         run: apk add --no-cache git mosquitto
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install test dependencies
         run: pip install --root-user-action=ignore pytest paho-mqtt==2.1.0
       - name: Run the tests
@@ -29,11 +29,26 @@ jobs:
       - name: Check the installer parses
         run: sh -n install.sh
 
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Lint the Python (rules and line length are in pyproject.toml)
+        run: pipx run ruff==0.17.6 check .
+      - name: Lint the shell
+        # shellcheck is preinstalled on the runner. The init script is run by openrc-run, which
+        # sets name, command, and the other variables the script assigns, so shellcheck cannot
+        # see them used: SC2034 (unused variable) is excluded for it alone.
+        run: |
+          shellcheck install.sh tests/container/run.sh tests/container/rc-service bin/ha-deploy
+          shellcheck -s sh --exclude=SC2034 openrc/ha-deploy.initd
+
   container:
     name: container
     # Runs on the runner itself, not in a `container:`, because it starts its own container.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Drive adopt, deploy, and a rolled-back deploy in Alpine
         run: docker run --rm -v "$PWD":/src:ro alpine:3.24 sh /src/tests/container/run.sh

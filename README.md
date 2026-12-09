@@ -413,6 +413,15 @@ ha-deploy pub <id> <action> [--age S] [--retain] [--raw JSON]   # test publishes
 `python3 -m pytest tests` — unit tests plus an end-to-end test against a real mosquitto
 (skipped if not installed) that drives deploy, the guard, rollback and rejections.
 
+The CI check `lint` runs `ruff check .` (settings in `pyproject.toml`, which configures the linter
+only) and shellcheck on the shell scripts:
+
+```sh
+ruff check .
+shellcheck install.sh tests/container/run.sh tests/container/rc-service bin/ha-deploy
+shellcheck -s sh --exclude=SC2034 openrc/ha-deploy.initd   # openrc-run sets the variables it assigns
+```
+
 `docker run --rm -v "$PWD":/src:ro alpine:3.24 sh /src/tests/container/run.sh` is the release-mode
 rehearsal (the CI check `container`): it runs `install.sh` in a throwaway Alpine container, adopts
 a sample app, deploys a good commit, then deploys one that exits at start and checks that it was

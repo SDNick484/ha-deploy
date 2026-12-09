@@ -353,7 +353,7 @@ def test_the_publisher_survives_a_broker_that_is_not_there(world):
 def test_listener_hold_round_trip(world, monkeypatch):
     """The Home Assistant switch against a real broker: ON holds (by "ha"), OFF releases, a retained
     command is dropped, repeating a command changes nothing, and the CLI path republishes the state."""
-    from hadeploy import holds, jobs, notify, registry, status
+    from hadeploy import holds, notify, registry, status
     w = world
     monkeypatch.setattr(status, "STATUS_DIR", str(w.root / "status"))
     p = registry.parse_line('rel name="Rel" mode=release repo=example/app src=/srv/apps/rel dest=/opt/rel '
