@@ -15,6 +15,7 @@ import socket
 import sqlite3
 import stat
 import subprocess
+import sys
 import tarfile
 import time
 import types
@@ -1041,3 +1042,150 @@ def test_a_command_over_its_time_limit_is_an_error(live, monkeypatch, cmd, verb)
     live.request(snapshot=name)
     with pytest.raises(rootrel.RelError, match="timed out"):
         getattr(rootrel, verb)("sample")
+
+
+# ---------------------------------------------------------------- free space and priority
+
+def _fake_free(monkeypatch, free_by_path, default=1 << 50):
+    """os.statvfs reports `free` bytes for any path under a key of free_by_path (longest key wins)."""
+    asked = []
+
+    def statvfs(path):
+        asked.append(str(path))
+        best = max((k for k in free_by_path if str(path).startswith(str(k))), key=lambda k: len(str(k)), default=None)
+        free = free_by_path[best] if best is not None else default
+        return types.SimpleNamespace(f_bavail=free, f_frsize=1)
+
+    monkeypatch.setattr(os, "statvfs", statvfs)
+    return asked
+
+
+def _scratch_untouched(world):
+    return not (world.build_dir / "sample").exists() and not list((world.dest / "releases").glob("*.new"))
+
+
+def test_build_is_refused_when_the_releases_filesystem_is_low(world, monkeypatch):
+    low = rootrel.MIN_FREE_BUILD - 1
+    _fake_free(monkeypatch, {str(world.root): low})
+    with pytest.raises(rootrel.RelError) as e:
+        rootrel.build("sample")
+    msg = str(e.value)
+    assert str(world.dest / "releases") in msg and str(low) in msg and str(rootrel.MIN_FREE_BUILD) in msg
+    assert "ha-deploy run sample deploy" in msg
+    assert _scratch_untouched(world) and not world.release.exists()
+    assert not [a for a, _ in world.runs if a[:2] == [SU_EXEC, "deploy-build"]]
+
+
+def test_build_is_refused_when_the_scratch_filesystem_is_low(world, monkeypatch):
+    _fake_free(monkeypatch, {str(world.build_dir): rootrel.MIN_FREE_BUILD - 1})
+    with pytest.raises(rootrel.RelError, match=str(world.build_dir)):
+        rootrel.build("sample")
+    assert _scratch_untouched(world) and not world.release.exists()
+    assert not (world.build_dir / "sample").exists()
+    assert not [a for a, _ in world.runs if a[:2] == [SU_EXEC, "deploy-build"]]
+
+
+def test_build_proceeds_at_the_threshold(world, monkeypatch):
+    asked = _fake_free(monkeypatch, {str(world.root): rootrel.MIN_FREE_BUILD,
+                                     str(world.build_dir): rootrel.MIN_FREE_BUILD})
+    rootrel.build("sample")
+    assert (world.release / "COMMIT").is_file()
+    assert any(a.startswith(str(world.dest / "releases")) for a in asked)
+    assert any(a.startswith(str(world.build_dir)) for a in asked)
+
+
+def test_build_of_an_existing_release_needs_no_space(world, monkeypatch, capsys):
+    rootrel.build("sample")
+    capsys.readouterr()
+    _fake_free(monkeypatch, {"/": 0}, default=0)
+    assert rootrel.build("sample") == 0
+    assert capsys.readouterr().out.strip() == "exists"
+
+
+def test_build_child_runs_at_lowered_priority_and_the_helper_does_not(world):
+    before = os.nice(0)
+    rootrel.build("sample")
+    [(argv, kw)] = [(a, k) for a, k in world.runs if a[:2] == [SU_EXEC, "deploy-build"]]
+    assert callable(kw["preexec_fn"])
+    assert os.nice(0) == before
+    rootrel.apply_system("sample")
+    others = [k for a, k in world.runs if a[:2] != [SU_EXEC, "deploy-build"]]
+    assert others and all("preexec_fn" not in k for k in others)
+
+
+def test_the_priority_step_lowers_nice_and_sets_the_idle_io_class():
+    probe = ("import ctypes, os, platform, sys\n"
+             "nr = {'x86_64': 252, 'aarch64': 31}.get(platform.machine())\n"      # ioprio_get
+             "got = ctypes.CDLL(None, use_errno=True).syscall(nr, 1, 0) if nr else -1\n"
+             "print(os.nice(0), got >> 13 if got >= 0 else 'unknown')\n")
+    r = rootrel._run([sys.executable, "-I", "-c", probe], capture_output=True, text=True, timeout=30,
+                     start_new_session=True, preexec_fn=rootrel._lowered_priority())
+    assert r.returncode == 0, r.stderr
+    nice, io_class = r.stdout.split()
+    assert int(nice) >= rootrel.BUILD_NICE
+    assert io_class in (str(rootrel.IOPRIO_CLASS_IDLE), "unknown")
+
+
+def test_the_priority_step_survives_a_host_without_ioprio_set(monkeypatch):
+    monkeypatch.setattr(rootrel.platform, "machine", lambda: "no-such-machine")
+    r = rootrel._run([sys.executable, "-I", "-c", "import os; print(os.nice(0))"], capture_output=True,
+                     text=True, timeout=30, start_new_session=True, preexec_fn=rootrel._lowered_priority())
+    assert r.returncode == 0 and int(r.stdout) >= rootrel.BUILD_NICE
+
+
+def test_migrate_and_the_sqlite_backup_keep_normal_priority(live):
+    snap(live)
+    rootrel.migrate("sample")
+    assert live.runs and all("preexec_fn" not in k for a, k in live.runs if a[:2] != [SU_EXEC, "deploy-build"])
+
+
+def _snapshot_names(world):
+    base = world.backups / "sample"
+    return sorted(n for n in os.listdir(base) if rootrel.SNAP_RE.match(n)) if base.exists() else []
+
+
+def test_first_snapshot_needs_the_fixed_floor(live, monkeypatch):
+    live.backups.mkdir(mode=0o700)                         # BACKUP_DIR exists; the project's directory does not
+    _fake_free(monkeypatch, {str(live.backups): rootrel.MIN_FREE_SNAPSHOT - 1})
+    with pytest.raises(rootrel.RelError, match="not enough free space"):
+        rootrel.snapshot("sample")
+    assert not (live.backups / "sample").exists()          # not even the project's directory
+    _fake_free(monkeypatch, {str(live.backups): rootrel.MIN_FREE_SNAPSHOT})
+    assert snap(live)
+
+
+def test_snapshot_needs_the_size_of_the_newest_one_plus_the_margin(live, monkeypatch):
+    first = snap(live)
+    (live.data / "big").write_bytes(b"x" * 3_000_000)
+    second = snap(live)
+    size = sum(f.stat().st_size for f in (live.backups / "sample" / second).rglob("*") if f.is_file())
+    assert size > 3_000_000
+    need = size + rootrel.SNAPSHOT_MARGIN
+    asked = _fake_free(monkeypatch, {str(live.backups): need - 1})
+    with pytest.raises(rootrel.RelError) as e:
+        rootrel.snapshot("sample")
+    assert str(live.backups / "sample") in str(e.value) and str(need) in str(e.value)
+    assert "ha-deploy run sample deploy" in str(e.value)
+    assert _snapshot_names(live) == [first, second]
+    assert not list((live.backups / "sample").glob("*.partial"))
+    _fake_free(monkeypatch, {str(live.backups): need})
+    assert snap(live) not in (first, second)
+    assert asked
+
+
+def test_snapshot_sizing_does_not_follow_links(live, tmp_path, monkeypatch):
+    first = snap(live)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "huge").write_bytes(b"y" * 2_000_000)
+    newest = live.backups / "sample" / first
+    os.symlink(outside, newest / "0" / "dirlink")
+    os.symlink(outside / "huge", newest / "0" / "filelink")
+    plain = rootrel._tree_size(str(newest))
+    assert rootrel._tree_size(str(newest)) < 1_000_000 and plain > 0
+    # a snapshot directory that is itself a link counts for nothing
+    os.symlink(outside, live.backups / "sample" / "99999999-999999-aaaaaaa")
+    assert rootrel._tree_size(str(live.backups / "sample" / "99999999-999999-aaaaaaa")) == 0
+    # sized from the newest (a link): the margin alone is needed
+    _fake_free(monkeypatch, {str(live.backups): rootrel.SNAPSHOT_MARGIN})
+    assert snap(live)
