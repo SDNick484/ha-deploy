@@ -1,9 +1,12 @@
 """Actions: status / pull / build / restart / deploy / rollback.
 
-Runs as the unprivileged `deploy` user. The only privileged steps go through
-doas, to exactly two commands per project (see rootctl.doas_rules):
+Runs as the unprivileged `deploy` user. The privileged steps go through doas
+(see rootctl.doas_rules). Recipe mode permits promote for the project, plus
+restart and status for each of its services:
     doas -n /opt/ha-deploy/bin/ha-deploy-root promote <id>
     doas -n /sbin/rc-service <service> restart
+Release mode permits six root verbs per project instead: build, apply-system,
+snapshot, restore, activate and migrate, each run as `ha-deploy-root <verb> <id>`.
 """
 from __future__ import annotations
 
@@ -501,7 +504,7 @@ def probe(url: str, timeout: float = 5) -> int | None:
 
 
 def healthy(url: str, code: int) -> bool:
-    """Same rule as /etc/periodic/15min/app-health: /healthz must be 200;
+    """Health rule for the post-deploy health check: /healthz must return 200;
     any other URL counts as up on 200/401/403 (a login wall still means running)."""
     if url.rstrip("/").endswith("/healthz"):
         return code == 200

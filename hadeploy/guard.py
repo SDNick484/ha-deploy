@@ -12,7 +12,7 @@ import json
 import os
 import tomllib
 
-# Directory prefixes that hold installer / ops material in Nick's repos.
+# Directory prefixes that hold installer / ops material in the repos it deploys.
 GUARD_DIRS = ("installer/", "deploy/", "install/", "ops/")
 
 # What counts as "shippable" at the top level of a copy/node repo: application code
