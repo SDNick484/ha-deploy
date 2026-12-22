@@ -15,7 +15,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Callable
+from typing import Callable, Iterable
 
 API = "https://api.github.com"
 HOLD_LABEL = "hold-deploy"
@@ -81,7 +81,7 @@ def _failure(status: int) -> str:
 
 
 def ci_state(repo: str, sha: str, required: tuple[str, ...], token: str | None,
-             fetch: Fetch = http_fetch) -> tuple[str, str]:
+             fetch: Fetch = http_fetch, same_code: Iterable[str] = ()) -> tuple[str, str]:
     """("green" | "pending" | "failed" | "missing" | "unknown", one-line detail).
 
     green:   every check run on the commit (the newest per name) completed with success, neutral,
@@ -90,36 +90,37 @@ def ci_state(repo: str, sha: str, required: tuple[str, ...], token: str | None,
     pending: some check run has not completed
     missing: no check runs at all, or a required name is absent
     unknown: GitHub did not give a usable answer
-    """
-    if _bad_args(repo, sha):
-        return "unknown", "not a valid repository or commit"
-    runs: list[dict] = []
-    for page in range(1, MAX_PAGES + 1):
-        url = f"{API}/repos/{repo}/commits/{sha}/check-runs?per_page={PER_PAGE}"
-        status, body = fetch(url + (f"&page={page}" if page > 1 else ""), token)
-        if status != 200:
-            return "unknown", _failure(status)
-        got = body.get("check_runs") if isinstance(body, dict) else None
-        if not isinstance(got, list) or not all(isinstance(r, dict) and isinstance(r.get("name"), str)
-                                                for r in got):
-            return "unknown", "GitHub's answer had no usable check_runs"
-        runs += got
-        total = body.get("total_count")
-        if len(got) < PER_PAGE or (type(total) is int and len(runs) >= total):
-            break
-    else:
-        return "unknown", f"more than {MAX_PAGES * PER_PAGE} check runs"
 
-    newest: dict[str, tuple[tuple, dict]] = {}
-    for i, r in enumerate(runs):
-        key = (r["id"] if type(r.get("id")) is int else 0, i)
-        if r["name"] not in newest or key >= newest[r["name"]][0]:
-            newest[r["name"]] = (key, r)
-    latest = {name: r for name, (_k, r) in newest.items()}
+    `same_code` names later commits with the same code, in the order to ask about them. A commit that
+    is failed, pending, or missing is green after all when one of them is green and passed, with
+    success, every check this one lacks. That is what a re-run would show: CI often cancels the run of
+    a commit when the next one is pushed, and a run cancelled while it waits leaves no check runs."""
+    latest, problem = _latest_runs(repo, sha, token, fetch)
+    if latest is None:
+        return "unknown", problem
+    state, detail = _judge(latest, required)
+    if state == "green":
+        return state, detail
+    lacking = ({n for n, r in latest.items() if not _passed(r)} | set(required) - set(latest))
+    for later in same_code if lacking else ():        # with nothing to look for, any check would do
+        other, _problem = _latest_runs(repo, later, token, fetch)
+        if other is None:
+            break
+        if _judge(other, required)[0] == "green" and all(
+                n in other and other[n].get("conclusion") == "success" for n in lacking):
+            return "green", f"{', '.join(sorted(lacking))} passed on {later[:7]}, which has the same code"
+    return state, detail
+
+
+def _passed(run: dict) -> bool:
+    return run.get("status") == "completed" and run.get("conclusion") in GREEN
+
+
+def _judge(latest: dict[str, dict], required: tuple[str, ...]) -> tuple[str, str]:
+    """ci_state of one commit from its newest check run per name."""
     if not latest:
         return "missing", "no check runs on the commit"
-    failed = sorted(n for n, r in latest.items() if r.get("status") == "completed"
-                    and r.get("conclusion") not in GREEN)
+    failed = sorted(n for n, r in latest.items() if r.get("status") == "completed" and not _passed(r))
     if failed:
         return "failed", f"failed: {', '.join(failed)}"
     waiting = sorted(n for n, r in latest.items() if r.get("status") != "completed")
@@ -128,6 +129,36 @@ def ci_state(repo: str, sha: str, required: tuple[str, ...], token: str | None,
     if absent := [n for n in required if n not in latest]:
         return "missing", f"required check not run: {', '.join(absent)}"
     return "green", f"{len(latest)} checks passed"
+
+
+def _latest_runs(repo: str, sha: str, token: str | None,
+                 fetch: Fetch) -> tuple[dict[str, dict] | None, str]:
+    """(the newest check run per name on the commit, ""), or (None, why GitHub's answer is no use)."""
+    if _bad_args(repo, sha):
+        return None, "not a valid repository or commit"
+    runs: list[dict] = []
+    for page in range(1, MAX_PAGES + 1):
+        url = f"{API}/repos/{repo}/commits/{sha}/check-runs?per_page={PER_PAGE}"
+        status, body = fetch(url + (f"&page={page}" if page > 1 else ""), token)
+        if status != 200:
+            return None, _failure(status)
+        got = body.get("check_runs") if isinstance(body, dict) else None
+        if not isinstance(got, list) or not all(isinstance(r, dict) and isinstance(r.get("name"), str)
+                                                for r in got):
+            return None, "GitHub's answer had no usable check_runs"
+        runs += got
+        total = body.get("total_count")
+        if len(got) < PER_PAGE or (type(total) is int and len(runs) >= total):
+            break
+    else:
+        return None, f"more than {MAX_PAGES * PER_PAGE} check runs"
+
+    newest: dict[str, tuple[tuple, dict]] = {}
+    for i, r in enumerate(runs):
+        key = (r["id"] if type(r.get("id")) is int else 0, i)
+        if r["name"] not in newest or key >= newest[r["name"]][0]:
+            newest[r["name"]] = (key, r)
+    return {name: r for name, (_k, r) in newest.items()}, ""
 
 
 def hold_label_pr(repo: str, sha: str, token: str | None,

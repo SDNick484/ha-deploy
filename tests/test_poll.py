@@ -59,7 +59,8 @@ class GitHub:
 
 
 CI = {"green": [("test", "completed", "success")], "pending": [("test", "in_progress", None)],
-      "failed": [("test", "completed", "failure")], "missing": []}
+      "failed": [("test", "completed", "failure")], "missing": [],
+      "cancelled": [("test", "completed", "cancelled")], "other": [("docs", "completed", "success")]}
 
 
 class Checkout:
@@ -928,14 +929,14 @@ def test_a_new_data_commit_does_not_restart_the_clock_of_a_pending_candidate(wor
     assert app.run() == [] and world.status()["target"] == a
     seen = world.pstate()["target_seen"]
     world.advance(HOUR)
-    app.data()
+    d1 = app.data()
     assert app.run() == [] and world.pstate()["target_seen"] == seen
     world.advance(HOUR + 1)
-    app.data()
+    d2 = app.data()
     assert kinds(app.run()) == [("stuck", "sample", "ci_pending")]
     s = world.status()
     assert s["target"] == a and s["waiting"] == {"reason": "ci_pending", "since": seen["at"]}
-    assert app.asked() == [a] and world.deploys == []
+    assert app.asked() == [a, d1, d2] and world.deploys == []
     world.ci(a, "green")
     assert [e.kind for e in app.run()] == ["deployed"] and world.deploys == [("sample", a)]
 
@@ -945,9 +946,78 @@ def test_a_failed_candidate_below_data_is_ci_failed(world, app):
     a = app.code("A")
     world.ci(good, "green")
     world.ci(a, "failed")
-    app.data()
-    assert app.run() == [] and world.deploys == [] and app.asked() == [a]
+    d = app.data()
+    assert app.run() == [] and world.deploys == [] and app.asked() == [a, d]
     assert world.status()["target"] == a and world.status()["waiting"]["reason"] == "ci_failed"
+
+
+def test_a_candidate_whose_ci_was_cancelled_is_deployed_when_a_later_data_commit_passed(world, app):
+    """A second merge cancels the CI run of the first one. The second changes only ignored paths, so
+    its run tested the same code."""
+    a = app.code("A")
+    world.ci(a, "cancelled")
+    d = app.data()
+    world.ci(d, "pending")
+    assert app.run() == [] and world.status()["waiting"]["reason"] == "ci_failed"
+    world.ci(d, "green")
+    assert [(e.kind, e.fields["sha"]) for e in app.run()] == [("deployed", a)]
+    assert world.deploys == [("sample", a)] and world.status()["waiting"] is None
+
+
+def test_a_later_data_commit_without_the_candidates_checks_does_not_release_it(world, app):
+    a = app.code("A")
+    world.ci(a, "failed")
+    world.ci(app.data(), "other")
+    assert app.run() == [] and world.deploys == []
+    assert world.status()["waiting"]["reason"] == "ci_failed"
+
+
+def test_an_older_code_commit_that_passed_says_nothing_about_the_candidate(world, app):
+    world.ci(app.code("good"), "green")
+    world.ci(app.data(), "green")
+    a = app.code("A")
+    world.ci(a, "cancelled")
+    d = app.data()
+    assert app.run() == [] and world.deploys == [] and app.asked() == [a, d]
+
+
+def test_only_the_newest_later_commits_are_asked_about(world, app, monkeypatch):
+    monkeypatch.setattr(poll, "SAME_CODE_LIMIT", 2)
+    a = app.code("A")
+    world.ci(a, "cancelled")
+    world.ci(app.data(), "green")
+    d2, d3 = app.data(), app.data()
+    assert app.run() == [] and app.asked() == [a, d3, d2]
+
+
+def test_a_history_that_cannot_be_read_leaves_the_candidate_to_its_own_ci(world, app, monkeypatch):
+    a = app.code("A")
+    world.ci(a, "cancelled")
+    d = app.data()
+    app.run()                                                    # the candidate is remembered now
+    world.ci(d, "green")
+
+    def broken(*_a):
+        raise jobs.StepFailed("git rev-list failed")
+
+    monkeypatch.setattr(app.co, "commits", broken, raising=False)
+    assert app.run() == [] and world.deploys == [] and world.status()["waiting"]["reason"] == "ci_failed"
+
+
+def test_a_held_project_with_a_cancelled_candidate_stays_held(world, app):
+    holds.set(world.p, "vendor outage", "cli")
+    a = app.code("A")
+    world.ci(a, "cancelled")
+    world.ci(app.data(), "green")
+    assert [(e.kind, e.fields["sha"]) for e in app.run()] == [("held", a)] and world.deploys == []
+
+
+def test_the_hold_label_still_counts_when_a_later_commit_passed_the_checks(world, app):
+    a = app.code("A")
+    world.ci(a, "cancelled")
+    world.gh.pulls[a] = [{"number": 7, "labels": [{"name": "hold-deploy"}]}]
+    world.ci(app.data(), "green")
+    assert [(e.kind, e.fields["pr"]) for e in app.run()] == [("held", 7)] and world.deploys == []
 
 
 def test_a_bad_candidate_below_data_is_not_retried_and_nothing_older_is_tried(world, app):
@@ -1178,7 +1248,7 @@ def test_a_remembered_candidate_is_only_good_for_the_same_head_and_release(world
         jobs.StateStore(world.p).update(candidate=memo, ignored_head=None)
         world.gh.calls.clear()
         app.run()
-        assert app.asked() == [b]
+        assert app.asked() == [b, head]                          # never `a`, the remembered one
 
 
 def test_dry_run_names_the_candidate_when_it_is_not_the_head(world, app):

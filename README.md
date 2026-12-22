@@ -264,6 +264,15 @@ Only the newest candidate is considered: two merges during one deploy cost one d
 green only when every check run on it (the newest per name) has completed with `success`,
 `neutral`, or `skipped`, and every name in the project's `checks=` is among them.
 
+A candidate that is not green itself also counts as green when a commit after it tested the same code.
+Many workflows cancel a run when the next commit is pushed, so a code change followed at once by a
+change to the docs may never get a finished run of its own. The commits after the candidate change
+only `ignore_paths`, so the poll asks about the newest 5 of them (up to 5 more GitHub calls per run,
+only while the candidate is not green). One of them has to be green itself, and to have passed, with
+`success`, every check that failed, was cancelled, has not finished, or is absent although `checks=`
+names it. The candidate is still what is deployed. A candidate with no check runs at all needs a
+`checks=` in the registry for this: without it, nothing says which checks matter.
+
 A run holds the global build lock without waiting, so a run that starts while another (or a
 button deploy) is going exits quietly. The lock file carries the pid and start time of a poll
 run; a later run that finds it held for more than 30 minutes sends a `stuck` event. A completed
