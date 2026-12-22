@@ -115,6 +115,12 @@ def components(p: Project, base: str, device_id: str = DEVICE_ID) -> dict[str, d
                    "and value_json.remote_sha != value_json.deployed_sha) else 'OFF' }}",
     }
     if p.mode == "release":
+        # `current` means the poll looked at the newer commits and found only ignore_paths in them, so
+        # there is no update until it records a target again
+        out[f"{p.oid}_update"]["val_tpl"] = (
+            "{{ 'ON' if (value_json.remote_sha and value_json.deployed_sha "
+            "and value_json.remote_sha != value_json.deployed_sha "
+            "and (value_json.target or value_json.result != 'current')) else 'OFF' }}")
         out[f"{p.oid}_hold"] = {
             "p": "switch", "name": f"{p.name} hold", "icon": "mdi:pause-octagon-outline",
             "unique_id": f"{device_id}_{p.oid}_hold",

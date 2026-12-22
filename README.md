@@ -80,7 +80,9 @@ action, malformed JSON.
 
 `button.deploy_<oid>_{status,pull,build,restart,deploy,rollback}`,
 `sensor.deploy_<oid>_status` (attributes = state JSON), `sensor.deploy_<oid>_commit`,
-`sensor.deploy_<oid>_last_run`, `binary_sensor.deploy_<oid>_update`.
+`sensor.deploy_<oid>_last_run`, `binary_sensor.deploy_<oid>_update` (on while `origin/<branch>` is
+not what is deployed; for a release-mode project it is off when the poll found that only
+`ignore_paths` changed).
 
 One more entity belongs to the device, not to a project: `update.deploy_self`, which shows when
 ha-deploy itself is behind a green `main` (see [Knowing when ha-deploy is behind](#knowing-when-ha-deploy-is-behind)).
