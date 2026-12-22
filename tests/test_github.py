@@ -59,6 +59,77 @@ def test_ci_state(runs, required, state):
     assert github.ci_state(REPO, SHA, required, None, api)[0] == state
 
 
+# ---------------------------------------------------------------- a later commit with the same code
+
+LATER, LATEST = "b" * 40, "c" * 40
+OK, NO, CANCELLED, SKIPPED = (("completed", c) for c in ("success", "failure", "cancelled", "skipped"))
+RUNNING = ("in_progress", None)
+
+
+def commits(answers, calls=None):
+    """A fake fetch: check runs per commit as {sha: {name: (status, conclusion)}}, or an HTTP status."""
+    def fetch(url, token):
+        sha = url.split("/commits/")[1][:40]
+        if calls is not None:
+            calls.append(sha)
+        got = answers.get(sha, {})
+        if isinstance(got, int):
+            return got, None
+        runs = [run(name, *result) for name, result in got.items()]
+        return 200, {"total_count": len(runs), "check_runs": runs}
+    return fetch
+
+
+@pytest.mark.parametrize("own, later, required, state", [
+    ({"test": CANCELLED}, {"test": OK}, (), "green"),
+    ({"test": CANCELLED, "lint": OK}, {"test": OK, "lint": OK}, ("test",), "green"),
+    ({"test": NO}, {"test": OK}, (), "green"),                              # the same as a re-run that passed
+    ({"test": RUNNING}, {"test": OK}, (), "green"),
+    ({}, {"test": OK}, ("test",), "green"),                                 # cancelled while still waiting: no check runs
+    ({"lint": OK}, {"test": OK}, ("test",), "green"),
+    ({"test": CANCELLED}, {"test": CANCELLED}, (), "failed"),
+    ({"test": CANCELLED}, {"test": RUNNING}, (), "failed"),
+    ({"test": CANCELLED}, {}, (), "failed"),
+    ({"test": CANCELLED}, {"docs": OK}, (), "failed"),                      # green, but `test` never ran on it
+    ({"test": CANCELLED}, {"test": SKIPPED, "docs": OK}, (), "failed"),     # skipped is not passed
+    ({"test": CANCELLED}, {"test": OK, "docs": NO}, (), "failed"),          # not green itself
+    ({"test": CANCELLED}, {"test": OK}, ("test", "release"), "failed"),     # a required check is absent
+    ({"release": OK, "test": NO}, {"release": OK}, ("release",), "failed"),
+    ({}, {"release": SKIPPED}, ("release",), "missing"),
+    ({}, {"docs": OK}, (), "missing"),                                      # nothing says which checks matter
+])
+def test_a_later_commit_with_the_same_code_can_pass_the_checks_a_commit_lacks(own, later, required, state):
+    got = github.ci_state(REPO, SHA, required, None, commits({SHA: own, LATER: later}), same_code=[LATER])
+    assert got[0] == state
+    assert (LATER[:7] in got[1]) == (state == "green")
+
+
+def test_a_green_commit_asks_about_no_other():
+    calls = []
+    fetch = commits({SHA: {"test": OK}, LATER: {"test": NO}}, calls)
+    assert github.ci_state(REPO, SHA, (), None, fetch, same_code=[LATER])[0] == "green" and calls == [SHA]
+
+
+def test_later_commits_are_asked_in_order_until_one_will_do():
+    calls = []
+    answers = {SHA: {"test": CANCELLED}, LATEST: {}, LATER: {"test": OK}, "d" * 40: {"test": OK}}
+    got = github.ci_state(REPO, SHA, (), None, commits(answers, calls), same_code=[LATEST, LATER, "d" * 40])
+    assert got[0] == "green" and calls == [SHA, LATEST, LATER]
+
+
+def test_without_an_answer_about_a_later_commit_the_commits_own_state_stands():
+    calls = []
+    fetch = commits({SHA: {"test": CANCELLED}, LATEST: 403, LATER: {"test": OK}}, calls)
+    assert github.ci_state(REPO, SHA, (), None, fetch, same_code=[LATEST, LATER]) == ("failed", "failed: test")
+    assert calls == [SHA, LATEST]                                # and GitHub is not asked again
+
+
+def test_an_unknown_commit_is_not_judged_by_a_later_one():
+    calls = []
+    fetch = commits({SHA: 500, LATER: {"test": OK}}, calls)
+    assert github.ci_state(REPO, SHA, (), None, fetch, same_code=[LATER])[0] == "unknown" and calls == [SHA]
+
+
 def test_ci_state_names_the_commit_in_its_url_and_asks_for_100():
     api = Api([run("test", "completed", "success")])
     github.ci_state(REPO, SHA, (), None, api)

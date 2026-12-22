@@ -158,7 +158,9 @@ No `deployed` event, no `stuck` event, and a new commit is not going out. A heal
    - not adopted yet: `running` is `null`. Follow the sections above.
    - head, or the candidate below it, on the `bad` list: see the section above.
    - CI pending, failed, or missing, or GitHub not answering: `waiting` in the state file says
-     which.
+     which. A run that GitHub cancelled because of a newer push counts as failed, or as missing when it
+     had not started. It clears by itself when a later commit that changes only `ignore_paths` passes
+     the same checks; otherwise re-run the cancelled run on GitHub.
 5. Is the poll paused on purpose? The line in `/etc/crontabs/deploy` may be commented out
    (README, "continuous deploys").
 

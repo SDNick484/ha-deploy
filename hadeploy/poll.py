@@ -24,6 +24,10 @@ whenever the history does not give a clear answer (see _Run.candidate): the head
 its own CI, and nothing is guessed. Finding it takes a fetch, so it is done once per head and
 remembered in the project's private state.json (`candidate`, beside `ignored_head`).
 
+A candidate whose own CI is not green is green all the same when a commit after it passed what it
+lacks: only ignored paths changed in between, so the same code was tested (github.ci_state). Without
+that, a second merge that cancels the CI run of the first would keep it from being deployed.
+
 Only the newest candidate is ever considered, so two merges during one deploy cost one deploy. The
 whole run holds the global build lock without waiting: a second run, or a run while a button
 deploy is going, exits quietly. The lock file records the pid and start time of the run, so a
@@ -61,6 +65,7 @@ PENDING_REPORT_AFTER = 2 * 3600      # CI still pending: report after 2 hours
 UNREACHABLE_AFTER = 3600             # GitHub (or the remote) unusable: alarm after 1 hour
 LOCK_STALE_AFTER = 30 * 60           # another run holding the lock this long: say so
 WALK_LIMIT = 1000                    # commits looked at to find the candidate; past it, use the head
+SAME_CODE_LIMIT = 5                  # commits after the candidate asked about when its own CI is not green
 STUCK_EVERY = 24 * 3600              # a stuck reason repeats at most this often
 HOLD_REMIND_AFTER = 3 * 24 * 3600    # a hold while behind: remind after 3 days
 SHA_RE = release.SHA_RE
@@ -423,7 +428,7 @@ class _Run:
                 self.idle(p, st)
                 log.info("%s: candidate %s is marked bad; not retried", p.id, sha[:7])
                 return
-        self.consider(p, st, hold, sha, d)
+        self.consider(p, st, hold, sha, d, head)
 
     # -- the candidate
     def candidate(self, p: Project, st: dict, hold: dict | None, head: str) -> str | None:
@@ -525,14 +530,26 @@ class _Run:
             status.write(p, target=sha)
         return seen["at"]
 
-    def consider(self, p: Project, st: dict, hold: dict | None, sha: str, d: str) -> None:
+    def same_code(self, p: Project, sha: str, head: str) -> list[str]:
+        """The newest commits after the candidate `sha`, up to the head. Only ignored paths changed in
+        them (see walk), so their CI tested the candidate's code."""
+        if sha == head:
+            return []
+        try:
+            return self.checkout.commits(p, sha, head, SAME_CODE_LIMIT)
+        except Exception as e:  # noqa: BLE001 - then the candidate's own CI decides
+            log.info("%s: cannot list the commits after %s (%s)", p.id, sha[:7], type(e).__name__)
+            return []
+
+    def consider(self, p: Project, st: dict, hold: dict | None, sha: str, d: str, head: str) -> None:
         """Judge the candidate `sha`, and deploy it when nothing speaks against it."""
         t = self.now()
         since = self.seen(p, st, sha)
         if d == "skip_held":
             self.remind(p, hold, sha, t)
 
-        ci, detail = github.ci_state(p.repo, sha, p.checks, self.token, self.fetch)
+        ci, detail = github.ci_state(p.repo, sha, p.checks, self.token, self.fetch,
+                                     same_code=self.same_code(p, sha, head))
         if ci == "unknown":
             if detail == github.TOKEN_REJECTED:
                 self.stuck(None, "token_rejected", "GitHub rejected GITHUB_TOKEN (HTTP 401); "
@@ -557,6 +574,7 @@ class _Run:
             return
 
         # green
+        log.info("%s: CI is green on %s (%s)", p.id, sha[:7], detail)
         known, pr = github.hold_label_pr(p.repo, sha, self.token, self.fetch)
         if not known:
             self.down(p, "GitHub did not say whether the pull request is labelled")
