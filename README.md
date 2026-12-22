@@ -80,7 +80,9 @@ action, malformed JSON.
 
 `button.deploy_<oid>_{status,pull,build,restart,deploy,rollback}`,
 `sensor.deploy_<oid>_status` (attributes = state JSON), `sensor.deploy_<oid>_commit`,
-`sensor.deploy_<oid>_last_run`, `binary_sensor.deploy_<oid>_update`.
+`sensor.deploy_<oid>_last_run`, `binary_sensor.deploy_<oid>_update` (on while `origin/<branch>` is
+not what is deployed; for a release-mode project it is off when the poll found that only
+`ignore_paths` changed).
 
 One more entity belongs to the device, not to a project: `update.deploy_self`, which shows when
 ha-deploy itself is behind a green `main` (see [Knowing when ha-deploy is behind](#knowing-when-ha-deploy-is-behind)).
@@ -97,7 +99,7 @@ ha-deploy itself is behind a green `main` (see [Knowing when ha-deploy is behind
 | `/etc/ha-deploy/keys/` | deploy 0600 | read-only GitHub deploy keys (private repos) |
 | `/etc/doas.d/ha-deploy.conf` | root 0400 | generated: per project either `promote <id>` (recipe mode) or the six release verbs below (release mode), plus `rc-service <svc> restart` and `status` |
 | `/etc/init.d/ha-deploy` | root | OpenRC service |
-| `/var/lib/ha-deploy/<id>/state.json` | deploy | deployed SHA, previous SHA, last job; release mode: the names of the last 5 snapshots |
+| `/var/lib/ha-deploy/<id>/state.json` | deploy | deployed SHA, previous SHA, last job; release mode: the names of the last 5 snapshots, and what the poll remembers about the head it saw last (`target_seen`, `held_notified`, `ignored_head`, `candidate`) |
 | `/var/lib/ha-deploy/<id>/state.json.damaged` | deploy | the last `state.json` that was empty, cut short, or not a JSON object; kept when it is found so the deployed SHA can be recovered by hand (a newer one replaces it) |
 | `/var/lib/ha-deploy/<id>/hold.json` | deploy | release mode: the deploy hold, when there is one |
 | `/var/lib/ha-deploy/poll.json` | deploy | when each `stuck` and `stale_hold` event was last sent |
@@ -220,19 +222,45 @@ For each adopted release-mode project one run asks the remote for the branch hea
 
 | situation | what happens |
 |---|---|
-| head is what is running | nothing, with no GitHub call |
+| head is what is running | nothing, with no fetch and no GitHub call |
 | head is on the state file's `bad` list | nothing; a failed SHA is never retried by the poll |
+| `deploy/app.toml` at the head is missing or invalid (or, in a project with `ignore_paths`, outside the registry pins) | `waiting` is `needs_registry_edit` and a `stuck` event, without waiting for CI; nothing is built |
+| every changed file is under the manifest's `ignore_paths` | `running` is kept, `result` becomes `current`, nothing deploys, with no GitHub call |
+
+Otherwise the run picks the **candidate**, the one commit it judges and may deploy, and then:
+
+| situation | what happens |
+|---|---|
+| candidate is on the `bad` list | nothing, and no older commit is tried in its place |
 | the project is held | the target is recorded and reported once; nothing deploys |
 | CI is `failed` | `waiting` is `ci_failed`, quietly |
 | CI is `pending` | `waiting` is `ci_pending` and a `stuck` event is sent once it has been pending for 2 hours |
 | CI is `missing` (no check runs, or a name in `checks=` never ran) | `waiting` is `ci_missing` at once, and a `stuck` event after 2 hours |
 | GitHub did not answer usefully (403, 429, 5xx, timeout, bad body) | treated as "wait", never as green or failed; a `stuck` event after 1 hour of it |
 | the merged pull request carries the `hold-deploy` label | a hold is set (by `label`, naming the PR) and nothing deploys |
-| `deploy/app.toml` at the head is invalid or outside the registry pins | `waiting` is `needs_registry_edit` and a `stuck` event; nothing is built |
-| every changed file is under the manifest's `ignore_paths` | `running` is kept, `result` becomes `current`, nothing deploys |
-| otherwise | `release.deploy` of the head, then an event for what came back |
+| `deploy/app.toml` at the candidate is outside the registry pins | `waiting` is `needs_registry_edit` and a `stuck` event; nothing is built |
+| otherwise | `release.deploy` of the candidate, then an event for what came back |
 
-Only the newest head is considered: two merges during one deploy cost one deploy. A commit is
+The candidate is the newest commit that changes something outside `ignore_paths`, looking only at
+the branch's own line of commits (the first parent of each merge, so a merge counts as what it
+brought in). Without `ignore_paths` it is the head. With them, an app that commits its own data to
+the branch does not block its own deploys: the data commits, which usually have no CI at all, are
+passed over, and `target`, the CI state, the `hold-deploy` label, and the 2 hour clock all belong to
+the code commit below them. The head is judged instead, by its own CI, when the history gives no
+clear answer: the running commit is not part of the branch or of the candidate, git cannot read the
+history, or none of the newest 1000 commits is a candidate (`poll.log` says which). Three things are
+never deployed by the poll:
+
+- an older commit in place of a failed candidate;
+- a candidate whose code already failed or was rolled back as part of a later commit, for example a
+  data commit that was deployed with the button;
+- in a project with `ignore_paths`, a head that is older than what is running (a `deploy_refused`
+  event says so).
+
+Finding the candidate takes one `git fetch` per new head, held projects included; the answer is
+remembered, so an unchanged head costs one `git ls-remote` and the GitHub calls for the candidate.
+
+Only the newest candidate is considered: two merges during one deploy cost one deploy. A commit is
 green only when every check run on it (the newest per name) has completed with `success`,
 `neutral`, or `skipped`, and every name in the project's `checks=` is among them.
 
@@ -242,7 +270,8 @@ run; a later run that finds it held for more than 30 minutes sends a `stuck` eve
 run writes `heartbeat.json` (`ok` is false while anything is stuck). `stuck` events are sent at
 most once per 24 hours per reason: `lock_held`, `token_rejected`, `github_unreachable`,
 `ci_pending`, `ci_missing`, `needs_registry_edit`, `dirty_checkout` (the checkout has local
-changes), `deploy_refused` (for example the `current` link does not match the state file), and
+changes), `deploy_refused` (for example the `current` link does not match the state file, or the head
+is older than what is running), and
 `internal_error`. Events are returned by `run_once`, printed by `ha-deploy poll`, and then
 published over MQTT (next section).
 
@@ -276,7 +305,9 @@ Setting it up on the host (the owner's step):
    `stuck` event that names `GITHUB_TOKEN`; its value is never logged or sent anywhere.
 2. Check what a run would do without doing it:
    `su -s /bin/sh deploy -c 'ha-deploy poll --dry-run'`. It reads git and GitHub, prints
-   `would_deploy`, `held`, and `stuck` events, and writes and deploys nothing.
+   `would_deploy`, `held`, and `stuck` events, and writes and deploys nothing. The `sha` of
+   `would_deploy` is the candidate. When the candidate is not the head, a `candidate` line comes
+   first with both SHAs, whatever its CI says.
 3. Make sure `crond` runs, as above. The first real run is the next 5 minute mark.
 
 To pause all polling, comment the line out of `/etc/crontabs/deploy` (`vim /etc/crontabs/deploy`);

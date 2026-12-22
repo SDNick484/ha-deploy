@@ -586,6 +586,23 @@ def test_discovery_adds_hold_switch_only_for_release_projects(projects):
     assert {k for k in d if k.startswith("sample_app_")} >= {"sample_app_btn_deploy", "sample_app_status"}
 
 
+@pytest.mark.parametrize("state, want", [
+    ({"remote_sha": "a", "deployed_sha": "a", "result": "deployed", "target": None}, "OFF"),
+    ({"remote_sha": "b", "deployed_sha": "a", "result": "deployed", "target": None}, "ON"),
+    ({"remote_sha": "b", "deployed_sha": "a", "result": "rolled_back", "target": None}, "ON"),
+    ({"remote_sha": "b", "deployed_sha": "a", "result": "current", "target": None}, "OFF"),   # only ignore_paths
+    ({"remote_sha": "c", "deployed_sha": "a", "result": "current", "target": "b"}, "ON"),     # then a real change
+    ({"remote_sha": None, "deployed_sha": "a", "result": "deployed", "target": None}, "OFF"),
+])
+def test_update_sensor_of_a_release_project_is_off_while_only_ignored_paths_are_newer(projects, state, want):
+    cmps = discovery.device_payload({**projects, "sample": _release_project()}, "homelab/deploy")["cmps"]
+    expr = re.fullmatch(r"\{\{ (.*) \}\}", cmps["sample_update"]["val_tpl"]).group(1)
+    # the template is a plain expression that Jinja and Python read the same way
+    assert eval(expr, {"value_json": types.SimpleNamespace(**state)}) == want
+    assert not any("result" in c.get("val_tpl", "") for k, c in cmps.items()
+                   if k.endswith("_update") and k != "sample_update")
+
+
 def test_discovery_removes_a_hold_switch_when_the_project_leaves_release_mode(projects):
     rel = _release_project()
     first = discovery.device_payload({**projects, "sample": rel}, "homelab/deploy")["cmps"]

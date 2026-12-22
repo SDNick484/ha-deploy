@@ -81,6 +81,12 @@ class Checkout:
             raise jobs.StepFailed("git diff failed")
         return self.diffs.get((p.id, new), ["app.py"])
 
+    def commits(self, p, old, new, limit):
+        return [new]                                             # the real walk is tested on a real repository
+
+    def contains(self, p, new, old):
+        return old <= new                                        # OLD, NEW, NEWER
+
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
@@ -210,8 +216,9 @@ def test_held_project_is_checked_and_reported_but_not_deployed(world):
     events = world.run()
     assert status.read(world.p)["target"] == NEW and world.deploys == []
     assert events == [Event("held", "sample", {"sha": NEW, "reason": "vendor outage", "by": "cli", "pr": None})]
-    assert world.checkout.fetched == []
+    assert world.checkout.fetched == ["sample"]                  # once, to find the candidate
     assert world.run() == []                                     # reported once per head
+    assert world.checkout.fetched == ["sample"]
     world.heads["sample"] = NEWER
     world.ci(NEWER, "green")
     assert [e.kind for e in world.run()] == ["held"]
@@ -357,8 +364,9 @@ def test_ignore_paths_counts_as_current(world):
     assert world.run() == [] and world.deploys == []
     s = world.status()
     assert (s["running"], s["result"], s["target"], s["waiting"]) == (OLD, "current", None, None)
-    calls = len(world.gh.calls)
-    assert world.run() == [] and len(world.gh.calls) == calls    # remembered: the same head costs nothing
+    assert world.gh.calls == []                                  # decided without asking for CI
+    assert world.run() == [] and world.gh.calls == []            # remembered: the same head costs nothing
+    assert world.checkout.fetched == ["sample"]
     world.heads["sample"] = NEWER                                # a later real change deploys, and the
     world.ci(NEWER, "green")                                     # diff is against what is running
     world.checkout.diffs[("sample", NEWER)] = ["docs/c.md", "app.py"]
@@ -387,6 +395,84 @@ def test_a_diff_that_cannot_be_read_deploys(world):
     _ignoring(world, ["docs/a.md"])
     world.checkout.diff_error = True
     assert [e.kind for e in world.run()] == ["deployed"]
+
+
+# ---------------------------------------------------------------- what is judged before CI
+
+def test_a_second_poll_on_a_pending_head_makes_no_fetch(world):
+    world.heads["sample"] = NEW
+    world.ci(NEW, "pending")
+    world.run()
+    assert world.checkout.fetched == ["sample"] and len(world.gh.calls) == 1
+    world.run()
+    assert world.checkout.fetched == ["sample"] and len(world.gh.calls) == 2
+    world.ci(NEW, "green")
+    assert [e.kind for e in world.run()] == ["deployed"] and world.checkout.fetched == ["sample"]
+
+
+def test_without_ignore_paths_the_history_is_never_read(world, monkeypatch):
+    for name in ("changed", "commits", "contains"):
+        monkeypatch.setattr(world.checkout, name, lambda *a: pytest.fail("read the history"))
+    world.heads["sample"] = NEW
+    world.ci(NEW, "green")
+    assert [e.kind for e in world.run()] == ["deployed"]
+
+
+@pytest.mark.parametrize("kind, reason", [("pending", None), ("missing", "ci_missing"), ("failed", "ci_failed")])
+def test_without_ignore_paths_the_pins_are_checked_only_once_ci_is_green(world, kind, reason):
+    world.heads["sample"] = NEW
+    world.ci(NEW, kind)
+    world.checkout.manifests["sample"] = manifest(user="intruder")
+    assert world.run() == []
+    assert (world.status()["waiting"] or {}).get("reason") == reason
+
+
+@pytest.mark.parametrize("text", [None, "not = [valid", manifest(user="intruder", extra='ignore_paths = ["docs"]')])
+def test_an_unusable_manifest_is_reported_without_waiting_for_ci(world, text):
+    """The head may be a data commit that never gets CI, so `ci_missing` would hide the cause."""
+    world.heads["sample"] = NEW
+    world.checkout.manifests["sample"] = text
+    assert kinds(world.run()) == [("stuck", "sample", "needs_registry_edit")]
+    s = world.status()
+    assert s["waiting"]["reason"] == "needs_registry_edit" and s["target"] == NEW and world.gh.calls == []
+    world.ci(NEW, "green")
+    assert world.run() == [] and world.deploys == []             # green CI does not get it past the check
+
+
+@pytest.mark.parametrize("problem", ["dirty", "manifest"])
+def test_a_held_project_reports_the_hold_and_not_the_checkout(world, problem):
+    holds.set(world.p, "vendor outage", "cli")
+    world.heads["sample"] = NEW
+    world.ci(NEW, "green")
+    if problem == "dirty":
+        world.checkout.is_dirty = True
+    else:
+        world.checkout.manifests["sample"] = "not = [valid"
+    assert kinds(world.run()) == [("held", "sample", "vendor outage")]
+    holds.clear(world.p)
+    want = {"dirty": "dirty_checkout", "manifest": "needs_registry_edit"}[problem]
+    assert kinds(world.run()) == [("stuck", "sample", want)] and world.deploys == []
+
+
+def test_a_checkout_that_turns_dirty_while_ci_runs_is_not_deployed(world):
+    world.heads["sample"] = NEW
+    world.ci(NEW, "pending")
+    world.run()
+    world.checkout.is_dirty = True
+    world.ci(NEW, "green")
+    assert kinds(world.run()) == [("stuck", "sample", "dirty_checkout")] and world.deploys == []
+
+
+def test_a_failed_fetch_waits_and_is_reported_after_an_hour(world, monkeypatch):
+    def fail(p):
+        raise jobs.StepFailed("no route")
+
+    monkeypatch.setattr(world.checkout, "fetch", fail)
+    world.heads["sample"] = NEW
+    world.ci(NEW, "green")
+    assert world.run() == [] and world.deploys == [] and world.gh.calls == []
+    world.advance(HOUR + 1)
+    assert kinds(world.run()) == [("stuck", "sample", "github_unreachable")] and world.deploys == []
 
 
 # ---------------------------------------------------------------- newest head, overlap
@@ -742,6 +828,371 @@ def repo(world):
                                  commit=lambda m: (_git(work, "add", "-A"), _git(work, "commit", "-q", "-m", m),
                                                    _git(work, "push", "-q", str(origin), "main"),
                                                    _git(work, "rev-parse", "HEAD"))[-1])
+
+
+class Spy(poll.Checkout):
+    """The real git reads, counting the fetches."""
+
+    def __init__(self):
+        self.fetches = 0
+
+    def fetch(self, p):
+        self.fetches += 1
+        super().fetch(p)
+
+
+@pytest.fixture
+def app(world, repo, monkeypatch):
+    """A real repository whose manifest ignores `data`, adopted at its first commit. `code` and
+    `data` push one commit each and return its SHA."""
+    clock = [1_796_000_000]
+
+    def commit(msg, *files, push=True, text=None):
+        clock[0] += 60                                           # an order that does not depend on the test's speed
+        monkeypatch.setenv("GIT_COMMITTER_DATE", f"{clock[0]} +0000")
+        for f in files:
+            path = repo.work / f
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(text or msg)
+        _git(repo.work, "add", "-A")
+        _git(repo.work, "commit", "-q", "--allow-empty", "-m", msg)
+        if push:
+            a.push()
+        return _git(repo.work, "rev-parse", "HEAD")
+
+    def merge(branch, *args):
+        clock[0] += 60
+        monkeypatch.setenv("GIT_COMMITTER_DATE", f"{clock[0]} +0000")
+        _git(repo.work, "merge", "-q", "--no-ff", "-m", f"merge {branch}", *args, branch)
+        a.push()
+        return _git(repo.work, "rev-parse", "HEAD")
+
+    def run(**over):
+        return world.run(checkout=a.co, remote_head=poll.git_remote_head, **over)
+
+    def asked():
+        """The commits GitHub was asked about, in order, each named once."""
+        return list(dict.fromkeys(re.search(r"/commits/([0-9a-f]{40})/", u).group(1) for u in world.gh.calls))
+
+    a = types.SimpleNamespace(commit=commit, merge=merge, run=run, asked=asked, co=Spy(), n=0)
+    a.git = lambda *args: _git(repo.work, *args)
+    a.push = lambda: _git(repo.work, "push", "-q", "--force", str(repo.origin), "HEAD:main")
+    a.code = lambda msg, **kw: commit(msg, "app.py", **kw)
+
+    def data(**kw):
+        a.n += 1
+        return commit(f"data {a.n}", "data/log.json", **kw)
+
+    a.data = data
+    world.p = repo.p
+    world.projects = {"sample": repo.p}
+    a.base = commit("manifest", "deploy/app.toml", text=manifest(extra='ignore_paths = ["data"]'))
+    a.runs = lambda sha: (poll.Checkout().fetch(world.p), status.write(world.p, running=sha))
+    a.runs(a.base)                                               # what runs was fetched once, to deploy it
+    return a
+
+
+def test_code_below_data_commits_is_deployed_and_the_next_polls_settle(world, app):
+    a = app.code("A")
+    world.ci(a, "green")
+    app.data()
+    head = app.data()
+    assert [(e.kind, e.fields["sha"]) for e in app.run()] == [("deployed", a)]
+    assert world.deploys == [("sample", a)] and app.asked() == [a]
+    calls = len(world.gh.calls)
+    assert app.run() == []                                       # the head is still not what runs
+    s = world.status()
+    assert (s["running"], s["result"], s["target"], s["waiting"]) == (a, "current", None, None)
+    fetches, before = app.co.fetches, open(status._path(world.p)).read()
+    for _ in range(3):
+        assert app.run() == []
+    assert app.co.fetches == fetches and open(status._path(world.p)).read() == before
+    app.data()                                                   # and data after that is `current` too
+    assert app.run() == [] and world.status()["running"] == a
+    assert world.deploys == [("sample", a)] and len(world.gh.calls) == calls
+    assert poll.git_remote_head(world.p) != head
+
+
+def test_only_data_since_the_running_commit_is_current_without_a_ci_call(world, app):
+    status.write(world.p, target="d" * 40, waiting={"reason": "ci_missing", "since": "2026-12-03T09:00:00Z"})
+    app.data()
+    app.data()
+    assert app.run() == [] and world.gh.calls == [] and world.deploys == []
+    s = world.status()
+    assert (s["running"], s["result"], s["target"], s["waiting"]) == (app.base, "current", None, None)
+
+
+def test_a_new_data_commit_does_not_restart_the_clock_of_a_pending_candidate(world, app):
+    a = app.code("A")
+    world.ci(a, "pending")
+    assert app.run() == [] and world.status()["target"] == a
+    seen = world.pstate()["target_seen"]
+    world.advance(HOUR)
+    app.data()
+    assert app.run() == [] and world.pstate()["target_seen"] == seen
+    world.advance(HOUR + 1)
+    app.data()
+    assert kinds(app.run()) == [("stuck", "sample", "ci_pending")]
+    s = world.status()
+    assert s["target"] == a and s["waiting"] == {"reason": "ci_pending", "since": seen["at"]}
+    assert app.asked() == [a] and world.deploys == []
+    world.ci(a, "green")
+    assert [e.kind for e in app.run()] == ["deployed"] and world.deploys == [("sample", a)]
+
+
+def test_a_failed_candidate_below_data_is_ci_failed(world, app):
+    good = app.code("good")
+    a = app.code("A")
+    world.ci(good, "green")
+    world.ci(a, "failed")
+    app.data()
+    assert app.run() == [] and world.deploys == [] and app.asked() == [a]
+    assert world.status()["target"] == a and world.status()["waiting"]["reason"] == "ci_failed"
+
+
+def test_a_bad_candidate_below_data_is_not_retried_and_nothing_older_is_tried(world, app):
+    good = app.code("good")
+    a = app.code("A")
+    for sha in (good, a, app.data()):
+        world.ci(sha, "green")
+    status.write(world.p, bad=[a], result="rolled_back", target="d" * 40,
+                 waiting={"reason": "ci_missing", "since": "2026-12-03T09:00:00Z"})
+    for _ in range(3):
+        assert app.run() == []
+    assert world.deploys == [] and world.gh.calls == [] and app.co.fetches == 1
+    s = world.status()                                           # nothing is left waiting, and it is not `current`
+    assert (s["target"], s["waiting"], s["result"]) == (None, None, "rolled_back")
+
+
+def test_a_deploy_that_fails_below_data_is_not_repeated_by_the_next_data_commit(world, app):
+    a = app.code("A")
+    world.ci(a, "green")
+    world.outcomes[a] = Outcome.ROLLED_BACK
+    app.data()
+    assert [e.kind for e in app.run()] == ["rolled_back"]
+    for _ in range(3):
+        app.data()
+        assert app.run() == []
+    assert world.deploys == [("sample", a)]
+
+
+def test_a_data_commit_that_failed_by_hand_keeps_its_code_from_being_deployed(world, app):
+    """The deploy button takes the head. When that data commit failed or was rolled back by hand, the
+    code commit below it is the same code, although only the data commit is on the bad list."""
+    a = app.code("A")
+    world.ci(a, "green")
+    d = app.data()
+    status.write(world.p, bad=[d], result="rolled_back")
+    assert app.run() == [] and app.co.fetches == 0               # the head itself is bad
+    app.data()
+    assert app.run() == [] and world.deploys == [] and world.gh.calls == []
+    fixed = app.code("fix")                                      # new code is a new candidate
+    world.ci(fixed, "green")
+    app.data()
+    assert [e.kind for e in app.run()] == ["deployed"] and world.deploys == [("sample", fixed)]
+
+
+def test_the_newer_of_two_code_commits_is_the_candidate(world, app):
+    first = app.code("first")
+    app.data()
+    second = app.code("second")
+    app.data()
+    for sha in (first, second):
+        world.ci(sha, "green")
+    app.run()
+    assert world.deploys == [("sample", second)] and app.asked() == [second]
+
+
+def test_a_merge_commit_is_judged_by_what_it_brought_in(world, app):
+    app.git("checkout", "-q", "-b", "feature")
+    side = app.code("feature", push=False)
+    app.git("checkout", "-q", "main")
+    app.data()
+    m = app.merge("feature")
+    app.data()
+    for sha in (side, m):
+        world.ci(sha, "green")
+    app.run()
+    assert world.deploys == [("sample", m)] and app.asked() == [m]
+
+
+def test_commits_that_only_a_merged_branch_has_are_never_the_candidate(world, app):
+    a = app.code("A")
+    app.git("checkout", "-q", "-b", "side")
+    tried = app.commit("try", "extra.py", push=False)
+    app.git("rm", "-q", "extra.py")
+    undone = app.commit("undo", "data/side.json", push=False)
+    app.git("checkout", "-q", "main")
+    app.data()
+    m = app.merge("side")                                        # brings only data/side.json
+    app.data()
+    for sha in (a, tried, undone, m):
+        world.ci(sha, "green")
+    app.run()
+    assert world.deploys == [("sample", a)] and app.asked() == [a]
+
+
+def test_a_commit_with_data_and_code_is_a_candidate(world, app):
+    both = app.commit("both", "data/log.json", "app.py")
+    world.ci(both, "green")
+    app.data()
+    app.run()
+    assert world.deploys == [("sample", both)]
+
+
+def test_a_change_and_its_revert_are_current(world, app):
+    app.code("change")
+    app.git("revert", "--no-edit", "HEAD")
+    app.push()
+    app.data()
+    assert app.run() == [] and world.gh.calls == [] and world.deploys == []
+    assert world.status()["result"] == "current"
+
+
+def test_rewritten_history_judges_the_head_as_before(world, app, repo):
+    app.git("reset", "-q", "--hard", repo.a)
+    app.commit("manifest again", "deploy/app.toml", text=manifest(extra='ignore_paths = ["data"]'))
+    code = app.code("rewritten code")
+    head = app.data()
+    world.ci(code, "green")
+    assert app.run() == [] and world.deploys == []               # the head has no CI, and nothing else is tried
+    assert world.status()["waiting"]["reason"] == "ci_missing" and app.asked() == [head]
+    fetches = app.co.fetches
+    app.run()
+    assert app.co.fetches == fetches                             # remembered as well
+    world.ci(head, "green")
+    assert [e.kind for e in app.run()] == ["deployed"] and world.deploys == [("sample", head)]
+
+
+def test_a_candidate_without_the_running_commit_is_not_deployed(world, app):
+    """What runs came in through a merge that brought only data, so the newest code commit on the
+    first-parent line does not contain it: deploying it would drop what is running."""
+    app.git("checkout", "-q", "-b", "side")
+    app.commit("hotfix", "hotfix.py", push=False)
+    app.git("rm", "-q", "hotfix.py")
+    running = app.commit("undo", "data/side.json", push=False)
+    app.git("checkout", "-q", "main")
+    code = app.code("code")
+    head = app.merge("side")
+    world.ci(code, "green")
+    app.runs(running)
+    assert app.run() == [] and world.deploys == [] and app.asked() == [head]
+    world.ci(head, "green")
+    app.run()
+    assert world.deploys == [("sample", head)]
+
+
+def test_a_head_older_than_what_runs_is_not_deployed(world, app):
+    old = app.code("old")
+    running = app.code("new")
+    for sha in (old, running):
+        world.ci(sha, "green")
+    app.runs(running)
+    app.git("reset", "-q", "--hard", old)
+    app.push()
+    holds.set(world.p, "x", "cli")
+    app.run()                                                    # held: only the hold is reported
+    holds.clear(world.p)
+    events = app.run()
+    assert kinds(events) == [("stuck", "sample", "deploy_refused")] and "older" in events[0].fields["detail"]
+    assert app.run() == [] and world.deploys == [] and world.status()["target"] is None
+
+
+def test_the_walk_is_bounded_and_past_it_the_head_is_judged(world, app, monkeypatch, caplog):
+    monkeypatch.setattr(poll, "WALK_LIMIT", 3)
+    a = app.code("A")
+    world.ci(a, "green")
+    app.data()
+    app.data()
+    third = app.data()
+    assert app.run() == [] and app.asked() == [third] and world.deploys == []
+    assert "no candidate in the newest 3 commits" in caplog.text
+    app.git("reset", "-q", "--hard", "HEAD~1")                   # A is the third newest: inside the bound
+    app.push()
+    app.run()
+    assert world.deploys == [("sample", a)]
+
+
+def test_history_that_cannot_be_read_judges_the_head_and_is_looked_at_again(world, app, monkeypatch):
+    a = app.code("A")
+    world.ci(a, "green")
+    head = app.data()
+    with monkeypatch.context() as m:
+        m.setattr(app.co, "commits", lambda *args: 1 // 0)
+        assert app.run() == [] and app.asked() == [head] and world.deploys == []
+    app.run()
+    assert world.deploys == [("sample", a)]
+
+
+def test_a_held_project_with_data_on_top_reports_the_candidate_once(world, app):
+    holds.set(world.p, "vendor outage", "cli", now=lambda: "2026-12-03T09:00:00Z")
+    app.data()
+    assert app.run() == [] and world.status()["target"] is None  # nothing waits behind the hold
+    a = app.code("A")
+    world.ci(a, "green")
+    app.data()
+    assert [(e.kind, e.fields["sha"]) for e in app.run()] == [("held", a)]
+    app.data()
+    assert app.run() == [] and world.status()["target"] == a     # a data commit is not news
+    world.advance(3 * DAY)
+    assert [(e.kind, e.fields["sha"]) for e in app.run()] == [("stale_hold", a)]
+    assert world.deploys == []
+    holds.clear(world.p)
+    app.run()
+    assert world.deploys == [("sample", a)]
+
+
+def test_the_hold_label_of_the_candidate_counts_below_data(world, app):
+    a = app.code("A")
+    world.ci(a, "green")
+    world.gh.pulls[a] = [{"number": 12, "labels": [{"name": "hold-deploy"}]}]
+    app.data()
+    assert [(e.kind, e.fields["sha"], e.fields["pr"]) for e in app.run()] == [("held", a, 12)]
+    assert holds.get(world.p)["by"] == "label" and world.deploys == []
+
+
+def test_a_candidate_outside_the_pins_is_not_deployed(world, app):
+    """With the manifest itself in ignore_paths, the head can be fine while the candidate is not."""
+    app.commit("wrong user", "deploy/app.toml", "app.py",
+               text=manifest(user="intruder", extra='ignore_paths = ["data", "deploy"]'))
+    app.git("commit", "-q", "--amend", "--no-edit")
+    a = app.git("rev-parse", "HEAD")
+    app.commit("right user", "deploy/app.toml", text=manifest(extra='ignore_paths = ["data", "deploy"]'))
+    world.ci(a, "green")
+    assert kinds(app.run()) == [("stuck", "sample", "needs_registry_edit")]
+    assert app.asked() == [a] and world.deploys == [] and world.status()["bad"] == []
+
+
+def test_a_remembered_candidate_is_only_good_for_the_same_head_and_release(world, app):
+    a = app.code("A")
+    b = app.code("B")
+    head = app.data()
+    world.ci(b, "pending")
+    app.run()
+    assert world.pstate()["candidate"] == {"head": head, "running": app.base, "sha": b}
+    status.write(world.p, running=b)                             # deployed by hand meanwhile
+    assert app.run() == [] and world.status()["result"] == "current"
+    status.write(world.p, running=app.base)
+    for memo in ({"head": head, "running": a, "sha": a}, {"head": a, "running": app.base, "sha": a},
+                 {"head": head, "running": app.base, "sha": "main"}, "x"):
+        jobs.StateStore(world.p).update(candidate=memo, ignored_head=None)
+        world.gh.calls.clear()
+        app.run()
+        assert app.asked() == [b]
+
+
+def test_dry_run_names_the_candidate_when_it_is_not_the_head(world, app):
+    a = app.code("A")
+    world.ci(a, "pending")
+    head = app.data()
+    before = open(status._path(world.p)).read()
+    note = Event("candidate", "sample", {"sha": a, "head": head, "detail":
+                                         "not the head: the commits after it change only ignore_paths"})
+    assert app.run(dry_run=True) == [note]
+    world.ci(a, "green")
+    assert app.run(dry_run=True) == [note, Event("would_deploy", "sample", {"sha": a, "previous": app.base})]
+    assert world.deploys == [] and "candidate" not in world.pstate()
+    assert open(status._path(world.p)).read() == before
 
 
 def test_git_remote_head_reads_the_branch_on_the_remote(repo):

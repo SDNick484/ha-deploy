@@ -3,16 +3,28 @@
 `ha-deploy poll` runs from cron every 5 minutes as the deploy user. For each release-mode
 project that has been adopted, it asks the remote for the head of the branch, and then:
 
-    head is what is running                     nothing at all (no API call, no event)
+    head is what is running                     nothing at all (no fetch, no API call, no event)
     head is on the project's bad list           nothing (a failed SHA is never retried by itself)
+    the manifest at the head is not usable      report it; nothing is built
+    every changed file is in ignore_paths       keep what runs; result "current"; no API call
+
+What is left has a candidate, the one commit this run judges and may deploy:
+
+    candidate is on the project's bad list      nothing, and no older commit in its place
     project is held                             record the target, report; never deploy
     CI is not green (pending, failed, missing)  record why in the state file's `waiting`
     GitHub did not answer usefully              wait; never deploy on an unknown answer
     the PR carries the hold-deploy label        set a hold naming the PR; never deploy
-    every changed file is in ignore_paths       keep what runs; result "current"
-    otherwise                                   release.deploy(head), and report what came back
+    otherwise                                   release.deploy(candidate), and report what came back
 
-Only the newest head is ever considered, so two merges during one deploy cost one deploy. The
+The candidate is the newest commit on the branch's first-parent line that changes something outside
+the manifest's ignore_paths, so commits that only change ignored paths (which often have no CI at
+all) cannot block the code below them. Without ignore_paths it is the head. It is also the head
+whenever the history does not give a clear answer (see _Run.candidate): the head is then judged by
+its own CI, and nothing is guessed. Finding it takes a fetch, so it is done once per head and
+remembered in the project's private state.json (`candidate`, beside `ignored_head`).
+
+Only the newest candidate is ever considered, so two merges during one deploy cost one deploy. The
 whole run holds the global build lock without waiting: a second run, or a run while a button
 deploy is going, exits quietly. The lock file records the pid and start time of the run, so a
 run that finds the lock held for more than 30 minutes can say so.
@@ -48,6 +60,7 @@ log = logging.getLogger("hadeploy.poll")
 PENDING_REPORT_AFTER = 2 * 3600      # CI still pending: report after 2 hours
 UNREACHABLE_AFTER = 3600             # GitHub (or the remote) unusable: alarm after 1 hour
 LOCK_STALE_AFTER = 30 * 60           # another run holding the lock this long: say so
+WALK_LIMIT = 1000                    # commits looked at to find the candidate; past it, use the head
 STUCK_EVERY = 24 * 3600              # a stuck reason repeats at most this often
 HOLD_REMIND_AFTER = 3 * 24 * 3600    # a hold while behind: remind after 3 days
 SHA_RE = release.SHA_RE
@@ -59,16 +72,18 @@ DECISIONS = ("skip_current", "skip_bad", "skip_held", "consider")
 @dataclass(frozen=True)
 class Event:
     kind: str                # deployed | rolled_back | rollback_failed | failed_before_switch |
-                             # held | stale_hold | stuck (and would_deploy, in --dry-run only)
+                             # held | stale_hold | stuck (and, in --dry-run only,
+                             # candidate | would_deploy)
     project: str | None
     fields: dict
 
 
-def decide(p: Project, head: str, st: dict, hold: dict | None) -> str:
-    """What to do about `head` for project `p`, given its state file and hold."""
-    if head == st["running"]:
+def decide(p: Project, sha: str, st: dict, hold: dict | None) -> str:
+    """What to do about `sha` (the head, then the candidate) for project `p`, given its state file
+    and hold."""
+    if sha == st["running"]:
         return "skip_current"
-    if head in st["bad"]:
+    if sha in st["bad"]:
         return "skip_bad"
     if hold is not None:
         return "skip_held"
@@ -95,6 +110,11 @@ def _age(since, t: float) -> float:
 
 def _one_line(s: str, limit: int = 200) -> str:
     return " ".join(str(s).split())[:limit] or "no detail"
+
+
+def _ignored(m: mf.Manifest, files: list[str]) -> bool:
+    """True when every one of `files` is one of the manifest's ignore_paths or under one."""
+    return all(any(f == ip or f.startswith(ip + "/") for ip in m.ignore_paths) for f in files)
 
 
 def _load_json(path: str) -> dict:
@@ -173,7 +193,7 @@ class _RunLock:
 # ---------------------------------------------------------------- real collaborators
 
 class Checkout:
-    """Reads of a project's git checkout. Tests pass a fake with the same four methods."""
+    """Reads of a project's git checkout. Tests pass a fake with the same methods."""
 
     def dirty(self, p: Project) -> bool:
         return bool(jobs.git(p, "status", "--porcelain", "--untracked-files=no"))
@@ -202,6 +222,16 @@ class Checkout:
         """Paths that differ between two commits (no rename detection, so a move shows both)."""
         out = jobs.git(p, "diff", "--name-only", "--no-renames", "-z", f"{old}..{new}")
         return [name for name in out.split("\0") if name]
+
+    def commits(self, p: Project, old: str, new: str, limit: int) -> list[str]:
+        """The commits of `new` that `old` does not contain, newest first and at most `limit`,
+        following only the first parent of a merge (the branch itself, not what was merged in)."""
+        return jobs.git(p, "rev-list", "--first-parent", f"--max-count={limit}", f"{old}..{new}").split()
+
+    def contains(self, p: Project, new: str, old: str) -> bool:
+        """True when `old` is `new` or an ancestor of it. Raises when git cannot tell."""
+        base = jobs.git(p, "rev-list", "--max-count=1", old, f"^{new}")
+        return base == ""
 
 
 def git_remote_head(p: Project) -> str:
@@ -377,7 +407,106 @@ class _Run:
             self.up(p)
             log.info("%s: head %s is marked bad; not retried", p.id, head[:7])
             return
-        self.consider(p, st, hold, head, d)
+        sha = self.candidate(p, st, hold, head)
+        if sha is None:
+            return                           # nothing to deploy, or a problem that is now reported
+        if sha != head:
+            log.info("%s: %s is the candidate; the commits after it, up to the head %s, change only "
+                     "ignored paths", p.id, sha[:7], head[:7])
+            if self.dry:
+                self.events.append(Event("candidate", p.id, {
+                    "sha": sha, "head": head,
+                    "detail": "not the head: the commits after it change only ignore_paths"}))
+            d = decide(p, sha, st, hold)
+            if d == "skip_bad":
+                self.up(p)
+                self.idle(p, st)
+                log.info("%s: candidate %s is marked bad; not retried", p.id, sha[:7])
+                return
+        self.consider(p, st, hold, sha, d)
+
+    # -- the candidate
+    def candidate(self, p: Project, st: dict, hold: dict | None, head: str) -> str | None:
+        """The commit to judge and deploy for `head`, or None when there is nothing more to do in
+        this run: only ignored paths changed (recorded as `current`), or a problem was reported.
+
+        A project that is held deploys nothing, so for it a problem is not reported here: its head
+        is judged, and the problem comes up when the hold is lifted."""
+        running = st["running"]
+        memo = jobs.StateStore(p).load().get("candidate")
+        if (isinstance(memo, dict) and memo.get("head") == head and memo.get("running") == running
+                and isinstance(memo.get("sha"), str) and SHA_RE.match(memo["sha"])):
+            return memo["sha"]
+        if self.checkout.dirty(p):
+            if hold is not None:
+                return head
+            self.dirty(p)
+            return None
+        try:
+            self.checkout.fetch(p)
+        except Exception as e:  # noqa: BLE001
+            self.down(p, f"git fetch failed ({type(e).__name__})")
+            return None
+        m, problem = self.manifest(p, head)
+        if m is not None and not m.ignore_paths:
+            return self.chosen(p, running, head, head)       # its pins are checked once CI is green
+        if m is None or problem is not None:
+            if hold is not None:
+                return head
+            self.up(p)
+            self.bad_manifest(p, st, problem, self.seen(p, st, head))
+            return None
+
+        try:
+            nothing = _ignored(m, self.checkout.changed(p, running, head))
+            older = not nothing and self.checkout.contains(p, running, head)
+            sha = head if nothing or older else self.walk(p, st, m, head)
+        except Exception as e:  # noqa: BLE001 - not remembered, so the next run looks again
+            log.info("%s: cannot read the history up to %s (%s); judging the head", p.id, head[:7],
+                     type(e).__name__)
+            return head
+        if nothing:
+            log.info("%s: %s changes only ignored paths; nothing to deploy", p.id, head[:7])
+            self.up(p)
+            if not self.dry:
+                status.write(p, result="current", target=None, waiting=None)
+                st["target"], st["waiting"] = None, None
+            self.keep(p, ignored_head=head, candidate=None, target_seen=None, held_notified=None)
+            return None
+        if older:
+            if hold is not None:
+                return head
+            self.up(p)
+            self.idle(p, st)
+            self.stuck(p, "deploy_refused", f"the head {head[:7]} is older than {running[:7]}, which is "
+                       "running; deploy it by hand if that is wanted")
+            return None
+        return self.chosen(p, running, head, sha)
+
+    def chosen(self, p: Project, running: str, head: str, sha: str) -> str:
+        """Remember the candidate, so the same head over the same release costs no fetch again."""
+        self.keep(p, candidate={"head": head, "running": running, "sha": sha})
+        return sha
+
+    def walk(self, p: Project, st: dict, m: mf.Manifest, head: str) -> str:
+        """The newest first-parent commit after the running one that changes something outside
+        ignore_paths; the head when there is no such commit to be sure about."""
+        running = st["running"]
+        commits = self.checkout.commits(p, running, head, WALK_LIMIT + 1)
+        for sha in commits[:WALK_LIMIT]:
+            # Up to here only ignored paths changed, so a bad commit carries the candidate's code:
+            # deploying the candidate would retry what failed, or undo a rollback made by hand.
+            if sha in st["bad"] or not _ignored(m, self.checkout.changed(p, f"{sha}^1", sha)):
+                break
+        else:
+            log.warning("%s: no candidate in the newest %d commits up to %s; judging the head", p.id,
+                        min(len(commits), WALK_LIMIT), head[:7])
+            return head
+        if sha != head and not self.checkout.contains(p, sha, running):
+            log.warning("%s: %s does not contain the running %s; judging the head %s", p.id, sha[:7],
+                        running[:7], head[:7])
+            return head
+        return sha
 
     def idle(self, p: Project, st: dict) -> None:
         """Nothing to deploy: forget a target and a waiting reason left from an earlier head."""
@@ -386,19 +515,24 @@ class _Run:
                 status.write(p, target=None, waiting=None)
         self.keep(p, target_seen=None, held_notified=None)
 
-    def consider(self, p: Project, st: dict, hold: dict | None, head: str, d: str) -> None:
-        t = self.now()
+    def seen(self, p: Project, st: dict, sha: str) -> str:
+        """Record `sha` as the target; returns when it was first seen as the target."""
         seen = jobs.StateStore(p).load().get("target_seen")
-        if not isinstance(seen, dict) or seen.get("sha") != head or _epoch(seen.get("at")) is None:
-            seen = {"sha": head, "at": _iso(t)}
+        if not isinstance(seen, dict) or seen.get("sha") != sha or _epoch(seen.get("at")) is None:
+            seen = {"sha": sha, "at": _iso(self.now())}
             self.keep(p, target_seen=seen, held_notified=None)
-        since = seen["at"]
-        if st["target"] != head and not self.dry:
-            status.write(p, target=head)
-        if d == "skip_held":
-            self.remind(p, hold, head, t)
+        if st["target"] != sha and not self.dry:
+            status.write(p, target=sha)
+        return seen["at"]
 
-        ci, detail = github.ci_state(p.repo, head, p.checks, self.token, self.fetch)
+    def consider(self, p: Project, st: dict, hold: dict | None, sha: str, d: str) -> None:
+        """Judge the candidate `sha`, and deploy it when nothing speaks against it."""
+        t = self.now()
+        since = self.seen(p, st, sha)
+        if d == "skip_held":
+            self.remind(p, hold, sha, t)
+
+        ci, detail = github.ci_state(p.repo, sha, p.checks, self.token, self.fetch)
         if ci == "unknown":
             if detail == github.TOKEN_REJECTED:
                 self.stuck(None, "token_rejected", "GitHub rejected GITHUB_TOKEN (HTTP 401); "
@@ -408,22 +542,22 @@ class _Run:
             return
         self.up(p)
         if ci == "failed":
-            log.info("%s: CI failed on %s (%s)", p.id, head[:7], detail)
+            log.info("%s: CI failed on %s (%s)", p.id, sha[:7], detail)
             self.wait(p, st, "ci_failed", since)
             return
         if ci in ("pending", "missing"):
             old = _age(since, t) >= PENDING_REPORT_AFTER
-            log.info("%s: CI %s on %s (%s)", p.id, ci, head[:7], detail)
+            log.info("%s: CI %s on %s (%s)", p.id, ci, sha[:7], detail)
             if ci == "missing":
                 self.wait(p, st, "ci_missing", since)
             else:
                 self.wait(p, st, "ci_pending" if old else None, since)
             if old:
-                self.stuck(p, f"ci_{ci}", f"CI has been {ci} on {head[:7]} since {since}: {detail}")
+                self.stuck(p, f"ci_{ci}", f"CI has been {ci} on {sha[:7]} since {since}: {detail}")
             return
 
         # green
-        known, pr = github.hold_label_pr(p.repo, head, self.token, self.fetch)
+        known, pr = github.hold_label_pr(p.repo, sha, self.token, self.fetch)
         if not known:
             self.down(p, "GitHub did not say whether the pull request is labelled")
             return
@@ -433,24 +567,21 @@ class _Run:
                     holds.set(p, reason, "label", pr=pr, now=lambda: _iso(self.now())))
         if hold is not None:
             self.wait(p, st, None, since)
-            self.held(p, hold, head)
+            self.held(p, hold, sha)
             return
         self.wait(p, st, None, since)
 
         if self.checkout.dirty(p):
-            self.stuck(p, "dirty_checkout", f"{p.src} has local changes, so nothing was fetched")
+            self.dirty(p)
             return
-        try:
-            self.checkout.fetch(p)
-        except Exception as e:  # noqa: BLE001
-            self.down(p, f"git fetch failed ({type(e).__name__})")
+        _m, problem = self.manifest(p, sha)
+        if problem is not None:
+            self.bad_manifest(p, st, problem, since)
             return
-        m = self.manifest_ok(p, st, head, since)
-        if m is None:
-            return
-        if self.ignorable(p, st, m, head):
-            return
-        self.start(p, st, head)
+        self.start(p, st, sha)
+
+    def dirty(self, p: Project) -> None:
+        self.stuck(p, "dirty_checkout", f"{p.src} has local changes, so nothing was fetched or deployed")
 
     def self_update(self, probe: selfupdate.Probe) -> None:
         """Look at ha-deploy itself once per run and record the answer. Whatever goes wrong is logged
@@ -469,64 +600,43 @@ class _Run:
         except Exception as e:  # noqa: BLE001 - never stops the run
             log.error("self update check failed: %r", e)
 
-    def remind(self, p: Project, hold: dict, head: str, t: float) -> None:
+    def remind(self, p: Project, hold: dict, sha: str, t: float) -> None:
         if _age(hold["at"], t) >= HOLD_REMIND_AFTER and self.due(f"{p.id}:stale_hold"):
             self.events.append(Event("stale_hold", p.id, {
-                "since": hold["at"], "reason": hold["reason"], "by": hold["by"], "sha": head}))
+                "since": hold["at"], "reason": hold["reason"], "by": hold["by"], "sha": sha}))
 
-    def held(self, p: Project, hold: dict, head: str) -> None:
-        log.info("%s: %s is green but the project is held (%s)", p.id, head[:7], hold["reason"])
-        if jobs.StateStore(p).load().get("held_notified") != head:
-            self.keep(p, held_notified=head)
+    def held(self, p: Project, hold: dict, sha: str) -> None:
+        log.info("%s: %s is green but the project is held (%s)", p.id, sha[:7], hold["reason"])
+        if jobs.StateStore(p).load().get("held_notified") != sha:
+            self.keep(p, held_notified=sha)
             self.events.append(Event("held", p.id, {
-                "sha": head, "reason": hold["reason"], "by": hold["by"], "pr": hold["pr"]}))
+                "sha": sha, "reason": hold["reason"], "by": hold["by"], "pr": hold["pr"]}))
 
-    def manifest_ok(self, p: Project, st: dict, head: str, since: str) -> mf.Manifest | None:
-        """The manifest at `head`, parsed and inside the pins; None (and a report) when not."""
-        problem = None
-        text = self.checkout.manifest(p, head)
+    def manifest(self, p: Project, sha: str) -> tuple[mf.Manifest | None, str | None]:
+        """(the manifest at `sha`, None when it cannot be parsed; what is wrong with it, None when
+        it is valid and inside the registry pins)."""
+        text = self.checkout.manifest(p, sha)
         if text is None:
-            problem = f"{mf.MANIFEST_PATH} does not exist at {head[:7]}"
-        else:
-            try:
-                m = mf.parse(text)
-            except mf.ManifestError as e:
-                problem = f"{mf.MANIFEST_PATH} at {head[:7]} is not valid: {e}"
-            else:
-                if issues := mf.check_pins(m, p):
-                    problem = f"{mf.MANIFEST_PATH} at {head[:7]} is outside the registry pins: {issues[0]}"
-                else:
-                    return m
+            return None, f"{mf.MANIFEST_PATH} does not exist at {sha[:7]}"
+        try:
+            m = mf.parse(text)
+        except mf.ManifestError as e:
+            return None, f"{mf.MANIFEST_PATH} at {sha[:7]} is not valid: {e}"
+        if issues := mf.check_pins(m, p):
+            return m, f"{mf.MANIFEST_PATH} at {sha[:7]} is outside the registry pins: {issues[0]}"
+        return m, None
+
+    def bad_manifest(self, p: Project, st: dict, problem: str, since: str) -> None:
         self.wait(p, st, "needs_registry_edit", since)
         self.stuck(p, "needs_registry_edit", problem)
-        return None
 
-    def ignorable(self, p: Project, st: dict, m: mf.Manifest, head: str) -> bool:
-        """True (and the state file updated) when every file changed since the running release is
-        under one of the manifest's ignore_paths."""
-        if not m.ignore_paths:
-            return False
-        try:
-            files = self.checkout.changed(p, st["running"], head)
-        except Exception as e:  # noqa: BLE001 - when in doubt, deploy
-            log.info("%s: cannot list the changed files (%s); deploying", p.id, type(e).__name__)
-            return False
-        if not all(any(f == ip or f.startswith(ip + "/") for ip in m.ignore_paths) for f in files):
-            return False
-        log.info("%s: %s changes only ignored paths; nothing to deploy", p.id, head[:7])
-        if not self.dry:
-            status.write(p, result="current", target=None, waiting=None)
-            st["target"], st["waiting"] = None, None
-        self.keep(p, ignored_head=head, target_seen=None, held_notified=None)
-        return True
-
-    def start(self, p: Project, st: dict, head: str) -> None:
+    def start(self, p: Project, st: dict, sha: str) -> None:
         old = st["running"]
         if self.dry:
-            self.events.append(Event("would_deploy", p.id, {"sha": head, "previous": old}))
+            self.events.append(Event("would_deploy", p.id, {"sha": sha, "previous": old}))
             return
         try:
-            outcome = self.deploy(p, head)
+            outcome = self.deploy(p, sha)
         except jobs.Busy:
             log.info("%s: a job is already running; will try again", p.id)
             return
@@ -535,14 +645,14 @@ class _Run:
             return
         self.keep(p, target_seen=None, held_notified=None, ignored_head=None)
         after = status.read(p)
-        info = {"sha": head, "previous": old, "log": after["log"]}
-        log.info("%s: deploy of %s ended %s", p.id, head[:7], outcome.value)
+        info = {"sha": sha, "previous": old, "log": after["log"]}
+        log.info("%s: deploy of %s ended %s", p.id, sha[:7], outcome.value)
         if outcome is release.Outcome.DEPLOYED:
             self.events.append(Event("deployed", p.id, {**info, "commits": after["commits"]}))
             return
         info["step"] = after["failed_step"]
         if outcome is release.Outcome.ROLLBACK_FAILED:
-            holds.set(p, _one_line(f"rollback failed on {head[:7]} at {info['step']}; fix it by hand, "
+            holds.set(p, _one_line(f"rollback failed on {sha[:7]} at {info['step']}; fix it by hand, "
                                    "then run ha-deploy release"), "cli", now=lambda: _iso(self.now()))
             self.problems.add(f"{p.id}:rollback_failed")
         self.events.append(Event(outcome.value, p.id, info))
