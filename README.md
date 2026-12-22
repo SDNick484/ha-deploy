@@ -248,7 +248,7 @@ the branch does not block its own deploys: the data commits, which usually have 
 passed over, and `target`, the CI state, the `hold-deploy` label, and the 2 hour clock all belong to
 the code commit below them. The head is judged instead, by its own CI, when the history gives no
 clear answer: the running commit is not part of the branch or of the candidate, git cannot read the
-history, or none of the newest 300 commits is a candidate (`poll.log` says which). Three things are
+history, or none of the newest 1000 commits is a candidate (`poll.log` says which). Three things are
 never deployed by the poll:
 
 - an older commit in place of a failed candidate;
