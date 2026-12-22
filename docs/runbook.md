@@ -91,9 +91,9 @@ it for good.
 **What to check**
 - The log named in `log`: the failure really was transient. A commit that fails the same way twice
   is a bad commit.
-- That the commit is still the head of the branch: `git -C <src> fetch` as `deploy`, then
-  `git -C <src> rev-parse origin/main`, where `<src>` is the registry line's `src=`. If a newer
-  commit has landed, the poll deploys that one by itself once CI is green, and nothing here is
+- That the commit is still the head of the branch, or that only `ignore_paths` changed after it:
+  `git -C <src> fetch` as `deploy`, then `git -C <src> log --oneline origin/main`, where `<src>` is
+  the registry line's `src=`. If a newer code commit has landed, the poll deploys that one by itself once CI is green, and nothing here is
   needed.
 - That the app is not held (`hold` in the state file); the poll does not deploy a held app, but a
   manual deploy does not look at holds either.
@@ -152,10 +152,11 @@ No `deployed` event, no `stuck` event, and a new commit is not going out. A heal
    has released the lock already, so a stale file is not the cause.
 3. Read the end of `/var/log/ha-deploy/poll.log` for errors.
 4. See what a run would do: `ha-deploy poll --dry-run`. It prints `would_deploy`, `held`, and
-   `stuck` events and writes nothing. For `sample` look for these reasons:
+   `stuck` events and writes nothing. A `candidate` line names the commit it judges when that is not
+   the head, because the commits after it change only `ignore_paths`. For `sample` look for these reasons:
    - held: `hold` is set. Lift it with `ha-deploy release sample`.
    - not adopted yet: `running` is `null`. Follow the sections above.
-   - head on the `bad` list: see the section above.
+   - head, or the candidate below it, on the `bad` list: see the section above.
    - CI pending, failed, or missing, or GitHub not answering: `waiting` in the state file says
      which.
 5. Is the poll paused on purpose? The line in `/etc/crontabs/deploy` may be commented out

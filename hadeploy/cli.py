@@ -29,7 +29,8 @@
                                           and the hold stay) so `adopt` is accepted again; nothing under
                                           the destination, the backups, or /etc is touched
   ha-deploy poll [--dry-run]              one poll run (cron does this every 5 minutes): deploy the
-                                          newest green commit of every adopted release-mode project,
+                                          newest green commit of every adopted release-mode project
+                                          (passing over commits that only change ignore_paths),
                                           skipping held and known-bad ones, then publish failures and
                                           problems over MQTT; --dry-run only reports. It also records
                                           whether ha-deploy itself is behind a green main (notify only:
