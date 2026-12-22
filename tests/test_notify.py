@@ -510,7 +510,10 @@ def outbox():
 
 
 def at(monkeypatch, stamp):
+    """Set both clocks to `stamp`: the one that dates an event and the one that ages the outbox. With
+    only the first, these tests fail once the real date is 7 days past the stamps."""
     monkeypatch.setattr(status, "utcnow", lambda: stamp)
+    monkeypatch.setitem(notify.publish.__kwdefaults__, "now", lambda: notify._epoch(stamp))
 
 
 def event_msgs(w):
