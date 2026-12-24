@@ -47,7 +47,11 @@ max: 10
 triggers:
   - trigger: mqtt
     topic: homelab/deploy/+/event
-conditions: []
+conditions:
+  - condition: template
+    value_template: >-
+      {{ trigger.payload_json is mapping and trigger.payload_json.kind in
+      ['rolled_back', 'rollback_failed', 'failed_before_switch', 'stale_hold', 'stuck'] }}
 actions:
   - variables:
       e: "{{ trigger.payload_json }}"
@@ -62,8 +66,8 @@ actions:
         {% if e.sha7 %}{% set parts = parts + ['commit ' ~ e.sha7] %}{% endif %}
         {% if e.previous7 %}{% set parts = parts + ['still on ' ~ e.previous7] %}{% endif %}
         {% if e.step %}{% set parts = parts + ['failed at ' ~ e.step] %}{% endif %}
-        {% if e.reason %}{% set parts = parts + [e.reason] %}{% endif %}
-        {{ parts | join(', ') if parts else e.kind }}
+        {% if e.reason %}{% set parts = parts + ['reason: ' ~ e.reason] %}{% endif %}
+        {{ parts | join(', ') if parts else 'see the deploy log' }}
   - choose:
       - conditions:
           - condition: template
@@ -88,6 +92,11 @@ actions:
           data:
             tag: "deploy-{{ e.project or 'deployer' }}"
 ```
+
+Any login on the broker can publish to this topic, so an alert is a hint to look, not proof: check
+`ha-deploy list` on the host before you act on one. The condition lets only the five known kinds
+through, and no field is ever the whole message, because the Home Assistant app treats some message
+texts, such as `clear_notification`, as commands.
 
 `mode: queued` keeps two events that arrive together from replacing each other. The `tag` makes a
 repeated event for the same app replace its earlier notification instead of stacking. The `ttl`,

@@ -39,6 +39,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Fixed
 
+- The example phone alert in `docs/home-assistant.md` accepts only the known event kinds and never uses a field as the whole message, because any broker login can publish an event; paste it again if you use it.
 - The daily clean-up of old job logs runs as `deploy` instead of root, so a link in the log directory cannot make root delete files elsewhere.
 - `deploy` checks GitHub's published SSH host keys, which now ship with ha-deploy, instead of trusting whatever key the first connection offers; another git host is still trusted on first use, and must offer an ed25519, ECDSA P-256, or RSA key.
 - The scratch of a build that left a very deep directory tree is removed, where the clean-up used to fail each time and leave the disk space in use.
