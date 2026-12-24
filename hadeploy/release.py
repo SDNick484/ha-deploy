@@ -130,8 +130,9 @@ def _apply_system(job: Job, sha: str) -> list[str]:
     return changed
 
 
-def _snapshot(job: Job, sha: str) -> str:
-    lines = _verb(job, "snapshot", sha)
+def _snapshot(job: Job, sha: str, keep: str | None = None) -> str:
+    """Snapshot the running release's data. Old snapshots are pruned, but never `keep`."""
+    lines = _verb(job, "snapshot", sha, keep)
     names = [ln.strip() for ln in lines if SNAP_RE.match(ln.strip())]
     if not names:
         raise StepFailed("snapshot printed no snapshot name")
@@ -302,7 +303,8 @@ def _rollback(job: Job, to: str, snap: str | None, failed_sha: str, failed_step:
 
 def manual_rollback(job: Job) -> Outcome:
     """The rollback action (CLI or Home Assistant): back to `previous`, with the newest snapshot
-    taken while `previous` was running, and mark the running release bad."""
+    taken while `previous` was running, and mark the running release bad. The data that snapshot
+    replaces is snapshotted first."""
     _require(job)
     p = job.p
     st = status.read(p)
@@ -325,6 +327,11 @@ def manual_rollback(job: Job) -> Outcome:
             _step(job, "build", lambda: _verb(job, "build", to))   # prints `exists` when still kept
         except _StepError as e:
             raise StepFailed(f"cannot rebuild {to[:7]} to roll back to: {e}") from None
+        try:
+            kept = _step(job, "snapshot", lambda: _snapshot(job, running, keep=snaps[-1]))
+            job.log(f"the data written since that snapshot is kept in /var/backups/ha-deploy/{p.id}/{kept}")
+        except _StepError as e:       # damaged data fails its snapshot, and is a reason to roll back
+            job.log(f"-- the current data could not be saved ({e}); rolling back without it")
         return _rollback(job, to, snaps[-1], running, "manual", st)
     finally:
         status.deploying(p, False)

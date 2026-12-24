@@ -38,6 +38,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 - `apply-system` no longer follows a link when it creates a data or log directory, so an app cannot have root create or re-own a directory elsewhere.
 - An `MQTT_TLS` other than `0` or `1`, such as `true` or the shipped line with its comment, stops the listener instead of connecting in plain text, and `ha-deploy check` warns when the broker is on another machine and TLS is off.
 - Rejected MQTT messages write at most 30 short lines a minute to `listener.log`, and the log rotates at 10 MB as well as weekly, so a broker client cannot fill the disk.
+- A manual rollback in release mode snapshots the current data before it restores the older snapshot, so the writes made since the last deploy are no longer gone for good.
 - A code change whose CI run was cancelled by a newer push is deployed once a later commit that changes only `ignore_paths` has passed the checks it lacks, instead of waiting as `ci_failed` or `ci_missing` until someone re-runs it.
 - `install.sh` installs logrotate, checks the rotation config with `logrotate -d`, and warns when crond is not running, so the configured rotation runs (#20).
 - Every command a job runs stops at its time limit even when it prints nothing, a timed-out build's whole process group is killed, and processes a build leaves behind are killed when it ends (#24).

@@ -1009,10 +1009,11 @@ class _Snap:
                 raise RelError(f"SQLite backup of {logical} did not produce a database")
 
 
-def _prune_snapshots(base: str) -> None:
+def _prune_snapshots(base: str, keep: str | None) -> None:
     names = sorted(n for n in os.listdir(base) if SNAP_RE.match(n))
     for old in names[: -rootctl.KEEP_BACKUPS]:
-        _rmtree(os.path.join(base, old))
+        if old != keep:
+            _rmtree(os.path.join(base, old))
     for n in os.listdir(base):
         if n.endswith(".partial"):
             _rmtree(os.path.join(base, n))
@@ -1020,10 +1021,9 @@ def _prune_snapshots(base: str) -> None:
 
 def snapshot(pid: str) -> int:
     p = _project(pid)
-    running = _current_sha(p)
-    if running is None:                     # adoption: nothing is current yet
-        with _staged() as stage:
-            running = load_request(p, stage)["sha"]
+    with _staged() as stage:
+        req = load_request(p, stage)
+    running = _current_sha(p) or req["sha"]      # adoption: nothing is current yet
     m = load_manifest(p, running)
     name = f"{_now():%Y%m%d-%H%M%S}-{running[:7]}"
     base = os.path.join(BACKUP_DIR, p.id)
@@ -1055,7 +1055,7 @@ def snapshot(pid: str) -> int:
         os.rename(partial, final)
     finally:
         _rmtree(partial)
-    _prune_snapshots(base)
+    _prune_snapshots(base, req.get("snapshot"))    # the one a rollback is about to restore
     if walker.skipped:
         print(f"skipped {walker.skipped} entries that are not regular files or directories",
               file=sys.stderr)
