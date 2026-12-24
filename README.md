@@ -50,8 +50,15 @@ warnings never change its exit status.
 
 **Recipes.** `copy`: `git archive` of `files=` overlaid into `/opt/<dest>` (other entries,
 such as a venv, are left alone). `node`: `npm ci --omit=dev` as deploy, then the same overlay
-plus `node_modules`. `wheel`: `pip wheel --no-deps` from a clean `git archive`, then
-`pip install --no-deps --no-index` into the existing venv. No app-repo code runs as root.
+plus `node_modules`. `wheel`: `pip wheel --no-deps` from a clean `git archive` as
+deploy, then the root helper unpacks the wheel into the existing venv itself
+(`hadeploy/wheel.py`, with the result `pip install --no-deps --no-index` would give). It never
+runs the venv's `pip` or `python`, whose `.pth` files and packages come from earlier builds. No
+app-repo code runs as root.
+
+A wheel deploy stops and asks you to recreate the venv with the repo's installer when the venv
+no longer fits: its Python is gone or was upgraded to another version, or the app was installed
+there by an old setuptools (`.egg-info`, `.egg-link`).
 
 ## Security note: broker ACLs
 

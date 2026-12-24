@@ -13,6 +13,7 @@ the artifact is treated as hostile input. Files are opened with O_NOFOLLOW,
 copied into a root-only staging dir before use, tar members are extracted
 with the stdlib 'data' filter (no absolute paths, no .., no links out, no
 devices, no setuid), and top-level names must match the registry's files=.
+A wheel is unpacked by hadeploy/wheel.py: the venv's own pip and interpreter never run as root.
 No code from an app repository is ever executed as root.
 """
 from __future__ import annotations
@@ -32,6 +33,7 @@ import tempfile
 
 from . import BACKUP_DIR, DEPLOY_USER, DOAS_RULES, RC_SERVICE, ROOT_HELPER, ROOT_TMP, STATE_DIR
 from . import registry as reg
+from . import wheel
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 RELEASE_VERBS = ("build", "apply-system", "snapshot", "restore", "activate", "migrate")
@@ -161,13 +163,11 @@ def promote_wheel(p: reg.Project, wheel_path: str) -> None:
     pip = os.path.join(p.venv or "", "bin", "pip")
     if not os.path.isfile(pip):
         raise PromoteError(f"{pip} not found; run the repo's installer once first")
-    r = subprocess.run([pip, "install", "--no-deps", "--no-index", "--force-reinstall",
-                        "--disable-pip-version-check", "--quiet", wheel_path],
-                       env={"PATH": "/usr/bin:/bin", "HOME": ROOT_TMP}, capture_output=True, text=True)
-    sys.stdout.write(r.stdout)
-    sys.stderr.write(r.stderr)
-    if r.returncode != 0:
-        raise PromoteError(f"pip install exited {r.returncode}")
+    # Never run that pip, or anything else in the venv: see hadeploy/wheel.py.
+    try:
+        wheel.install(p.venv, wheel_path)
+    except wheel.WheelError as e:
+        raise PromoteError(str(e)) from None
 
 
 def _rm(path: str) -> None:
