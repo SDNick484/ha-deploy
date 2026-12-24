@@ -5,6 +5,7 @@ import re
 import signal
 import subprocess
 import tarfile
+import threading
 import time
 import types
 
@@ -1120,3 +1121,77 @@ def test_a_project_keeps_a_limited_number_of_job_logs(runner):
     assert len(status_logs) == jobs.KEEP_STATUS_LOGS and os.path.basename(job.logfile) in status_logs
     assert len(others) == jobs.KEEP_LOGS and os.path.basename(runner.logfile) in others
     assert "20260101-000000-deploy.log" not in others and "notes.txt" in names
+
+
+# ---------------------------------------------------------------- promote reads what deploy wrote
+
+def _within(seconds, fn, *args, **kw):
+    """The exception fn raises, or None; fails when it blocks."""
+    out = []
+
+    def call():
+        try:
+            fn(*args, **kw)
+            out.append(None)
+        except BaseException as e:  # noqa: BLE001
+            out.append(e)
+    t = threading.Thread(target=call, daemon=True)
+    t.start()
+    t.join(seconds)
+    assert out, "it blocks"
+    return out[0]
+
+
+def test_copy_untrusted_stops_at_the_limit_when_the_file_grows(tmp_path, monkeypatch):
+    (tmp_path / "big").write_bytes(b"x" * 5000)
+    real = os.fstat                     # what root saw before deploy appended to the file
+
+    def before(fd):
+        st = real(fd)
+        return types.SimpleNamespace(st_mode=st.st_mode, st_size=10)
+    monkeypatch.setattr(rootctl.os, "fstat", before)
+    with pytest.raises(rootctl.PromoteError, match="too large"):
+        rootctl._copy_untrusted(str(tmp_path / "big"), str(tmp_path / "out"), limit=1000)
+    assert (tmp_path / "out").stat().st_size <= 1000
+
+
+def test_copy_untrusted_does_not_wait_on_a_fifo(tmp_path):
+    os.mkfifo(tmp_path / "f")
+    e = _within(3, rootctl._copy_untrusted, str(tmp_path / "f"), str(tmp_path / "out"))
+    assert isinstance(e, rootctl.PromoteError) and "not a regular file" in str(e)
+
+
+@pytest.fixture
+def promotable(tmp_path, monkeypatch):
+    p = registry.parse_line("x name=X recipe=wheel src=/srv/apps/x dest=/opt/x service=x venv=/opt/x/venv", 1)
+    monkeypatch.setattr(rootctl, "STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(rootctl, "ROOT_TMP", str(tmp_path / "root-tmp"))
+    monkeypatch.setattr(rootctl.reg, "load", lambda *a: {"x": p})
+    (tmp_path / "state" / "artifacts").mkdir(parents=True)
+    os.chmod(tmp_path / "state" / "artifacts", 0o777)       # someone other than root can change it, as on a host
+    return tmp_path
+
+
+def test_promote_does_not_follow_a_linked_artifact_directory(promotable):
+    away = promotable / "away"
+    away.mkdir()
+    (away / "manifest.json").write_text(json.dumps({"token": "SECRET"}))
+    os.symlink(away, promotable / "state" / "artifacts" / "x")
+    with pytest.raises(rootctl.PromoteError) as e:
+        rootctl.promote("x")
+    assert "SECRET" not in str(e.value) and "manifest does not match" not in str(e.value)
+
+
+def test_promote_does_not_repeat_what_it_read(promotable):
+    art = promotable / "state" / "artifacts" / "x"
+    art.mkdir()
+    (art / "manifest.json").write_text(json.dumps({"token": "SECRET"}))
+    with pytest.raises(rootctl.PromoteError, match="manifest does not match project x") as e:
+        rootctl.promote("x")
+    assert "SECRET" not in str(e.value)
+    (art / "manifest.json").write_text(json.dumps({"id": "x", "recipe": "wheel", "sha": "a" * 40}))
+    for n in ("SECRET1.whl", "SECRET2.whl"):
+        (art / n).write_text("")
+    with pytest.raises(rootctl.PromoteError, match="expected one wheel .*found 2") as e:
+        rootctl.promote("x")
+    assert "SECRET" not in str(e.value)

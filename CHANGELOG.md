@@ -37,6 +37,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Fixed
 
+- `promote` opens the artifact directory without following a link, stops copying a file that grows past its limit, and no longer repeats what it read in an error, so `deploy` cannot use root to read or fill what it may not.
 - A full disk no longer ends the poll at the first project: the event is sent, and the other projects are judged.
 - A hold set from Home Assistant while a job or the poll records a result no longer erases that result or a bad mark: every change to a state file takes a lock.
 - A job that fails while it records its result, for example on a full disk or a file name git cannot decode, releases its project's lock, so the project no longer stays blocked until the listener restarts.
