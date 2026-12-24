@@ -117,7 +117,6 @@ ha-deploy itself is behind a green `main` (see [Knowing when ha-deploy is behind
 | `/var/lib/ha-deploy/outbox.json` | deploy | events the broker did not acknowledge, resent by the next poll run |
 | `/etc/crontabs/deploy` | root 0600 | the poll's cron line; created once by `install.sh`, never overwritten |
 | `/etc/logrotate.d/ha-deploy` | root | rotation of `listener.log` and `poll.log`, weekly or once one passes 10 MB at the daily run; written by `install.sh`, checked with `logrotate -d` |
-| `/var/lib/ha-deploy/<id>/adopt/` | deploy | release mode: the init scripts `adopt` replaced, kept for a hand recovery |
 | `/var/lib/ha-deploy/artifacts/<id>/` | deploy | recipe mode: the built artifact; release mode: `request.json` for the root verbs |
 | `/var/lib/ha-deploy-root/` | root 0700 | staging for what the root helper copies out of `artifacts/` |
 | `/var/lib/ha-deploy-build/<id>/` | root 0711, job dir root:deploy-build-`<id>` 0750 | release-mode build scratch: `src/` (root, read-only), `out/` and `home/` (`deploy-build-<id>` 0700); emptied after every build |
@@ -126,6 +125,7 @@ ha-deploy itself is behind a green `main` (see [Knowing when ha-deploy is behind
 | `/opt/<name>/releases/<sha>/` | root 0755 | release mode: one built release, with `COMMIT` and `.ha-deploy/app.toml`; the current and previous ones are kept |
 | `/opt/<name>/current` | root | release mode: link to `releases/<sha>`, switched atomically |
 | `/var/backups/ha-deploy/<id>/` | root 0700 | pre-deploy snapshots (the last 5, and the first of each day for 7 days): SQLite files in recipe mode, whole data directories in release mode |
+| `/var/backups/ha-deploy/<id>/init.d/` | root 0700 | release mode: the init scripts `adopt` replaced, kept for a hand recovery |
 | `/var/log/ha-deploy/listener.log`, `/var/log/ha-deploy/<id>/` | deploy | listener and per-job logs; per project, the newest 200 job logs and the newest 20 of `status`, for at most 90 days |
 
 ## Trust model
@@ -207,7 +207,7 @@ The first release-mode deploy has nothing to roll back to, so it is done by hand
 3. `su -s /bin/sh deploy -c 'ha-deploy adopt <id>'`. It reads the commit the running app reports
    on its health URL; when the old install reports none, pass the installed commit with
    `--sha <sha>`. It prints each step: fetch, build, apply_system (which installs the new init
-   script, after saving the old one under `/var/lib/ha-deploy/<id>/adopt/`), snapshot, activate,
+   script, after saving the old one under `/var/backups/ha-deploy/<id>/init.d/`), snapshot, activate,
    migrate, restart, verify.
 4. On success the state file says `adopted` and automatic deploys can start. Make sure the
    service starts at boot, which stays a hand step: `rc-update add <service> default`.
@@ -215,7 +215,7 @@ The first release-mode deploy has nothing to roll back to, so it is done by hand
    them by hand once the app has run from `current` for a while.
 
 On a failure `adopt` stops and undoes nothing. Its last lines say what to put back: the saved
-init scripts (copy each to `/etc/init.d/<service>` as root, after reading it), the snapshot of
+init scripts (copy each to `/etc/init.d/<service>` as root), the snapshot of
 the data taken before the switch (`/var/backups/ha-deploy/<id>/<name>/`), and the services to
 restart. Fix the cause and run `adopt` again; it is refused only once a release is running.
 

@@ -827,6 +827,25 @@ def _step_into(fd: int, name: str) -> int:
     return nfd
 
 
+def _save_init_scripts(p: reg.Project, init: dict[str, bytes]) -> None:
+    """Before an adoption replaces the init scripts of the old install, keep them for a recovery by
+    hand. Here, and not in release.py, because root copies them back: deploy must not hold them."""
+    base = os.path.join(BACKUP_DIR, p.id)
+    for service, data in init.items():
+        try:
+            with os.fdopen(os.open(os.path.join(INITD, service), _O_FILE), "rb") as f:
+                old = f.read(MAX_SCRIPT)
+        except OSError:                             # none, or a link: nothing of the old install's
+            continue
+        saved = os.path.join(base, "init.d", service)
+        if old == data or os.path.lexists(saved):   # the first attempt holds the original
+            continue
+        for d in (base, os.path.dirname(saved)):
+            os.makedirs(d, mode=0o700, exist_ok=True)
+        with os.fdopen(os.open(saved, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600), "wb") as f:
+            f.write(old)
+
+
 def apply_system(pid: str) -> int:
     p = _project(pid)
     with _staged() as stage:
@@ -866,6 +885,8 @@ def apply_system(pid: str) -> int:
         _check([APK, "add", "--no-cache", *missing], "apk add", APK_TIMEOUT)
         changed.add("packages")
 
+    if _current_sha(p) is None:
+        _save_init_scripts(p, init)
     for service, data in init.items():
         if _install(os.path.join(INITD, service), data, 0o755):
             changed.add("init_script")

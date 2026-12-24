@@ -339,29 +339,6 @@ def manual_rollback(job: Job) -> Outcome:
 
 # ---------------------------------------------------------------- adopt
 
-INITD = "/etc/init.d"
-
-
-def _save_init_scripts(job: Job, m: mf.Manifest) -> list[str]:
-    """Copy the init scripts apply-system is about to replace, so a failed adoption can put the
-    old ones back by hand. Returns the saved paths."""
-    saved = []
-    d = os.path.join(jobs.project_dir(job.p), "adopt")
-    for s in m.services:
-        src = _host(os.path.join(INITD, s))
-        if not os.path.isfile(src):
-            continue
-        os.makedirs(d, exist_ok=True)
-        dst = os.path.join(d, f"{s}.initd")
-        with open(src, "rb") as fin:
-            data = fin.read(1024 * 1024)
-        if not os.path.exists(dst):             # the first attempt holds the original
-            with open(dst, "wb") as fout:
-                fout.write(data)
-        saved.append(dst)
-    return saved
-
-
 def adopt(job: Job, sha: str | None) -> Outcome:
     """Bring an app installed the old way into release mode. Attended: it builds release zero
     from the commit the app reports (or `sha`), applies the system side, snapshots, switches,
@@ -392,7 +369,7 @@ def adopt(job: Job, sha: str | None) -> Outcome:
 
 def _adopt(job: Job, ref: str) -> Outcome:
     p = job.p
-    sha, snap, saved, switched = ref, None, [], False
+    sha, snap, switched = ref, None, False
 
     def fetch():
         nonlocal sha
@@ -404,7 +381,6 @@ def _adopt(job: Job, ref: str) -> Outcome:
     try:
         _step(job, "fetch", fetch)
         m = _step(job, "build", lambda: (_verb(job, "build", sha), _manifest(job, sha))[1])
-        saved = _save_init_scripts(job, m)
         changed = _step(job, "apply_system", lambda: _apply_system(job, sha))
         snap = _step(job, "snapshot", lambda: _snapshot(job, sha))
         switched = True
@@ -414,9 +390,9 @@ def _adopt(job: Job, ref: str) -> Outcome:
         _step(job, "verify", lambda: _verify(job, sha, m))
     except _StepError as e:
         how = [f"adoption of {p.id} stopped at {e.step}: {e}"]
-        if saved and e.step != "build":
-            how.append("the init scripts it replaced are saved as " + ", ".join(saved)
-                       + "; as root, check them and copy each back to /etc/init.d/<service>")
+        if e.step not in ("fetch", "build"):
+            how.append(f"an init script it replaced is saved as /var/backups/ha-deploy/{p.id}/init.d/<service>; "
+                       "as root, copy it back to /etc/init.d/<service>")
         if switched:
             how.append(f"{p.dest}/current now points at releases/{sha}; the previous install is "
                        f"untouched in {p.dest} (everything outside releases/ and current)")

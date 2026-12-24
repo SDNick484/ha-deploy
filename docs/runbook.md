@@ -120,14 +120,14 @@ saved init scripts and snapshot it made.
 **What to check**
 - The step and its error. A failure before `snapshot` has changed no data. A failure from `activate`
   on has switched `current` and may have restarted the service.
-- The init scripts `adopt` replaced, kept under `/var/lib/ha-deploy/sample/adopt/`, and the snapshot
+- The init scripts `adopt` replaced, kept under `/var/backups/ha-deploy/sample/init.d/`, and the snapshot
   taken before the switch under `/var/backups/ha-deploy/sample/`.
 - The old install under `/opt/<name>` (beside `releases/` and `current`) is untouched.
 
 **Commands, in order**
 1. Fix the cause the log names (a missing package, a wrong `health=` URL, a manifest that does not
    build).
-2. If the app is not working: as root, read each saved init script and copy the one you want back to
+2. If the app is not working: as root, copy the saved init script you want back to
    `/etc/init.d/sample`, restore the snapshot into the data directories if the data changed, and
    `rc-service sample restart`.
 3. `ha-deploy adopt sample` again, or with `--sha <commit>` when the app does not report one. A

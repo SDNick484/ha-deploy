@@ -1456,3 +1456,24 @@ def test_restore_removes_a_very_deep_tree(live, few_descriptors):
     _deep(live.data / "deep")
     assert rootrel.restore("sample") == 0
     assert not (live.data / "deep").exists() and (live.data / "notes.txt").exists()
+
+
+# ---------------------------------------------------------------- the init script an adoption replaces
+
+def test_an_adoption_saves_the_init_script_it_replaces(built, capsys):
+    script = built.initd / "sample"
+    script.write_text("#!/sbin/openrc-run\n# the old install\n")
+    rootrel.apply_system("sample")
+    saved = built.backups / "sample" / "init.d" / "sample"
+    assert saved.read_text() == "#!/sbin/openrc-run\n# the old install\n"
+    assert stat.S_IMODE(saved.stat().st_mode) == 0o600 and "current/app.py" in script.read_text()
+    script.write_text("#!/sbin/openrc-run\n# changed by a second attempt\n")
+    rootrel.apply_system("sample")                          # the first attempt holds the original
+    assert "the old install" in saved.read_text()
+
+
+def test_a_later_deploy_saves_no_init_script(built):
+    os.symlink(f"releases/{SHA}", built.dest / "current")
+    (built.initd / "sample").write_text("#!/sbin/openrc-run\n# the release before\n")
+    rootrel.apply_system("sample")
+    assert not (built.backups / "sample" / "init.d").exists()
