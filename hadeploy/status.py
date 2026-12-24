@@ -51,9 +51,9 @@ RESULTS = ("deployed", "rolled_back", "rollback_failed", "failed_before_switch",
 WAIT_REASONS = ("ci_pending", "ci_missing", "ci_failed", "needs_registry_edit")
 HOLD_BY = ("ha", "cli", "label")
 SYSTEM_PARTS = ("user", "packages", "init_script", "cron", "dirs")
-SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-STEP_RE = re.compile(r"^[a-z_]{1,40}$")
-TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
+STEP_RE = re.compile(r"^[a-z_]{1,40}\Z")
+TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
 FIELDS = ("running", "previous", "target", "result", "result_at", "failed_sha", "failed_step",
           "bad", "waiting", "hold", "system_changed", "commits", "log")
 

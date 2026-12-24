@@ -27,7 +27,7 @@ from dataclasses import dataclass
 
 MAX_BODY = 4096
 POLL_EVERY = 2
-COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
+COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}\Z")
 ANSWERED = (200, 503)
 
 

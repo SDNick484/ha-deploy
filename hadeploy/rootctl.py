@@ -34,7 +34,7 @@ from . import dbcopy
 from . import registry as reg
 from . import wheel
 
-SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 RELEASE_VERBS = ("build", "apply-system", "snapshot", "restore", "activate", "migrate")
 KEEP_BACKUPS = 5
 MAX_ARTIFACT = 1024 * 1024 * 1024  # 1 GiB
