@@ -19,6 +19,7 @@ import io
 import json
 import logging
 import os
+import re
 import selectors
 import shutil
 import signal
@@ -50,6 +51,15 @@ class StepFailed(Exception):  # noqa: N818 - public name, used across modules an
 
 class Busy(Exception):  # noqa: N818 - public name, used across modules and tests
     pass
+
+
+_CONTROL = re.compile("[\x00-\x08\x0a-\x1f\x7f-\x9f]")        # all but the tab
+
+
+def printable(text: str) -> str:
+    """`text` with its control characters spelled out. Commands print what a repository chose, and an
+    escape sequence in it could rewrite the terminal of whoever reads the log."""
+    return _CONTROL.sub(lambda m: f"\\x{ord(m[0]):02x}", text)
 
 
 def utcnow() -> str:
@@ -215,7 +225,7 @@ class Job:
 
     # -- logging / publishing
     def log(self, line: str) -> None:
-        line = line.rstrip()
+        line = printable(line.rstrip())
         self._log.write(f"{dt.datetime.now().strftime('%H:%M:%S')} {line}\n")
         if self.echo:
             print(line, flush=True)
@@ -357,7 +367,7 @@ class Job:
             self.status = "succeeded"
             self.log(f"== {self.action} succeeded")
         except StepFailed as e:
-            self.status, self.error = "failed", str(e)
+            self.status, self.error = "failed", printable(str(e))
             self.log(f"== {self.action} FAILED: {e}")
         except Exception as e:  # noqa: BLE001 - never leave a job "running"
             self.status, self.error = "failed", f"internal error: {e!r}"

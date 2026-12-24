@@ -36,6 +36,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Fixed
 
+- Control characters in the output of a build, a test, or a migration are written as `\x1b` in the job log, the state, and on the terminal, so a repository cannot send escape sequences to whoever reads them.
 - A value that ends in a newline, such as a commit in `request.json`, no longer passes the checks, which would have left a `current` link that blocks every later deploy.
 - A health check ends at its time limit even when the app keeps sending its answer a byte at a time, so one app can no longer hold the build lock and stop every other deploy.
 - The database backup before a recipe-mode deploy copies each file without following links and without SQLite opening the app's directory as root, and it removes an unfinished backup.

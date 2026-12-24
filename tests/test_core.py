@@ -1038,3 +1038,23 @@ def test_check_fails_on_an_unusable_ca_and_warns_about_tls_on_the_plain_port(mon
     good = tmp_path / "ca.pem"
     good.write_text("x")
     assert cli.cmd_check({}, {**bad, "MQTT_CA": str(good)}) == 0
+
+
+# ---------------------------------------------------------------- what a job writes, and what it leaves behind
+
+def test_control_characters_never_reach_the_log_the_terminal_or_the_state(runner, capsys):
+    runner.echo = True
+    raw = runner.run(["printf", "a\\033]0;title\\007b\\tc\\302\\233d\\rE\\n"])
+    assert raw == ["a\033]0;title\007b\tc\x9bd", "E"]             # the caller still gets the real output
+    shown = capsys.readouterr().out
+    runner._log.flush()
+    with open(runner.logfile, encoding="utf-8") as f:
+        logged = f.read()
+    for text in (shown, logged, "\n".join(runner.tail)):
+        assert "a\\x1b]0;title\\x07b\tc\\x9bd" in text
+        assert not re.search("[\x00-\x08\x0b-\x1f\x7f-\x9f]", text)
+
+
+def test_an_error_message_carries_no_control_characters(runner, monkeypatch):
+    monkeypatch.setattr(runner, "do_build", lambda: (_ for _ in ()).throw(jobs.StepFailed("bad \033[2Jname")))
+    assert runner.execute()["error"] == "bad \\x1b[2Jname"
