@@ -302,4 +302,16 @@ as_deploy "ha-deploy poll" >/dev/null 2>&1 || fail "poll exited non-zero with no
 	fail "self.json with no COMMIT is: $(cat $SELF)"
 ok "a dirty checkout removes the record, and the poll then reports unknown"
 
+step "8. the daily cleanup deletes as deploy, so it cannot be led outside deploy's directories"
+su-exec deploy mkdir -p /var/log/ha-deploy/sample
+mkdir -p /var/log/ha-deploy/roots
+touch -d 2020-01-01 /var/log/ha-deploy/sample/old.log /var/log/ha-deploy/roots/old.log
+su-exec deploy touch /var/log/ha-deploy/sample/new.log
+sh /etc/periodic/daily/ha-deploy-cleanup || true
+[ ! -e /var/log/ha-deploy/sample/old.log ] || fail "the cleanup left an old job log"
+[ -e /var/log/ha-deploy/sample/new.log ] || fail "the cleanup deleted a new job log"
+[ -e /var/log/ha-deploy/roots/old.log ] || fail "the cleanup runs as root"
+rm -rf /var/log/ha-deploy/roots
+ok "old job logs are deleted, and only where deploy may"
+
 printf '\nALL OK\n'
