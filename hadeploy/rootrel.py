@@ -13,9 +13,10 @@ Every verb takes one registered project id and nothing else. What it needs beyon
 from root-owned files (the registry, a release directory this helper wrote) or is hostile input
 and validated as such:
 
-- artifacts/<id>/request.json and source.tar are written by `deploy`. They are opened without
-  following links, through a directory descriptor that was itself opened without following
-  links, size-capped, and copied into root-only staging before use.
+- artifacts/<id>/request.json is written by `deploy`. It is opened without following links,
+  through a directory descriptor that was itself opened without following links, size-capped,
+  and copied into root-only staging before use. It names a commit and a snapshot, no more: the
+  source of a release comes from GitHub (hadeploy/mirror.py), never from `deploy`.
 - Data directories are owned by the app's service user. They are walked through directory
   descriptors without following any link; sockets, FIFOs, devices, and links are not copied;
   restore writes each file under a fresh name and renames it into place, so a link the app
@@ -56,6 +57,7 @@ import time
 
 from . import APK, BACKUP_DIR, BUILD_DIR, BUILD_USER, RC_SERVICE, REGISTRY, ROOT_TMP, STATE_DIR, SU_EXEC
 from . import manifest as mf
+from . import mirror
 from . import registry as reg
 from . import rootctl
 
@@ -547,19 +549,17 @@ def _place_script(src_fd: int, rel: str, tree: str, *, executable: bool) -> None
     os.chmod(target, 0o755 if st.st_mode & 0o100 else 0o644)
 
 
-def _extract_source(p: reg.Project, stage: str, src: str) -> None:
-    dfd = _open_dir(os.path.join(STATE_DIR, "artifacts", p.id))
+def _extract_source(p: reg.Project, sha: str, stage: str, src: str) -> None:
+    """Unpack commit `sha`, as root itself got it from the pinned repository, into `src`."""
     local = os.path.join(stage, "source.tar")
     try:
-        rootctl._copy_untrusted(f"/proc/self/fd/{dfd}/source.tar", local)
-    except rootctl.PromoteError as e:
-        raise RelError(f"source.tar: {_why(e)}") from None
-    finally:
-        os.close(dfd)
+        mirror.export(p, sha, local, run=_run, ids=_ids)
+    except mirror.MirrorError as e:
+        raise RelError(str(e)) from None
     with tarfile.open(local, "r:") as t:
         members = t.getmembers()
         if sum(m.size for m in members if m.isreg()) > MAX_RELEASE:
-            raise RelError(f"source.tar unpacks to more than {MAX_RELEASE} bytes")
+            raise RelError(f"the commit unpacks to more than {MAX_RELEASE} bytes")
         os.mkdir(src, 0o755)
         t.extractall(src, filter="data")
     rootctl._normalise_tree(src)
@@ -590,7 +590,7 @@ def build(pid: str) -> int:
             os.chown(scratch, 0, build_gid)
             os.chmod(scratch, 0o750)
             src, out, home = (os.path.join(scratch, d) for d in ("src", "out", "home"))
-            _extract_source(p, stage, src)
+            _extract_source(p, sha, stage, src)
 
             # Check the manifest at this commit before anything from the repo runs.
             src_fd = _open_dir(src)
@@ -651,7 +651,8 @@ def build(pid: str) -> int:
 
 def _check(argv: list[str], what: str, timeout: int) -> None:
     try:
-        r = _run(argv, stdin=subprocess.DEVNULL, timeout=timeout, start_new_session=True)
+        # From /, not from where the caller stood: apk takes a name ending in .apk as a local file.
+        r = _run(argv, stdin=subprocess.DEVNULL, timeout=timeout, start_new_session=True, cwd="/")
     except subprocess.TimeoutExpired:
         raise RelError(f"{what} timed out after {timeout} s: {' '.join(argv)}") from None
     if r.returncode != 0:
@@ -661,7 +662,7 @@ def _check(argv: list[str], what: str, timeout: int) -> None:
 def _apk_has(pkg: str) -> bool:
     try:
         r = _run([APK, "info", "-e", pkg], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                 stderr=subprocess.DEVNULL, timeout=APK_INFO_TIMEOUT, start_new_session=True)
+                 stderr=subprocess.DEVNULL, timeout=APK_INFO_TIMEOUT, start_new_session=True, cwd="/")
     except subprocess.TimeoutExpired:
         raise RelError(f"apk info -e {pkg} timed out after {APK_INFO_TIMEOUT} s") from None
     return r.returncode == 0

@@ -89,6 +89,10 @@ git_deploy "-C $WORK commit -q -am C"
 C=$(as_deploy "git -C $WORK rev-parse HEAD")
 git_deploy "-C $WORK push -q $ORIGIN $A:refs/heads/main"
 git_deploy "clone -q $ORIGIN $CHECKOUT"
+# The root helper fetches the pinned repository from GitHub. Root's own git configuration, which
+# deploy cannot write, serves that URL from the local bare repository.
+git config --system "url.file://$ORIGIN.insteadOf" https://github.com/example/app.git
+git config --system --add safe.directory "$ORIGIN"
 echo "A=$A B=$B C=$C"
 
 step "1. adopt sample --sha A"
@@ -167,6 +171,30 @@ if as_deploy "doas -n /opt/ha-deploy/bin/ha-deploy-root build sample extra" 2>/d
 	fail "doas let deploy run the helper with an extra argument"
 fi
 ok "ha-deploy-root build sample extra exits 2, and doas refuses it to deploy"
+
+step "5b. deploy cannot get root to install anything that was not merged"
+as_deploy "sed -i 's/^description=.*/description=\"FORGED\"/' $CHECKOUT/deploy/sample.initd"
+git_deploy "-C $CHECKOUT commit -q -am forged"
+FORGED=$(as_deploy "git -C $CHECKOUT rev-parse HEAD")
+ART=/var/lib/ha-deploy/artifacts/sample
+for sha in "$FORGED" "$(echo "$FORGED" | tr 0-9a-f 1-9a-f0)"; do
+	# the forged tree under its own commit, and under one that does not exist
+	as_deploy "git -C $CHECKOUT archive --format=tar -o $ART/source.tar $FORGED"
+	as_deploy "echo '{\"id\": \"sample\", \"sha\": \"$sha\"}' >$ART/request.json"
+	if as_deploy "doas -n /opt/ha-deploy/bin/ha-deploy-root build sample" >/tmp/forged.out 2>&1; then
+		cat /tmp/forged.out; fail "the root helper built a commit that is not on the branch"
+	fi
+	grep -q 'is not on main of example/app' /tmp/forged.out || { cat /tmp/forged.out; fail "refused for another reason"; }
+	[ ! -e "/opt/sample/releases/$sha" ] || fail "the forged release exists"
+done
+for u in deploy deploy-build; do
+	if su-exec "$u" ls /var/lib/ha-deploy-fetch/sample.git >/dev/null 2>&1; then fail "$u can read the mirror"; fi
+	if su-exec "$u" touch /var/lib/ha-deploy-fetch/x 2>/dev/null; then fail "$u can write beside the mirror"; fi
+done
+as_deploy "rm -f $ART/source.tar"
+git_deploy "-C $CHECKOUT reset -q --hard origin/main"
+[ "$(health_commit)" = "$B" ] || fail "the refused builds changed what runs"
+ok "a commit that is not on the pinned branch is refused, whatever deploy hands over"
 
 step "6. install.sh: a fresh install has the generic identity, and an upgrade keeps an older one"
 ENVF=/etc/ha-deploy/ha-deploy.env

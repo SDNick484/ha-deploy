@@ -23,6 +23,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 ### Changed
 
 - The `wheel` recipe unpacks the wheel into the venv with the deployer's own code instead of running the venv's `pip` as root.
+- The release-mode `build` verb fetches the commit itself from the pinned `repo=` and `branch=`, as the new user `deploy-fetch`, and refuses a commit that is not on that branch, so an init script or a manifest can no longer come from the deploy user; run `install.sh` to create the user, and set `ssh_key=` for a private repository.
 - The poll judges and deploys the newest commit that changes something outside `ignore_paths`, so data commits on top of a code change no longer block its deploy (#32).
 - `binary_sensor.deploy_<oid>_update` of a release-mode project is off when the poll found that only `ignore_paths` changed, instead of on until the next deploy (#32).
 - Every MQTT client is built in one place (`hadeploy/mqttclient.py`), so `ha-deploy pub` honours `MQTT_TLS`, and a new `MQTT_CA` setting names a private CA file (#23).

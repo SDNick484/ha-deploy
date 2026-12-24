@@ -7,8 +7,9 @@ every verb that reads it.
 
 A deploy of <new> over the running <old>:
 
-    fetch         git fetch, then `git archive` of exactly <new> into artifacts/<id>/source.tar
-    build         root verb: build <new> as deploy-build into /opt/<name>/releases/<new>
+    fetch         git fetch, to know what is new
+    build         root verb: get <new> from the pinned repo (never from here), and build it as
+                  deploy-build into /opt/<name>/releases/<new>
     apply_system  root verb: user, packages, init scripts, cron, and directories from <new>
     snapshot      root verb: copy the data directories, while <old> is still serving
     activate      root verb: point /opt/<name>/current at <new>
@@ -37,6 +38,8 @@ from .jobs import DOAS, Job, StepFailed
 STEPS = ("fetch", "build", "apply_system", "snapshot", "activate", "migrate", "restart", "verify")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SNAP_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{7}$")
+# The helper stops the fetch after 5 minutes a try and the build after 15, and says which it was.
+BUILD_VERB_TIMEOUT = 2100
 KEEP_SNAPSHOTS = 5          # the root helper keeps this many; the names are remembered here
 ROOT = "/"                  # tests move it; the release tree is world-readable, so deploy reads it
 
@@ -98,7 +101,8 @@ def _request(job: Job, sha: str, snapshot: str | None = None) -> None:
 
 def _verb(job: Job, verb: str, sha: str, snapshot: str | None = None) -> list[str]:
     _request(job, sha, snapshot)
-    return job.run([DOAS, "-n", ROOT_HELPER, verb, job.p.id])
+    kw = {"timeout": BUILD_VERB_TIMEOUT} if verb == "build" else {}
+    return job.run([DOAS, "-n", ROOT_HELPER, verb, job.p.id], **kw)
 
 
 def _manifest(job: Job, sha: str) -> mf.Manifest:
@@ -110,18 +114,6 @@ def _manifest(job: Job, sha: str) -> mf.Manifest:
         return mf.parse(text.decode("utf-8"))
     except (OSError, UnicodeDecodeError, mf.ManifestError) as e:
         raise StepFailed(f"cannot read the manifest of release {sha[:7]}: {e}") from None
-
-
-def _fetch(job: Job, sha: str) -> None:
-    job.fetch()
-    _archive(job, sha)
-
-
-def _archive(job: Job, sha: str) -> None:
-    """source.tar for the build verb: `git archive` of exactly `sha`, never the working tree."""
-    out = os.path.join(jobs.artifact_dir(job.p), "source.tar")
-    os.makedirs(os.path.dirname(out), mode=0o750, exist_ok=True)
-    job.run(["git", "-C", job.p.src, "archive", "--format=tar", "-o", out, sha])
 
 
 def _apply_system(job: Job, sha: str) -> list[str]:
@@ -226,7 +218,7 @@ def deploy(job: Job, sha: str) -> Outcome:
 def _deploy(job: Job, sha: str, old: str, st: dict) -> Outcome:
     p = job.p
     try:
-        _step(job, "fetch", lambda: _fetch(job, sha))
+        _step(job, "fetch", job.fetch)
         m = _step(job, "build", lambda: (_verb(job, "build", sha), _manifest(job, sha))[1])
         changed = _step(job, "apply_system", lambda: _apply_system(job, sha))
         snap = _step(job, "snapshot", lambda: _snapshot(job, sha))
@@ -329,7 +321,7 @@ def manual_rollback(job: Job) -> Outcome:
     status.deploying(p, True)
     try:
         try:
-            _step(job, "fetch", lambda: _fetch(job, to))
+            _step(job, "fetch", job.fetch)
             _step(job, "build", lambda: _verb(job, "build", to))   # prints `exists` when still kept
         except _StepError as e:
             raise StepFailed(f"cannot rebuild {to[:7]} to roll back to: {e}") from None
@@ -401,7 +393,6 @@ def _adopt(job: Job, ref: str) -> Outcome:
         sha = jobs.git(p, "rev-parse", "--verify", f"{ref}^{{commit}}")
         _check_sha(sha)
         job.log(f"release zero is {sha}")
-        _archive(job, sha)
 
     try:
         _step(job, "fetch", fetch)
@@ -443,5 +434,5 @@ def build_only(job: Job, sha: str) -> None:
     without switching to it."""
     _require(job)
     _check_sha(sha)
-    _fetch(job, sha)
+    job.fetch()
     _verb(job, "build", sha)

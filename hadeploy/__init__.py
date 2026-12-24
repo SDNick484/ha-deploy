@@ -22,6 +22,8 @@ DEPLOY_USER = "deploy"
 # Release mode (see hadeploy/rootrel.py).
 BUILD_USER = "deploy-build"               # runs repo build commands, nothing else
 BUILD_DIR = "/var/lib/ha-deploy-build"    # root-owned 0711: per-job scratch owned by deploy-build
+FETCH_USER = "deploy-fetch"               # runs root's own git fetches, nothing else
+FETCH_DIR = "/var/lib/ha-deploy-fetch"    # root-owned 0711: <id>.git, owned by deploy-fetch
 STATUS_DIR = "/var/lib/ha-deploy-status"  # deploy-owned 0755: public per-app state files (0644)
 SU_EXEC = "/sbin/su-exec"
 APK = "/sbin/apk"

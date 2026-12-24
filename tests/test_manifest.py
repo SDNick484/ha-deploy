@@ -58,6 +58,7 @@ def test_parse_full():
     ('service_user = "root"', "service_user"),
     ('service_user = "deploy"', "service_user"),
     ('service_user = "deploy-build"', "service_user"),
+    ('service_user = "deploy-fetch"', "service_user"),
     ('service_user = "Bad User"', "service_user"),
     ('services = ["../x"]', "service"),
     ('services = []', "service"),

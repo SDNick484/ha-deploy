@@ -52,7 +52,7 @@ Unknown keys are an error, and so is a wrong type. The file is at most 64 KiB.
 | Field | Required | Meaning |
 |---|---|---|
 | `schema` | yes | The integer `1`. Any other value is refused. |
-| `service_user` | yes | The unprivileged user the services run as, for example `"sample"`. Matches `^[a-z_][a-z0-9_-]{0,31}$` and is never `root`, `deploy`, or `deploy-build`. Must equal the registry's `user=`. |
+| `service_user` | yes | The unprivileged user the services run as, for example `"sample"`. Matches `^[a-z_][a-z0-9_-]{0,31}$` and is never `root`, `deploy`, `deploy-build`, or `deploy-fetch`. Must equal the registry's `user=`. |
 | `services` | yes | Non-empty list of OpenRC service names, for example `["sample", "sample-worker"]`. Each matches `^[a-z0-9][a-z0-9._-]{0,63}$`. Every one must be in the registry's `service=`. |
 | `init_scripts` | yes | Table of service name to the script's path in the repo, for example `sample = "deploy/sample.initd"`. Exactly one entry per service, no extras. Installed as `/etc/init.d/<service>`. |
 | `apk_packages` | no | Alpine packages to install if missing, for example `["python3", "sqlite"]`. Each matches `^[a-z0-9][a-z0-9+._-]{0,63}$`. Packages are added, never removed, and a rollback never removes them. Default none. |
@@ -82,7 +82,8 @@ sample name="Sample" mode=release repo=example/app src=/srv/apps/app dest=/opt/s
 | Key | Meaning |
 |---|---|
 | `mode=release` | Opt in. The default, `mode=recipe`, keeps the older `copy`, `node`, and `wheel` recipes. |
-| `repo` | `owner/name` on GitHub. |
+| `repo` | `owner/name` on GitHub. Root fetches it itself and builds only commits on `branch`. |
+| `ssh_key` | A read-only deploy key under `/etc/ha-deploy/keys/`. Required for a private repository. |
 | `user` | The one service user the manifest may name. |
 | `service` | Comma separated service names the manifest may use. |
 | `health` | The loopback health URL. |

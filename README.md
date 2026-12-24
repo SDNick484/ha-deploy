@@ -114,9 +114,10 @@ ha-deploy itself is behind a green `main` (see [Knowing when ha-deploy is behind
 | `/etc/crontabs/deploy` | root 0600 | the poll's cron line; created once by `install.sh`, never overwritten |
 | `/etc/logrotate.d/ha-deploy` | root | weekly rotation of `listener.log` and `poll.log`; written by `install.sh`, checked with `logrotate -d` |
 | `/var/lib/ha-deploy/<id>/adopt/` | deploy | release mode: the init scripts `adopt` replaced, kept for a hand recovery |
-| `/var/lib/ha-deploy/artifacts/<id>/` | deploy | recipe mode: the built artifact; release mode: `request.json` and `source.tar` for the root verbs |
+| `/var/lib/ha-deploy/artifacts/<id>/` | deploy | recipe mode: the built artifact; release mode: `request.json` for the root verbs |
 | `/var/lib/ha-deploy-root/` | root 0700 | staging for what the root helper copies out of `artifacts/` |
 | `/var/lib/ha-deploy-build/<id>/` | root 0711, job dir root:deploy-build 0750 | release-mode build scratch: `src/` (root, read-only), `out/` and `home/` (deploy-build 0700); emptied after every build |
+| `/var/lib/ha-deploy-fetch/<id>.git` | root 0711, repo deploy-fetch 0700 | release mode: root's own copy of the pinned repository, which the `build` verb fetches and builds from; safe to delete, the next build fetches it again |
 | `/var/lib/ha-deploy-status/` | deploy 0755 | public state: `<id>.json` (release mode, files 0644), `<id>.deploying` while a deploy runs, `heartbeat.json`, `self.json` (whether ha-deploy is behind a green `main`; see [Knowing when ha-deploy is behind](#knowing-when-ha-deploy-is-behind)), and `registry.json` (every project's mode; see [Registry summary](#registry-summary)) |
 | `/opt/<name>/releases/<sha>/` | root 0755 | release mode: one built release, with `COMMIT` and `.ha-deploy/app.toml`; the current and previous ones are kept |
 | `/opt/<name>/current` | root | release mode: link to `releases/<sha>`, switched atomically |
@@ -131,13 +132,21 @@ the root-owned registry, each with exact arguments: `ha-deploy-root <verb> <id>`
 Everything `deploy` can write (`/var/lib/ha-deploy/artifacts/<id>/`) is hostile input: it is
 opened without following links, size-capped, and copied into root-only staging first. No code
 from an app repository runs as root, except a release-mode app's init script, which OpenRC runs.
+That script is why root does not take a release's source from `deploy`: the helper fetches the
+repository and branch that the registry pins, and builds only a commit that is on that branch. Who
+can push to that branch can therefore run code as root on this host. `deploy` cannot.
+
+The helper's fetch goes over https, or over ssh with the project's `ssh_key=`, which a private
+repository needs. It checks GitHub's host keys against the ones built into ha-deploy. A proxy goes
+in `/etc/gitconfig`. After a force push, a commit that left the branch can be rolled back to only
+while its release directory is still there.
 
 Release mode adds six verbs. `deploy` names the commit in `artifacts/<id>/request.json`
 (`{"id", "sha", "snapshot"}`), because a doas rule cannot carry it.
 
 | verb | what it does |
 |---|---|
-| `build` | Refuses to start with less than 1 GiB free on the filesystem of the releases or of the build scratch directory. Unpacks `source.tar` (a `git archive` of the SHA) read-only, checks `deploy/app.toml` against the registry's pins before running anything, then runs the manifest's `build` as `deploy-build` with only `PATH`, `HOME`, `HADEPLOY_OUT`, and `HADEPLOY_SHA` set, for at most 15 minutes at lowered CPU priority and idle I/O priority, then kills every process still running as `deploy-build`. The output is copied, never moved, into a new root-owned `releases/<sha>`: links that leave the tree, anything that is not a file, directory, or link, files `deploy-build` did not write, and more than 2 GiB are refused, and setuid bits are dropped. Prints `exists` when that release is already built. |
+| `build` | Refuses to start with less than 1 GiB free on the filesystem of the releases or of the build scratch directory. Fetches the registry's `repo=` and `branch=` from GitHub as `deploy-fetch`, refuses a SHA that is not on that branch, unpacks it read-only, checks `deploy/app.toml` against the registry's pins before running anything, then runs the manifest's `build` as `deploy-build` with only `PATH`, `HOME`, `HADEPLOY_OUT`, and `HADEPLOY_SHA` set, for at most 15 minutes at lowered CPU priority and idle I/O priority, then kills every process still running as `deploy-build`. The output is copied, never moved, into a new root-owned `releases/<sha>`: links that leave the tree, anything that is not a file, directory, or link, files `deploy-build` did not write, and more than 2 GiB are refused, and setuid bits are dropped. Prints `exists` when that release is already built. |
 | `apply-system` | From the requested release's manifest: creates the service user and group when missing, adds missing apk packages (never removes one), installs init scripts as `/etc/init.d/<service>`, writes `/etc/periodic/<period>/<id>-<name>` cron files that run the script from `current` as the service user, removes cron files it wrote for this project that left the manifest (never a file someone else installed, whatever its name), and creates missing data and log directories (never re-owning one). Prints `{"changed": [...]}`. Never runs `rc-update`. |
 | `snapshot` | Refuses to start unless the backup filesystem has the newest snapshot's size plus 128 MiB free (256 MiB when there is none). Copies each data directory of the running release to `/var/backups/ha-deploy/<id>/<name>/<n>/`, keeping 5. SQLite files go through the online backup API, run as the service user, so a link planted under a database name reaches nothing the app cannot already read. Other files keep owner and mode; links, sockets, FIFOs, and devices are never followed or copied. Prints the name, `<YYYYmmdd>-<HHMMSS>-<sha7>`. |
 | `restore` | Stops the project's services, then makes each data directory match the requested snapshot (except `snapshot_exclude`) through directory descriptors, writing each file under a fresh name and renaming it into place, so it never writes through a link. Leaves the services stopped. |
@@ -154,8 +163,8 @@ Assistant deploy button deploy the head of `origin/<branch>`:
 
 | step | as | what |
 |---|---|---|
-| fetch | deploy | `git fetch`, then `git archive` of exactly that SHA into `artifacts/<id>/source.tar` |
-| build | root verb | build as `deploy-build` into `/opt/<name>/releases/<sha>` |
+| fetch | deploy | `git fetch`, to see what is new |
+| build | root verb | fetch that SHA from the pinned repository again, as `deploy-fetch`, and build it as `deploy-build` into `/opt/<name>/releases/<sha>` |
 | apply_system | root verb | the manifest's user, packages, init scripts, cron files, and directories |
 | snapshot | root verb | the data directories, while the old release still serves |
 | activate | root verb | `current` now points at the new release |

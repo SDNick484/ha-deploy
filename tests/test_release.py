@@ -80,8 +80,8 @@ def world(tmp_path, monkeypatch):
         if w.failing == step and sha == w.bad_sha:
             raise jobs.StepFailed(f"ha-deploy-root exited 1 ({verb})")
         if verb == "build":
-            if not (w.art / "source.tar").read_text() == f"archive of {sha}":
-                raise AssertionError("source.tar is not the archive of the requested commit")
+            # The request, read above, is all the helper gets: it fetches the source itself.
+            assert os.listdir(w.art) == [], "something besides the request was handed over"
             if not (w.releases / sha / "COMMIT").exists():
                 place(sha)
             return [f"built sample {sha[:7]}"]
@@ -109,10 +109,6 @@ def world(tmp_path, monkeypatch):
             w.git.append(argv[3:])
             if argv[3] == "fetch" and w.failing == "fetch":
                 raise jobs.StepFailed("git exited 128")
-            if argv[3] == "archive":
-                out = argv[argv.index("-o") + 1]
-                with open(out, "w") as f:
-                    f.write(f"archive of {argv[-1]}")
             return []
         if argv[:3] == [jobs.DOAS, "-n", ROOT_HELPER]:
             assert argv[4:] == ["sample"] and len(argv) == 5
@@ -194,11 +190,23 @@ def test_deploy_happy_path_runs_the_verbs_in_order(world):
     assert world.waits == [("http://127.0.0.1:8900/healthz", NEW, 30)]      # the manifest's timeout
 
 
-def test_deploy_archives_the_exact_commit_after_fetching(world):
+def test_deploy_names_the_exact_commit_and_makes_no_archive_of_it(world):
     release.deploy(world.job, NEW)
-    assert world.git[0][0] == "fetch"
-    archive = next(g for g in world.git if g[0] == "archive")
-    assert archive[-1] == NEW and "--format=tar" in archive
+    assert world.git[0][0] == "fetch" and not [g for g in world.git if g[0] == "archive"]
+    assert world.requests[0] == {"id": "sample", "sha": NEW}
+
+
+def test_the_build_verb_gets_time_for_the_fetch_and_the_build(world, monkeypatch):
+    from hadeploy import mirror, rootrel
+    limits, run = {}, world.job.run
+
+    def record(argv, **kw):
+        if argv[0] == jobs.DOAS:
+            limits[argv[3]] = kw.get("timeout", jobs.CMD_TIMEOUT)
+        return run(argv, **kw)
+    monkeypatch.setattr(world.job, "run", record)
+    release.deploy(world.job, NEW)
+    assert limits["build"] >= rootrel.BUILD_TIMEOUT + 2 * mirror.FETCH_TIMEOUT
 
 
 def test_deploy_updates_what_the_home_assistant_sensors_read(world):

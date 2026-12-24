@@ -10,6 +10,7 @@ import io
 import itertools
 import json
 import os
+import shutil
 import signal
 import socket
 import sqlite3
@@ -22,7 +23,7 @@ import types
 
 import pytest
 
-from hadeploy import SU_EXEC, registry, rootctl, rootrel
+from hadeploy import SU_EXEC, mirror, registry, rootctl, rootrel
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 SHA2 = "1111111111111111111111111111111111111111"
@@ -144,8 +145,18 @@ def world(tmp_path, monkeypatch):
     def request(sha=SHA, **extra):
         (w.art / "request.json").write_text(json.dumps({"id": "sample", "sha": sha, **extra}))
 
+    # What GitHub has at the commit. tests/test_mirror.py covers how root gets it.
+    w.github = tmp_path / "github.tar"
+    w.exports = []
+
+    def export(p, sha, tar, **kw):
+        w.exports.append((p.id, sha))
+        shutil.copyfile(w.github, tar)
+
+    monkeypatch.setattr(mirror, "export", export)
+
     def source(manifest=MANIFEST, extra=None):
-        _source_tar(w.art / "source.tar", manifest, extra)
+        _source_tar(w.github, manifest, extra)
 
     def build(sha=SHA, manifest=MANIFEST):
         source(manifest)
@@ -178,6 +189,36 @@ def test_build_places_release_with_commit_and_manifest(world):
     assert not (world.dest / "releases" / f"{SHA}.new").exists()
     for path in [rel, *rel.rglob("*")]:
         assert not os.lstat(path).st_mode & 0o022, path        # nothing group or world writable
+
+
+def test_build_takes_nothing_but_the_commit_id_from_deploy(world):
+    # F3 and F4 of the 2026-12 review: deploy could name one commit and hand over other content,
+    # with its own init script, which OpenRC runs as root.
+    forged = MANIFEST.replace('apk_packages = ["python3"]', 'apk_packages = ["evil"]')
+    _source_tar(world.art / "source.tar", forged, {"deploy/sample.initd": (b"#!/bin/sh\nevil\n", 0o755)})
+    assert rootrel.build("sample") == 0
+    assert world.exports == [("sample", SHA)]
+    assert (world.release / "deploy/sample.initd").read_bytes() == SOURCE["deploy/sample.initd"][0]
+    assert (world.release / ".ha-deploy/app.toml").read_text() == MANIFEST
+
+
+def test_build_reports_a_commit_root_cannot_get_and_leaves_nothing(world, monkeypatch):
+    def refuse(p, sha, tar, **kw):
+        raise mirror.MirrorError("commit is not on main")
+    monkeypatch.setattr(mirror, "export", refuse)
+    with pytest.raises(rootrel.RelError, match="not on main"):
+        rootrel.build("sample")
+    assert os.listdir(world.dest / "releases") == [] and not (world.build_dir / "sample").exists()
+
+
+def test_apk_does_not_run_in_the_callers_directory(world, monkeypatch, tmp_path):
+    # `apk add x.apk` installs a file from the working directory, which doas keeps from the caller.
+    monkeypatch.chdir(tmp_path)
+    world.build()
+    assert rootrel.apply_system("sample") == 0
+    for argv, kw in world.runs:
+        if argv[0] in (rootrel.APK, rootrel.ADDUSER, rootrel.ADDGROUP):
+            assert kw.get("cwd") == "/", argv
 
 
 def test_build_runs_the_manifest_command_as_the_build_user(world):
@@ -404,7 +445,7 @@ def test_artifacts_directory_symlink_is_refused(world, tmp_path):
 
 
 def test_source_tar_escaping_the_tree_is_refused(world):
-    with tarfile.open(world.art / "source.tar", "a") as t:
+    with tarfile.open(world.github, "a") as t:
         ti = tarfile.TarInfo("../../evil")
         ti.size = 1
         t.addfile(ti, io.BytesIO(b"x"))
