@@ -2,6 +2,7 @@ import dataclasses
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import tarfile
@@ -1195,3 +1196,18 @@ def test_promote_does_not_repeat_what_it_read(promotable):
     with pytest.raises(rootctl.PromoteError, match="expected one wheel .*found 2") as e:
         rootctl.promote("x")
     assert "SECRET" not in str(e.value)
+
+
+def test_the_checkout_fetch_knows_githubs_host_keys(tmp_path):
+    p = dataclasses.replace(_proj(tmp_path), ssh_key="/etc/ha-deploy/keys/x")
+    argv = shlex.split(jobs.git_env(p)["GIT_SSH_COMMAND"])
+    opts = dict(a.split("=", 1) for a in argv if "=" in a)
+    with open(opts["GlobalKnownHostsFile"], encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    pinned = {l.split()[1] for l in lines}
+    assert pinned == {"ssh-ed25519", "ecdsa-sha2-nistp256", "ssh-rsa"} and all(l.startswith("github.com ") for l in lines)
+    # A server may offer only the kinds of key that are pinned: any other kind would be a "new" key
+    # for github.com, which accept-new takes.
+    family = {"rsa-sha2-256": "ssh-rsa", "rsa-sha2-512": "ssh-rsa"}
+    assert {family.get(a, a) for a in opts["HostKeyAlgorithms"].split(",")} == pinned
+    assert opts["StrictHostKeyChecking"] == "accept-new"            # for a git host that is not GitHub

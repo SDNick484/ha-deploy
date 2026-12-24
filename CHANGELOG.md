@@ -38,6 +38,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Fixed
 
+- `deploy` checks GitHub's published SSH host keys, which now ship with ha-deploy, instead of trusting whatever key the first connection offers; another git host is still trusted on first use, and must offer an ed25519, ECDSA P-256, or RSA key.
 - The scratch of a build that left a very deep directory tree is removed, where the clean-up used to fail each time and leave the disk space in use.
 - A release-mode snapshot stops before it fills the disk, however large or sparse the app's files are, and the SQLite backup writes to a pipe, so the app's user never holds the snapshot file.
 - `promote` opens the artifact directory without following a link, stops copying a file that grows past its limit, and no longer repeats what it read in an error, so `deploy` cannot use root to read or fill what it may not.
