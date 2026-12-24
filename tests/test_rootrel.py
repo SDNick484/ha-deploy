@@ -824,24 +824,24 @@ def test_snapshot_honours_exclude(live):
     assert not (copy / "cache").exists() and (copy / "notes.txt").exists()
 
 
-def test_snapshot_keeps_five(live):
+def test_snapshot_keeps_five_and_the_first_of_the_day(live):
     names = [snap(live) for _ in range(7)]
     left = sorted(n for n in os.listdir(live.backups / "sample"))
-    assert left == names[-rootctl.KEEP_BACKUPS:] and len(left) == 5
+    assert left == [names[0], *names[-rootctl.KEEP_BACKUPS:]] and len(left) == 6
 
 
 def test_a_snapshot_the_request_names_is_not_pruned(live):
     """A manual rollback saves the current data first; that must not cost the one it goes back to."""
-    for _ in range(5):
+    for _ in range(6):
         rootrel.snapshot("sample")
-    first, *rest = _snapshot_names(live)
-    live.request(snapshot=first)
+    day, named, *rest = _snapshot_names(live)           # `day`, the first of the day, stays anyway
+    live.request(snapshot=named)
     rootrel.snapshot("sample")
     names = _snapshot_names(live)
-    assert names[0] == first and names[1:5] == rest and len(names) == 6
+    assert names[:2] == [day, named] and names[2:6] == rest and len(names) == 7
     live.request()
     rootrel.snapshot("sample")
-    assert len(_snapshot_names(live)) == 5 and first not in _snapshot_names(live)
+    assert len(_snapshot_names(live)) == 6 and named not in _snapshot_names(live)
 
 
 def test_snapshot_without_current_uses_the_requested_release(built, capsys):

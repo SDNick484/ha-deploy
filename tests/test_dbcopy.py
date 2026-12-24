@@ -1,6 +1,7 @@
 """The database backup before a promote. The database directory belongs to the app, so its names,
 links, and side files are hostile input. Apps run as subprocesses here: SQLite's locks are per
 process, so a connection in this process would not conflict with the backup's."""
+import datetime as dt
 import os
 import signal
 import sqlite3
@@ -284,3 +285,19 @@ time.sleep(60)
     p.wait()
     assert os.path.getsize(path + "-journal") > 0
     _fails(world, "app.db.*start the app")
+
+
+def test_repeated_deploys_do_not_rotate_out_the_backup_from_before_them(world):
+    world.db()
+    now = dt.datetime.now()
+    old = [f"{now - dt.timedelta(days=n):%Y%m%d}-{h}0000-aaaaaaa" for n in range(12, 0, -1) for h in ("01", "02")]
+    for name in old:
+        (world.backups / "sample" / name).mkdir(parents=True)
+    for n in range(8):                  # what repeated commands leave today
+        (world.backups / "sample" / f"{now:%Y%m%d}-00000{n}-bbbbbbb").mkdir()
+    world.backup()
+    kept = sorted(os.listdir(world.backups / "sample"))
+    firsts = [f"{now - dt.timedelta(days=n):%Y%m%d}-010000-aaaaaaa" for n in range(rootctl.KEEP_DAYS - 1, 0, -1)]
+    assert kept[:len(firsts)] == firsts
+    assert kept[len(firsts)] == f"{now:%Y%m%d}-000000-bbbbbbb"
+    assert len(kept) == len(firsts) + 1 + rootctl.KEEP_BACKUPS

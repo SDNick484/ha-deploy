@@ -38,6 +38,7 @@ from . import wheel
 SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 RELEASE_VERBS = ("build", "apply-system", "snapshot", "restore", "activate", "migrate")
 KEEP_BACKUPS = 5
+KEEP_DAYS = 7
 MAX_ARTIFACT = 1024 * 1024 * 1024  # 1 GiB
 
 
@@ -84,6 +85,18 @@ def _read_manifest(p: reg.Project, stage: str, art_fd: int) -> dict:
     return m
 
 
+def expired(names: list[str], now: dt.datetime) -> list[str]:
+    """Which of these backups or snapshots, named by time, to delete: all but the newest KEEP_BACKUPS
+    and the first of each of the last KEEP_DAYS days. Whoever can repeat a deploy can push the older
+    ones out of the first group, but not the one from before they started."""
+    names = sorted(names)
+    keep = set(names[-KEEP_BACKUPS:])
+    for back in range(KEEP_DAYS):
+        day = f"{now - dt.timedelta(days=back):%Y%m%d}-"
+        keep.update([n for n in names if n.startswith(day)][:1])
+    return [n for n in names if n not in keep]
+
+
 def backup_dbs(p: reg.Project, sha: str) -> str | None:
     """Copy every database in db_dir, which the app owns, to a new directory under BACKUP_DIR."""
     if not p.db_dir:
@@ -111,8 +124,7 @@ def backup_dbs(p: reg.Project, sha: str) -> str | None:
             raise
     finally:
         os.close(dfd)
-    runs = sorted(d for d in os.listdir(os.path.join(BACKUP_DIR, p.id)))
-    for old in runs[:-KEEP_BACKUPS]:
+    for old in expired(os.listdir(os.path.join(BACKUP_DIR, p.id)), dt.datetime.now()):
         shutil.rmtree(os.path.join(BACKUP_DIR, p.id, old), ignore_errors=True)
     print(f"backed up {len(dbs)} database(s) to {out}")
     return out

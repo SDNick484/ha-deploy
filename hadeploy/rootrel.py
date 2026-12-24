@@ -1075,8 +1075,7 @@ class _Snap:
 
 
 def _prune_snapshots(base: str, keep: str | None) -> None:
-    names = sorted(n for n in os.listdir(base) if SNAP_RE.match(n))
-    for old in names[: -rootctl.KEEP_BACKUPS]:
+    for old in rootctl.expired([n for n in os.listdir(base) if SNAP_RE.match(n)], _now()):
         if old != keep:
             _rmtree(os.path.join(base, old))
     for n in os.listdir(base):
