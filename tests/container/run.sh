@@ -230,9 +230,12 @@ find "$SELFSRC" -name __pycache__ -prune -exec rm -rf {} +
 chown -R deploy:deploy "$SELFSRC"
 git_deploy "init -q -b main $SELFSRC"
 git_deploy "init -q --bare -b main $SELFORIGIN"
-# A GitHub URL in the checkout, served from the local bare repository: the poll stays off the network.
+# A GitHub URL, served from the local bare repository by the system git config: the poll stays off the
+# network. The checkout's own config names a program, which must not run: the poll never uses it.
 git_deploy "-C $SELFSRC remote add origin https://github.com/example/ha-deploy.git"
-git_deploy "-C $SELFSRC config url.$SELFORIGIN.insteadOf https://github.com/example/ha-deploy.git"
+git config --system "url.$SELFORIGIN.insteadOf" https://github.com/example/ha-deploy
+git_deploy "-C $SELFSRC config core.sshCommand 'touch /tmp/checkout-config-ran; false'"
+git_deploy "-C $SELFSRC config url.ssh://git@checkout.example.com/.insteadOf https://github.com/"
 git_deploy "-C $SELFSRC add -A"
 git_deploy "-C $SELFSRC commit -q -m self"
 git_deploy "-C $SELFSRC push -q $SELFORIGIN main"
@@ -253,6 +256,8 @@ as_deploy "ha-deploy poll" >/tmp/poll.out 2>/tmp/poll.err || { cat /tmp/poll.err
 [ ! -s /tmp/poll.out ] || { cat /tmp/poll.out; fail "poll printed events"; }
 [ "$(python3 -c 'import json; s = json.load(open("'$SELF'")); print(s["installed"], s["latest_green"])')" = "$SELFSHA None" ] ||
 	fail "self.json after the poll is: $(cat $SELF)"
+if grep "the remote gave no head commit" /tmp/poll.err; then fail "the poll could not read the remote head"; fi
+[ ! -e /tmp/checkout-config-ran ] || fail "the poll ran a program that the checkout's git config names"
 [ "$(as_deploy "git -C $SELFSRC rev-parse HEAD")" = "$SELFSHA" ] || fail "the poll moved the checkout"
 ok "the poll read COMMIT and the remote head: installed, nothing newer, and the checkout was not touched"
 echo '# local edit' >> "$SELFSRC/hadeploy/__init__.py"

@@ -461,8 +461,8 @@ How it knows:
   A checkout with local changes, or one that is not a git clone of a GitHub repository, writes no
   file and removes an older one, and the entity then shows unknown instead of guessing. A file the
   deploy user could write is never read.
-- Once per poll run (not per project) the poll runs a read-only `git ls-remote origin refs/heads/main`
-  in that checkout and, when the head is not what is installed, asks GitHub whether its checks all
+- Once per poll run (not per project) the poll runs a read-only `git ls-remote` on
+  `https://github.com/<owner>/<name>`, without a login and never in that checkout, and, when the head is not what is installed, asks GitHub whether its checks all
   passed (with `GITHUB_TOKEN` when one is set). A green head is asked about once; any other answer
   at most once an hour per head, so a rate limit costs nothing. An unreachable remote or GitHub is
   "unknown", never "update available", and a failure here never stops the apps' deploys or the

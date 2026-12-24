@@ -16,11 +16,11 @@ checkout's `origin` URL. install.sh writes no file when the checkout is dirty or
 repository (and removes an older one), and a file that is not owned by root, or that the deploy
 user could write, is never read, so a missing or untrusted file means "unknown", never a guess.
 
-Once per poll run the poll reads it, asks the checkout's `origin` for the head of `main`
-(`git ls-remote`, read only), and, when the head is not what is installed, asks GitHub whether the
-head is green (every check passed, no required names). The answer is kept per head SHA in
-STATE_DIR/poll.json: a green head is never asked about again, anything else at most once an hour. The
-states are:
+Once per poll run the poll reads it, asks GitHub for the head of that repository's `main`
+(`git ls-remote` on its https URL, read only, never in the checkout), and, when the head is not
+what is installed, asks GitHub whether the head is green (every check passed, no required names).
+The answer is kept per head SHA in STATE_DIR/poll.json: a green head is never asked about again,
+anything else at most once an hour. The states are:
 
     behind   the head of main is green and is not what is installed
     current  the head of main is what is installed
@@ -103,22 +103,21 @@ def read_commit(path: str | None = None) -> Installed | None:
     return Installed(sha, checkout, repo)
 
 
-def remote_head(checkout: str) -> str:
-    """The head SHA of `main` on the checkout's `origin` (a read-only `git ls-remote`). Raises when unknown.
-    The checkout path comes from COMMIT, so it is root's choice; the repository may belong to another
-    user, which git refuses unless it is told this one path is safe."""
+def remote_head(repo: str) -> str:
+    """The head SHA of `main` of `owner/name` on GitHub (a read-only `git ls-remote`). Raises when unknown.
+    Git never runs in the checkout COMMIT names: root chose that path once, but whoever owns it now
+    owns its git config, and git runs the programs a config names. It runs in `/`, by URL."""
     env = {"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": STATE_DIR,
            "GIT_TERMINAL_PROMPT": "0", "LANG": "C.UTF-8"}
-    r = subprocess.run(["git", "-c", f"safe.directory={checkout}", "-C", checkout,
-                        "ls-remote", "origin", f"refs/heads/{BRANCH}"],
-                       env=env, capture_output=True, text=True, timeout=60)
+    r = subprocess.run(["git", "ls-remote", f"https://github.com/{repo}", f"refs/heads/{BRANCH}"],
+                       cwd="/", env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
         raise RuntimeError(f"git ls-remote exited {r.returncode}")
     for line in r.stdout.splitlines():
         sha, _, ref = line.partition("\t")
         if ref == f"refs/heads/{BRANCH}" and SHA_RE.match(sha):
             return sha
-    raise RuntimeError(f"origin has no branch {BRANCH}")
+    raise RuntimeError(f"{repo} has no branch {BRANCH}")
 
 
 class Probe:
@@ -127,8 +126,8 @@ class Probe:
     def commit(self) -> Installed | None:
         return read_commit()
 
-    def remote_head(self, checkout: str) -> str:
-        return remote_head(checkout)
+    def remote_head(self, repo: str) -> str:
+        return remote_head(repo)
 
 
 # ---------------------------------------------------------------- the check
@@ -141,7 +140,7 @@ def check(probe, token: str | None, fetch: github.Fetch, now: Callable[[], float
     if inst is None:
         return Result("unknown", None, None)
     try:
-        head = probe.remote_head(inst.checkout)
+        head = probe.remote_head(inst.repo)
         if not isinstance(head, str) or not SHA_RE.match(head):
             raise ValueError("not a commit")
     except Exception as e:  # noqa: BLE001 - whatever failed, the remote gave no answer
