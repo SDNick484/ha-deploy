@@ -117,9 +117,19 @@ def _one_line(s: str, limit: int = 200) -> str:
     return " ".join(str(s).split())[:limit] or "no detail"
 
 
-def _ignored(m: mf.Manifest, files: list[str]) -> bool:
-    """True when every one of `files` is one of the manifest's ignore_paths or under one."""
-    return all(any(f == ip or f.startswith(ip + "/") for ip in m.ignore_paths) for f in files)
+def _ignores(m: mf.Manifest | None, f: str) -> bool:
+    """True when `f` is one of the manifest's ignore_paths or under one, and is not something the
+    deployer itself reads, runs, or installs."""
+    if m is None or f in (mf.MANIFEST_PATH, *m.build, *(m.migrate or ()), *m.init_scripts.values(),
+                          *(job.script for job in m.cron)):
+        return False
+    return any(f == ip or f.startswith(ip + "/") for ip in m.ignore_paths)
+
+
+def _ignored(ms: tuple[mf.Manifest | None, ...], files: list[str]) -> bool:
+    """True when every manifest ignores every one of `files`. The poll passes the head's manifest
+    and the running release's: a commit cannot widen what is ignored about the commits before it."""
+    return all(_ignores(m, f) for f in files for m in ms)
 
 
 def _load_json(path: str) -> dict:
@@ -463,9 +473,10 @@ class _Run:
             return None
 
         try:
-            nothing = _ignored(m, self.checkout.changed(p, running, head))
+            ms = (m, self.manifest(p, running)[0])
+            nothing = _ignored(ms, self.checkout.changed(p, running, head))
             older = not nothing and self.checkout.contains(p, running, head)
-            sha = head if nothing or older else self.walk(p, st, m, head)
+            sha = head if nothing or older else self.walk(p, st, ms, head)
         except Exception as e:  # noqa: BLE001 - not remembered, so the next run looks again
             log.info("%s: cannot read the history up to %s (%s); judging the head", p.id, head[:7],
                      type(e).__name__)
@@ -493,7 +504,7 @@ class _Run:
         self.keep(p, candidate={"head": head, "running": running, "sha": sha})
         return sha
 
-    def walk(self, p: Project, st: dict, m: mf.Manifest, head: str) -> str:
+    def walk(self, p: Project, st: dict, ms: tuple[mf.Manifest | None, ...], head: str) -> str:
         """The newest first-parent commit after the running one that changes something outside
         ignore_paths; the head when there is no such commit to be sure about."""
         running = st["running"]
@@ -501,7 +512,7 @@ class _Run:
         for sha in commits[:WALK_LIMIT]:
             # Up to here only ignored paths changed, so a bad commit carries the candidate's code:
             # deploying the candidate would retry what failed, or undo a rollback made by hand.
-            if sha in st["bad"] or not _ignored(m, self.checkout.changed(p, f"{sha}^1", sha)):
+            if sha in st["bad"] or not _ignored(ms, self.checkout.changed(p, f"{sha}^1", sha)):
                 break
         else:
             log.warning("%s: no candidate in the newest %d commits up to %s; judging the head", p.id,

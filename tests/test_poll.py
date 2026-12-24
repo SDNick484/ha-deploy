@@ -1221,16 +1221,60 @@ def test_the_hold_label_of_the_candidate_counts_below_data(world, app):
     assert holds.get(world.p)["by"] == "label" and world.deploys == []
 
 
-def test_a_candidate_outside_the_pins_is_not_deployed(world, app):
-    """With the manifest itself in ignore_paths, the head can be fine while the candidate is not."""
+def test_a_commit_outside_the_pins_is_passed_over_for_the_head_that_mends_it(world, app):
+    """The manifest is never an ignored path, so the head's manifest is the candidate's too."""
+    app.runs(app.commit("ignore deploy", "deploy/app.toml",
+                        text=manifest(extra='ignore_paths = ["data", "deploy"]')))
     app.commit("wrong user", "deploy/app.toml", "app.py",
                text=manifest(user="intruder", extra='ignore_paths = ["data", "deploy"]'))
-    app.git("commit", "-q", "--amend", "--no-edit")
-    a = app.git("rev-parse", "HEAD")
-    app.commit("right user", "deploy/app.toml", text=manifest(extra='ignore_paths = ["data", "deploy"]'))
-    world.ci(a, "green")
-    assert kinds(app.run()) == [("stuck", "sample", "needs_registry_edit")]
-    assert app.asked() == [a] and world.deploys == [] and world.status()["bad"] == []
+    b = app.commit("right user", "deploy/app.toml", text=manifest(extra='ignore_paths = ["data", "deploy"] '))
+    world.ci(b, "green")
+    assert [(e.kind, e.fields["sha"]) for e in app.run()] == [("deployed", b)]
+    assert app.asked() == [b]
+
+
+def test_a_head_cannot_get_an_earlier_commit_deployed_by_ignoring_what_it_changes(world, app):
+    """A: harmless code and a hostile init script. B: the script put back, and `deploy` ignored.
+    Together the two change nothing worth a second look, so A must never run on its own."""
+    a = app.commit("A", "app.py", "deploy/sample.initd", text="hostile")
+    app.commit("B", "deploy/sample.initd", text="harmless", push=False)
+    b = app.commit("B2", "deploy/app.toml", text=manifest(extra='ignore_paths = ["data", "deploy"]'))
+    world.ci(b, "green")
+    assert [(e.kind, e.fields["sha"]) for e in app.run()] == [("deployed", b)]
+    assert a not in app.asked() and world.deploys == [("sample", b)]
+
+
+def test_a_path_the_head_starts_to_ignore_counts_once_a_release_that_ignores_it_runs(world, app):
+    app.commit("A", "app.py", "docs/a.md")
+    b = app.commit("ignore docs", "docs/b.md", "deploy/app.toml", text=manifest(extra='ignore_paths = ["data", "docs"]'))
+    c = app.commit("only docs", "docs/c.md")
+    world.ci(b, "green")
+    world.ci(c, "pending")
+    assert app.run() == [] and app.asked() == [c]                # docs is not ignored by what runs
+    world.ci(c, "green")
+    assert [e.fields["sha"] for e in app.run()] == [c]
+    app.commit("only docs again", "docs/d.md")
+    assert app.run() == [] and world.status()["result"] == "current"
+
+
+@pytest.mark.parametrize("path", ["deploy/app.toml", "deploy/sample.initd", "deploy/build.sh", "deploy/backup.sh",
+                                  "deploy/migrate.sh"])
+def test_what_the_deployer_runs_or_installs_is_never_an_ignored_path(world, path):
+    extra = """ignore_paths = ["deploy"]
+migrate = ["sh", "deploy/migrate.sh"]
+cron = [{name = "backup", period = "daily", script = "deploy/backup.sh"}]"""
+    _ignoring(world, ["deploy/notes.md"], extra=extra)
+    assert world.run() == [] and world.status()["result"] == "current"
+    world.heads["sample"] = NEWER
+    world.ci(NEWER, "green")
+    world.checkout.diffs[("sample", NEWER)] = ["deploy/notes.md", path]
+    assert [e.kind for e in world.run()] == ["deployed"]
+
+
+def test_a_running_manifest_that_cannot_be_read_ignores_nothing(world):
+    _ignoring(world, ["docs/a.md"])
+    world.checkout.manifests[("sample", OLD)] = "not = [valid"
+    assert [e.kind for e in world.run()] == ["deployed"]
 
 
 def test_a_remembered_candidate_is_only_good_for_the_same_head_and_release(world, app):
