@@ -1104,3 +1104,19 @@ def test_git_info_reports_a_git_that_hangs(runner, tmp_path, monkeypatch):
         raise subprocess.TimeoutExpired(argv, 120)
     monkeypatch.setattr(jobs.subprocess, "run", hang)
     assert "timed out" in jobs.git_info(p)["error"]
+
+
+def test_a_project_keeps_a_limited_number_of_job_logs(runner):
+    d = os.path.dirname(runner.logfile)
+    for n in range(jobs.KEEP_LOGS + 5):
+        open(os.path.join(d, f"20260101-{n:06d}-deploy.log"), "w").close()
+    for n in range(jobs.KEEP_STATUS_LOGS + 5):
+        open(os.path.join(d, f"20260102-{n:06d}-status.log"), "w").close()
+    open(os.path.join(d, "notes.txt"), "w").close()                     # not a job log: not ours to delete
+    job = jobs.Job(runner.p, "status", "t", lambda _p, _s: None)
+    names = sorted(os.listdir(d))
+    status_logs = [n for n in names if n.endswith("-status.log")]
+    others = [n for n in names if n.endswith(".log") and not n.endswith("-status.log")]
+    assert len(status_logs) == jobs.KEEP_STATUS_LOGS and os.path.basename(job.logfile) in status_logs
+    assert len(others) == jobs.KEEP_LOGS and os.path.basename(runner.logfile) in others
+    assert "20260101-000000-deploy.log" not in others and "notes.txt" in names

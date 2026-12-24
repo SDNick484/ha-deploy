@@ -125,7 +125,7 @@ ha-deploy itself is behind a green `main` (see [Knowing when ha-deploy is behind
 | `/opt/<name>/releases/<sha>/` | root 0755 | release mode: one built release, with `COMMIT` and `.ha-deploy/app.toml`; the current and previous ones are kept |
 | `/opt/<name>/current` | root | release mode: link to `releases/<sha>`, switched atomically |
 | `/var/backups/ha-deploy/<id>/` | root 0700 | pre-deploy snapshots (last 5): SQLite files in recipe mode, whole data directories in release mode |
-| `/var/log/ha-deploy/listener.log`, `/var/log/ha-deploy/<id>/` | deploy | listener and per-job logs |
+| `/var/log/ha-deploy/listener.log`, `/var/log/ha-deploy/<id>/` | deploy | listener and per-job logs; per project, the newest 200 job logs and the newest 20 of `status`, for at most 90 days |
 
 ## Trust model
 

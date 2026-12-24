@@ -22,6 +22,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Changed
 
+- A project keeps its newest 200 job logs, and the newest 20 of `status`, so repeated commands cannot fill the disk with logs.
 - The `wheel` recipe unpacks the wheel into the venv with the deployer's own code instead of running the venv's `pip` as root.
 - The release-mode `build` verb fetches the commit itself from the pinned `repo=` and `branch=`, as the new user `deploy-fetch`, and refuses a commit that is not on that branch, so an init script or a manifest can no longer come from the deploy user; run `install.sh` to create the user, and set `ssh_key=` for a private repository.
 - Each release-mode project's build runs as a user of its own, `deploy-build-<id>`, which the root helper creates, so a process or crontab one build leaves behind cannot reach another project's build.

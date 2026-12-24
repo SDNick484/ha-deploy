@@ -33,6 +33,8 @@ from . import LOG_DIR, RC_SERVICE, ROOT_HELPER, STATE_DIR, guard, verify
 from .registry import Project
 
 LOG_TAIL = 20
+KEEP_LOGS = 200             # job logs kept per project; install.sh also drops those older than 90 days
+KEEP_STATUS_LOGS = 20       # `status` jobs apart, so that they cannot push out the log of a deploy
 PUBLISH_INTERVAL = 2.0
 BUILD_LOCK_WAIT = 900      # seconds a job waits for another project's build
 HEALTH_WAIT = 45           # seconds to wait for the health URL after a restart
@@ -206,6 +208,17 @@ def git_info(p: Project) -> dict:
 
 # ---------------------------------------------------------------- the job
 
+def _prune_logs(logdir: str) -> None:
+    names = sorted(n for n in os.listdir(logdir) if n.endswith(".log"))       # by time: the name starts with it
+    status = [n for n in names if n.endswith("-status.log")]
+    others = [n for n in names if not n.endswith("-status.log")]
+    for name in status[:-KEEP_STATUS_LOGS] + others[:-KEEP_LOGS]:
+        try:
+            os.unlink(os.path.join(logdir, name))
+        except OSError as e:
+            log.warning("could not delete the old log %s: %r", name, e)
+
+
 class Job:
     def __init__(self, p: Project, action: str, request_id: str, publish, rejected=None):
         self.p, self.action, self.request_id = p, action, request_id
@@ -226,6 +239,7 @@ class Job:
         stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
         self.logfile = os.path.join(logdir, f"{stamp}-{action}.log")
         self._log = open(self.logfile, "a", encoding="utf-8", buffering=1)
+        _prune_logs(logdir)
 
     # -- logging / publishing
     def log(self, line: str) -> None:
