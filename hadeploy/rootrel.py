@@ -54,6 +54,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 
 from . import APK, BACKUP_DIR, BUILD_DIR, BUILD_USER, RC_SERVICE, REGISTRY, ROOT_TMP, STATE_DIR, SU_EXEC
@@ -98,6 +99,8 @@ SWEEP_CLEAN = 3                    # empty passes in a row that end the sweep
 MIN_FREE_BUILD = 1024**3           # on the filesystem of the releases, and on the one of BUILD_DIR
 # A snapshot is about the size of the last one. The margin covers growth since then.
 SNAPSHOT_MARGIN = 128 * 1024**2    # added to the newest snapshot's size
+SNAPSHOT_RESERVE = 64 * 1024**2    # never used by a snapshot, however much the data has grown
+PIPE_GRACE = 10.0                  # seconds for the end of a database backup to arrive once it has exited
 MIN_FREE_SNAPSHOT = 256 * 1024**2  # the whole requirement when the project has no snapshot yet
 BUILD_NICE = 10                    # CPU priority of the build child, on top of its own (0 to 19)
 IOPRIO_CLASS_IDLE = 3              # the I/O scheduler serves the idle class only when no one else waits
@@ -862,7 +865,8 @@ def apply_system(pid: str) -> int:
 
 # Run as the service user: back up one database with the online backup API to a private
 # temporary file, check that copy with PRAGMA quick_check (never the live database), then
-# stream it to stdout, which is a root-owned file in the snapshot. A failed check exits 1
+# stream it to stdout, a pipe that root reads: another process of that user could take over
+# any descriptor this one holds, so it never holds the file in the snapshot. A failed check exits 1
 # with one line on stderr starting "quick_check failed: ".
 _SQLITE_BACKUP = """\
 import pathlib, shutil, sqlite3, sys, tempfile
@@ -936,8 +940,18 @@ def _copy_fd(fin, fd_out: int) -> None:
 
 
 class _Snap:
-    def __init__(self, user: str, exclude: tuple[str, ...]):
-        self.user, self.exclude, self.skipped = user, exclude, 0
+    """Copies the data of an app, which is hostile and goes on changing: `budget` is how many bytes
+    the copy may take, so that a sparse or growing file cannot fill the disk."""
+
+    def __init__(self, user: str, exclude: tuple[str, ...], budget: int):
+        self.user, self.exclude, self.budget, self.skipped = user, exclude, budget, 0
+
+    def _copy(self, fin, fout, logical: str) -> None:
+        while chunk := fin.read(1024 * 1024):
+            self.budget -= len(chunk)
+            if self.budget < 0:
+                raise RelError(f"not enough free space for the snapshot: it ran out at {logical}")
+            fout.write(chunk)
 
     def dir(self, fd: int, host: str, logical: str, dst: str, depth: int) -> None:
         if depth > MAX_DEPTH:
@@ -982,22 +996,40 @@ class _Snap:
                 self.skipped += 1
                 return
             wfd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-            try:
-                _copy_fd(fin, wfd)
+            with os.fdopen(wfd, "wb") as fout:
+                self._copy(fin, fout, logical)
+                fout.flush()
                 _keep_attrs(wfd, st)
-            finally:
-                os.close(wfd)
+
+    def _receive(self, rfd: int, out, logical: str, failed: list[Exception]) -> None:
+        """Copy the pipe `rfd` to `out`. Closing it early stops the writer."""
+        try:
+            with os.fdopen(rfd, "rb", buffering=0) as fin:
+                self._copy(fin, out, logical)
+        except (OSError, ValueError, RelError) as e:
+            failed.append(e)
 
     def sqlite(self, host: str, logical: str, target: str, st: os.stat_result) -> None:
         wfd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         with os.fdopen(wfd, "wb") as out:
+            rfd, pipe = os.pipe()
+            failed: list[Exception] = []
+            reader = threading.Thread(target=self._receive, args=(rfd, out, logical, failed), daemon=True)
+            reader.start()
             try:
                 r = _run([SU_EXEC, self.user, PYTHON, "-I", "-c", _SQLITE_BACKUP, host],
-                         stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.PIPE, cwd="/",
+                         stdin=subprocess.DEVNULL, stdout=pipe, stderr=subprocess.PIPE, cwd="/",
                          env={"PATH": BUILD_PATH, "HOME": "/"}, timeout=SQLITE_TIMEOUT,
                          start_new_session=True)
             except subprocess.TimeoutExpired:
                 raise RelError(f"SQLite backup of {logical} timed out") from None
+            finally:
+                os.close(pipe)
+            reader.join(PIPE_GRACE)
+            if reader.is_alive():
+                raise RelError(f"SQLite backup of {logical} exited, but something still holds its output")
+            if failed:
+                raise failed[0]
             if r.returncode != 0:
                 lines = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()
                 why = f": {lines[-1][:300]}" if lines else ""
@@ -1039,7 +1071,7 @@ def snapshot(pid: str) -> int:
         raise RelError(f"snapshot {name} already exists; try again in a second")
     _rmtree(partial)
     os.mkdir(partial, 0o700)
-    walker = _Snap(m.service_user, m.snapshot_exclude)
+    walker = _Snap(m.service_user, m.snapshot_exclude, _free_bytes(base) - SNAPSHOT_RESERVE)
     try:
         for n, d in enumerate(m.data_dirs):
             dst = os.path.join(partial, str(n))

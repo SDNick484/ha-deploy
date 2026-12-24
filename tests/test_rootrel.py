@@ -1358,3 +1358,60 @@ def test_a_sha_with_a_trailing_newline_is_refused(world):
     (world.art / "request.json").write_text(json.dumps({"id": "sample", "sha": SHA + "\n"}))
     with pytest.raises(rootrel.RelError, match="sha must be 40"):
         rootrel.activate("sample")
+
+
+# ---------------------------------------------------------------- a snapshot of hostile data
+
+def test_a_snapshot_stops_before_a_sparse_file_fills_the_disk(live, monkeypatch):
+    with open(live.data / "sparse", "wb") as f:
+        f.truncate(rootrel.MIN_FREE_SNAPSHOT)               # costs the app nothing
+    live.backups.mkdir(mode=0o700)
+    _fake_free(monkeypatch, {str(live.backups): rootrel.MIN_FREE_SNAPSHOT})
+    with pytest.raises(rootrel.RelError, match="free space"):
+        rootrel.snapshot("sample")
+    assert os.listdir(live.backups / "sample") == []
+
+
+def test_a_snapshot_stops_before_a_database_fills_the_disk(live, monkeypatch):
+    monkeypatch.setattr(rootrel, "MIN_FREE_SNAPSHOT", 1)
+    monkeypatch.setattr(rootrel, "SNAPSHOT_RESERVE", 0, raising=False)
+    for f in live.data.rglob("*"):
+        if f.is_file() and not f.is_symlink() and f.suffix != ".db":
+            f.unlink()
+    live.backups.mkdir(mode=0o700)
+    _fake_free(monkeypatch, {str(live.backups): 5000})
+    with pytest.raises(rootrel.RelError, match="free space"):
+        rootrel.snapshot("sample")
+    assert os.listdir(live.backups / "sample") == []
+
+
+def _on_backup(monkeypatch, hook):
+    real = rootrel._run
+
+    def run(argv, **kw):
+        if argv[0] == SU_EXEC and argv[2] == rootrel.PYTHON:
+            hook(kw["stdout"])
+        return real(argv, **kw)
+    monkeypatch.setattr(rootrel, "_run", run)
+
+
+def test_the_database_backup_never_holds_the_snapshot_file(live, monkeypatch):
+    """It runs as the app's user, so any process of that user can take its descriptors."""
+    modes = []
+    _on_backup(monkeypatch, lambda out: modes.append(os.fstat(out if isinstance(out, int) else out.fileno()).st_mode))
+    snap(live)
+    assert modes and all(stat.S_ISFIFO(m) for m in modes)
+
+
+def test_a_backup_whose_output_is_kept_open_fails_on_time(live, monkeypatch):
+    monkeypatch.setattr(rootrel, "PIPE_GRACE", 0.5, raising=False)
+    held = []
+    _on_backup(monkeypatch, lambda out: held.append(os.dup(out if isinstance(out, int) else out.fileno())))
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(rootrel.RelError, match="still holds its output"):
+            rootrel.snapshot("sample")
+    finally:
+        for fd in held:
+            os.close(fd)
+    assert time.monotonic() - t0 < 5 and os.listdir(live.backups / "sample") == []
