@@ -86,6 +86,11 @@ class Project:
         """Entity-id-safe form of the id (dinner-log -> dinner_log)."""
         return self.id.replace("-", "_")
 
+    @property
+    def runs_code(self) -> bool:
+        """Recipe mode: whether a build runs anything the repository brings (see recipebuild.py)."""
+        return self.recipe in ("node", "wheel") or bool(self.test)
+
 
 def _clean_path(value: str, prefixes: tuple[str, ...], key: str, lineno: int) -> str:
     if not value.startswith("/"):

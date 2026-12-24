@@ -1,8 +1,10 @@
 """Actions: status / pull / build / restart / deploy / rollback.
 
 Runs as the unprivileged `deploy` user. The privileged steps go through doas
-(see rootctl.doas_rules). Recipe mode permits promote for the project, plus
-restart and status for each of its services:
+(see rootctl.doas_rules). Recipe mode permits build (which runs npm, pip, and tests
+as the project's build user) and promote for the project, plus restart and status for
+each of its services:
+    doas -n /opt/ha-deploy/bin/ha-deploy-root build <id>
     doas -n /opt/ha-deploy/bin/ha-deploy-root promote <id>
     doas -n /sbin/rc-service <service> restart
 Release mode permits six root verbs per project instead: build, apply-system,
@@ -25,7 +27,6 @@ import shutil
 import signal
 import subprocess
 import tarfile
-import tempfile
 import threading
 import time
 
@@ -39,6 +40,7 @@ PUBLISH_INTERVAL = 2.0
 BUILD_LOCK_WAIT = 900      # seconds a job waits for another project's build
 HEALTH_WAIT = 45           # seconds to wait for the health URL after a restart
 CMD_TIMEOUT = 900
+RECIPE_BUILD_TIMEOUT = 2100  # the build verb stops by itself before this (recipebuild.TOTAL_TIMEOUT)
 EXIT_GRACE = 2.0           # seconds to keep reading after a command exits (its last output)
 KILL_WAIT = 5.0            # seconds to wait for a killed command to go away
 POLL_EVERY = 0.5           # how often Job.run checks whether a silent command has exited
@@ -603,39 +605,40 @@ class Job:
 
     # ------------------------------------------------------------ build + promote
     def build_artifact(self, sha: str) -> None:
+        """Everything the repository brings (npm's install scripts, a build backend, its tests) runs as
+        the project's build user, through the root verb `build`. What is left for deploy is git."""
         out = artifact_dir(self.p)
         shutil.rmtree(out, ignore_errors=True)
         os.makedirs(out, mode=0o750)
         recipe = self.p.recipe
+        if self.p.runs_code:
+            source = os.path.join(out, "source.tar")
+            self.run(["git", "-C", self.p.src, "archive", "--format=tar", "-o", source, sha])
+            try:
+                self.run([DOAS, "-n", ROOT_HELPER, "build", self.p.id], timeout=RECIPE_BUILD_TIMEOUT)
+            finally:
+                os.unlink(source)
+        built = os.path.join(out, "built.tar")
         if recipe in ("copy", "node"):
-            if recipe == "node":
-                self.run(["npm", "ci", "--omit=dev", "--no-audit", "--no-fund"], cwd=self.p.src,
-                         env={**git_env(self.p), "npm_config_cache": f"{STATE_DIR}/.npm"})
-            if self.p.test:
-                self.run(list(self.p.test), cwd=self.p.src)
             tar = os.path.join(out, "artifact.tar")
             self.run(["git", "-C", self.p.src, "archive", "--format=tar", "-o", tar, sha,
                       "--", *self.p.files])
             if recipe == "node" and "node_modules" not in self.p.files:
-                nm = os.path.join(self.p.src, "node_modules")
-                if not os.path.isdir(nm):
-                    raise StepFailed("npm ci produced no node_modules")
-                with tarfile.open(tar, "a") as t:
-                    t.add(nm, arcname="node_modules", filter=_reset_owner)
+                with tarfile.open(built, "r:") as b, tarfile.open(tar, "a") as t:
+                    for m in b:
+                        if m.name != "node_modules" and not m.name.startswith("node_modules/"):
+                            raise StepFailed("the build gave back something other than node_modules")
+                        t.addfile(_reset_owner(m), b.extractfile(m) if m.isreg() else None)
+                os.unlink(built)
                 self.log("added node_modules to the artifact")
         elif recipe == "wheel":
-            with tempfile.TemporaryDirectory(dir=STATE_DIR) as tmp:
-                src = os.path.join(tmp, "src")
-                os.makedirs(src)
-                self.run(["sh", "-c", 'git -C "$1" archive "$2" | tar -x -C "$3"', "sh",
-                          self.p.src, sha, src])
-                if self.p.test:
-                    self.run(list(self.p.test), cwd=src)
-                self.run(["python3", "-m", "pip", "wheel", "--no-deps", "--no-cache-dir",
-                          "-w", out, src], env={**git_env(self.p), "PIP_DISABLE_PIP_VERSION_CHECK": "1"})
-            wheels = [f for f in os.listdir(out) if f.endswith(".whl")]
-            if len(wheels) != 1:
-                raise StepFailed(f"expected one wheel, got {wheels}")
+            with tarfile.open(built, "r:") as b:
+                wheels = [m for m in b if m.isreg() and m.name.endswith(".whl") and "/" not in m.name]
+                if len(wheels) != 1:
+                    raise StepFailed(f"expected one wheel, got {[m.name for m in wheels]}")
+                with open(os.path.join(out, wheels[0].name), "xb") as f:
+                    shutil.copyfileobj(b.extractfile(wheels[0]), f)
+            os.unlink(built)
         manifest = {"id": self.p.id, "recipe": recipe, "sha": sha, "built": utcnow()}
         with open(os.path.join(out, "manifest.json"), "w", encoding="utf-8") as f:
             json.dump(manifest, f)

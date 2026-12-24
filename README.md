@@ -17,7 +17,7 @@ HA sensors ◀──MQTT── homelab/deploy/<id>/state (retained JSON) ◀┘
 |----------|--------------|
 | status   | `git fetch` (refs only), HEAD / behind / dirty, `rc-service status`, health probe |
 | pull     | refuses on a dirty tree or wrong branch; `fetch` + `merge --ff-only origin/main` |
-| build    | installer guard, then builds the artifact (no install) |
+| build    | installer guard, then builds the artifact, as the project's build user (no install) |
 | restart  | `rc-service <svc> restart` for each service, then the health check |
 | deploy   | pull → guard → build → DB snapshot + promote → restart → health; stops at the first failure (release mode: [below](#release-mode-deploy-rollback-and-adopt)) |
 | rollback | back to the SHA that was live before the last successful deploy, then build → promote → restart |
@@ -50,12 +50,20 @@ nor `noship=` covers, so a forgotten module shows up before a deploy trips over 
 warnings never change its exit status.
 
 **Recipes.** `copy`: `git archive` of `files=` overlaid into `/opt/<dest>` (other entries,
-such as a venv, are left alone). `node`: `npm ci --omit=dev` as deploy, then the same overlay
-plus `node_modules`. `wheel`: `pip wheel --no-deps` from a clean `git archive` as
-deploy, then the root helper unpacks the wheel into the existing venv itself
+such as a venv, are left alone). `node`: `npm ci --omit=dev`, then the same overlay
+plus `node_modules`. `wheel`: `pip wheel --no-deps`, then the root helper unpacks the wheel into the existing venv itself
 (`hadeploy/wheel.py`, with the result `pip install --no-deps --no-index` would give). It never
 runs the venv's `pip` or `python`, whose `.pth` files and packages come from earlier builds. No
 app-repo code runs as root.
+
+`npm ci`, `pip wheel`, and the project's `test=` run code from the repository and its dependencies, so
+they do not run as `deploy`, which holds the broker password, the GitHub token, and the deploy keys. The
+root verb `build <id>` runs them as the project's own user `deploy-build-<id>`, created when missing, in
+a scratch copy of the commit (no `.git`, and nothing untracked) with only `PATH`, `HOME`, `LANG`, and
+`PIP_DISABLE_PIP_VERSION_CHECK` set. Each may take 15 minutes, and all of them 30. When they end, every
+process of that user is killed and the scratch is removed. Only `node_modules` or the wheel comes back;
+the files in `files=` come from the commit, not from what the build made of them. `npm` starts without a
+cache each time.
 
 A wheel deploy stops and asks you to recreate the venv with the repo's installer when the venv
 no longer fits: its Python is gone or was upgraded to another version, or the app was installed
@@ -117,7 +125,7 @@ ha-deploy itself is behind a green `main` (see [Knowing when ha-deploy is behind
 | `/etc/ha-deploy/projects.conf` | root 0644 | registry |
 | `/etc/ha-deploy/ha-deploy.env` | root:deploy 0640 | MQTT settings (broker, login, `MQTT_TLS`, `MQTT_CA`, `PUBLISH_LOG`) |
 | `/etc/ha-deploy/keys/` | deploy 0600 | read-only GitHub deploy keys (private repos) |
-| `/etc/doas.d/ha-deploy.conf` | root 0400 | generated: per project either `promote <id>` (recipe mode) or the six release verbs below (release mode), plus `rc-service <svc> restart` and `status` |
+| `/etc/doas.d/ha-deploy.conf` | root 0400 | generated: per project either `promote <id>`, with `build <id>` when the project has something to run (recipe mode), or the six release verbs below (release mode), plus `rc-service <svc> restart` and `status` |
 | `/etc/init.d/ha-deploy` | root | OpenRC service |
 | `/var/lib/ha-deploy/<id>/state.json` | deploy | deployed SHA, previous SHA, last job; release mode: the names of the last 5 snapshots, and what the poll remembers about the head it saw last (`target_seen`, `held_notified`, `ignored_head`, `candidate`) |
 | `/var/lib/ha-deploy/<id>/state.json.damaged` | deploy | the last `state.json` that was empty, cut short, or not a JSON object; kept when it is found so the deployed SHA can be recovered by hand (a newer one replaces it) |
@@ -129,7 +137,7 @@ ha-deploy itself is behind a green `main` (see [Knowing when ha-deploy is behind
 | `/etc/logrotate.d/ha-deploy` | root | rotation of `listener.log` and `poll.log`, weekly or once one passes 10 MB at the daily run; written by `install.sh`, checked with `logrotate -d` |
 | `/var/lib/ha-deploy/artifacts/<id>/` | deploy | recipe mode: the built artifact; release mode: `request.json` for the root verbs |
 | `/var/lib/ha-deploy-root/` | root 0700 | staging for what the root helper copies out of `artifacts/` |
-| `/var/lib/ha-deploy-build/<id>/` | root 0711, job dir root:deploy-build-`<id>` 0750 | release-mode build scratch: `src/` (root, read-only), `out/` and `home/` (`deploy-build-<id>` 0700); emptied after every build |
+| `/var/lib/ha-deploy-build/<id>/` | root 0711, job dir root:deploy-build-`<id>` 0750 | build scratch: `src/` (release mode: root, read-only; recipe mode: `deploy-build-<id>` 0700), `out/` and `home/` (`deploy-build-<id>` 0700); removed after every build |
 | `/var/lib/ha-deploy-fetch/<id>.git` | root 0711, repo deploy-fetch 0700 | release mode: root's own copy of the pinned repository, which the `build` verb fetches and builds from; safe to delete, the next build fetches it again |
 | `/var/lib/ha-deploy-status/` | deploy 0755 | public state: `<id>.json` (release mode, files 0644), `<id>.deploying` while a deploy runs, `heartbeat.json`, `self.json` (whether ha-deploy is behind a green `main`; see [Knowing when ha-deploy is behind](#knowing-when-ha-deploy-is-behind)), and `registry.json` (every project's mode; see [Registry summary](#registry-summary)) |
 | `/opt/<name>/releases/<sha>/` | root 0755 | release mode: one built release, with `COMMIT` and `.ha-deploy/app.toml`; the current and previous ones are kept |
@@ -143,7 +151,8 @@ ha-deploy itself is behind a green `main` (see [Knowing when ha-deploy is behind
 `deploy` runs the jobs and is never root. Its only root access is the doas rules generated from
 the root-owned registry, each with exact arguments: `ha-deploy-root <verb> <id>` and
 `rc-service <svc> restart|status`. The helper takes a verb and a registered id and nothing else.
-Everything `deploy` can write (`/var/lib/ha-deploy/artifacts/<id>/`) is hostile input: it is
+In recipe mode the verbs are `build`, which runs what the repository brings as the project's build user
+(see [Recipes](#actions)), and `promote`. Everything `deploy` can write (`/var/lib/ha-deploy/artifacts/<id>/`) is hostile input: it is
 opened without following links, size-capped, and copied into root-only staging first. No code
 from an app repository runs as root, except a release-mode app's init script, which OpenRC runs.
 That script is why root does not take a release's source from `deploy`: the helper fetches the

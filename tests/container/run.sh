@@ -314,4 +314,79 @@ sh /etc/periodic/daily/ha-deploy-cleanup || true
 rm -rf /var/log/ha-deploy/roots
 ok "old job logs are deleted, and only where deploy may"
 
+step "9. recipe mode: what the repository runs is not deploy, and finds none of its secrets"
+apk add --no-cache nodejs npm >/dev/null
+# Runs as npm's install script, as test=, and as the wheel's build backend: says who it is, and fails
+# when it can read what deploy can.
+cat >/tmp/probe.sh <<'EOF'
+#!/bin/sh
+for f in /etc/ha-deploy/ha-deploy.env /etc/ha-deploy/keys /var/lib/ha-deploy/artifacts; do
+	if [ -r "$f" ]; then echo "can read $f"; exit 1; fi
+done
+if doas -n /opt/ha-deploy/bin/ha-deploy-root promote web 2>/dev/null; then echo "can use doas"; exit 1; fi
+if env | grep -q MQTT; then echo "has the environment of deploy"; exit 1; fi
+id -un
+EOF
+recipe_repo() {	# <id>, with its files already in /srv/apps/<id>
+	cp /tmp/probe.sh "/srv/apps/$1/probe.sh"; chmod 0755 "/srv/apps/$1/probe.sh"
+	chown -R deploy:deploy "/srv/apps/$1"
+	git_deploy "init -q -b main /srv/apps/$1"
+	git_deploy "-C /srv/apps/$1 add -A"
+	git_deploy "-C /srv/apps/$1 commit -q -m one"
+	as_deploy "git clone -q --bare /srv/apps/$1 /srv/origin/$1.git"
+	git_deploy "-C /srv/apps/$1 remote add origin /srv/origin/$1.git"
+	git_deploy "-C /srv/apps/$1 fetch -q origin"
+	as_deploy "ha-deploy baseline $1 --sha HEAD" >/dev/null || fail "baseline of $1 failed"
+}
+mkdir -p /srv/apps/web /srv/apps/pkg/pkg
+cat >/srv/apps/web/package.json <<'EOF'
+{"name": "web", "version": "1.0.0",
+ "scripts": {"postinstall": "mkdir -p node_modules/dep && ./probe.sh > node_modules/dep/built-by"}}
+EOF
+echo '{"name": "web", "version": "1.0.0", "lockfileVersion": 3, "requires": true, "packages": {"": {"name": "web", "version": "1.0.0", "hasInstallScript": true}}}' \
+	>/srv/apps/web/package-lock.json
+echo 'console.log(1)' >/srv/apps/web/server.js
+cat >/srv/apps/pkg/pyproject.toml <<'EOF'
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+[project]
+name = "pkg"
+version = "1.0"
+[tool.setuptools]
+packages = ["pkg"]
+[tool.setuptools.package-data]
+pkg = ["built-by"]
+EOF
+cat >/srv/apps/pkg/setup.py <<'EOF'
+import subprocess
+from setuptools import setup
+with open("pkg/built-by", "w") as f:
+    f.write(subprocess.run(["./probe.sh"], check=True, capture_output=True, text=True).stdout)
+setup()
+EOF
+echo 'VALUE = 1' >/srv/apps/pkg/pkg/__init__.py
+python3 -m venv /opt/pkg/venv
+cat >>/etc/ha-deploy/projects.conf <<'EOF'
+web name="Web" recipe=node src=/srv/apps/web dest=/opt/web service=sample files="server.js package.json" test="sh -c './probe.sh && test -d node_modules/dep'"
+pkg name="Pkg" recipe=wheel src=/srv/apps/pkg dest=/opt/pkg service=sample test="./probe.sh"
+EOF
+recipe_repo web
+recipe_repo pkg
+/opt/ha-deploy/bin/ha-deploy-root sync-doas >/dev/null
+grep -q "MQTT" "$ENVF" || fail "there is no MQTT setting to look for"
+for id in web pkg; do
+	as_deploy "ha-deploy run $id deploy" >"/tmp/$id.out" 2>&1 || { cat "/tmp/$id.out"; fail "deploy of $id failed"; }
+	[ -z "$(ls -A /var/lib/ha-deploy-build)" ] || fail "the build of $id left its scratch behind"
+	grep -q " deploy-build-$id\$" "/var/log/ha-deploy/$id/"*-deploy.log ||
+		{ cat "/tmp/$id.out"; fail "the test of $id did not run as deploy-build-$id"; }
+done
+[ "$(cat /opt/web/node_modules/dep/built-by)" = deploy-build-web ] || fail "npm ran as $(cat /opt/web/node_modules/dep/built-by)"
+[ "$(cat /opt/pkg/venv/lib/python3*/site-packages/pkg/built-by)" = deploy-build-pkg ] || fail "the wheel was not built as deploy-build-pkg"
+[ "$(/opt/pkg/venv/bin/python3 -c 'import pkg; print(pkg.VALUE)')" = 1 ] || fail "the wheel is not installed"
+[ ! -e /srv/apps/web/node_modules ] || fail "the build wrote to the checkout"
+loose=$(find /opt/web /opt/pkg ! -type l \( ! -user root -o -perm -0020 -o -perm -0002 \))
+[ -z "$loose" ] || fail "not root's, or writable by others: $loose"
+ok "npm, the tests, and the wheel's backend ran as the project's build user, and both apps were deployed"
+
 printf '\nALL OK\n'

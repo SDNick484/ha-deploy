@@ -3,6 +3,8 @@
 Commands:
     promote <id>   back up the project's SQLite DBs, then install the artifact
                    the deploy user built into /opt/<dest> (recipe mode)
+    build <id>     run npm, pip, and test= of a recipe-mode project as its build user
+                   (hadeploy/recipebuild.py)
     build <id>, apply-system <id>, snapshot <id>, restore <id>, activate <id>, migrate <id>
                    the release-mode verbs, in hadeploy/rootrel.py (release mode)
     sync-doas      regenerate /etc/doas.d/ha-deploy.conf from the registry
@@ -250,7 +252,7 @@ def doas_rules(projects: dict[str, reg.Project]) -> str:
              "# Do not edit: re-run sync-doas after changing the registry.", ""]
     services = set()
     for p in sorted(projects.values(), key=lambda x: x.id):
-        for verb in RELEASE_VERBS if p.mode == "release" else ("promote",):
+        for verb in RELEASE_VERBS if p.mode == "release" else ("build", "promote") if p.runs_code else ("promote",):
             lines.append(f"permit nopass {DEPLOY_USER} as root cmd {ROOT_HELPER} args {verb} {p.id}")
         services.update(p.services)
     for s in sorted(services):
@@ -280,11 +282,13 @@ def main(argv: list[str]) -> int:
         print("ha-deploy-root must run as root (via doas)", file=sys.stderr)
         return 2
     os.umask(0o022)
-    from . import manifest, rootrel     # here, not at the top: rootrel imports this module
+    from . import manifest, recipebuild, rootrel     # here, not at the top: they import this module
     try:
         if len(argv) == 2 and argv[0] == "promote" and reg.ID_RE.match(argv[1]):
             return promote(argv[1])
         if len(argv) == 2 and argv[0] in RELEASE_VERBS and reg.ID_RE.match(argv[1]):
+            if argv[0] == "build" and (p := rootrel._load_projects().get(argv[1])) and p.mode == "recipe":
+                return recipebuild.build(argv[1])
             return getattr(rootrel, argv[0].replace("-", "_"))(argv[1])
         if argv == ["sync-doas"]:
             if os.environ.get("DOAS_USER"):
