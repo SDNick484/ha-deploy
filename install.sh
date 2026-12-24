@@ -148,6 +148,7 @@ install -m 0755 "$HERE/openrc/ha-deploy.initd" /etc/init.d/ha-deploy
 cat > /etc/logrotate.d/ha-deploy <<'EOF'
 /var/log/ha-deploy/listener.log /var/log/ha-deploy/poll.log {
 	weekly
+	maxsize 10M
 	rotate 8
 	compress
 	missingok

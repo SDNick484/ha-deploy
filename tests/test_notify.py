@@ -833,3 +833,52 @@ def test_check_warns_when_the_broker_password_crosses_the_network_in_plain_text(
     errors, warnings = mqttclient.check({**ENV, "MQTT_HOST": host})
     assert errors == [] and [("plain text" in w and host in w) for w in warnings] == [True] * warned
     assert mqttclient.check({**ENV, "MQTT_HOST": host, "MQTT_TLS": "1", "MQTT_PORT": "8883"}) == ([], [])
+# ---------------------------------------------------------------- what a rejected message writes
+
+def rejected(caplog):
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("REJECTED")]
+
+
+@pytest.mark.parametrize("topic", ["homelab/deploy/{}/set", "homelab/deploy/{}/hold/set"])
+def test_a_rejected_message_writes_a_short_line_whatever_the_topic(world, lst, caplog, topic):
+    lst.on_message(lst.client, None, Msg(topic.format("x" * 60000), b"\x00" * 60000))
+    [line] = rejected(caplog)
+    assert len(line) < 1000 and "unknown project" in line
+
+
+def test_a_rejected_topic_cannot_start_a_line_of_its_own(world, lst, caplog):
+    lst.on_message(lst.client, None, Msg("homelab/deploy/x\nACCEPTED sample deploy/set", b""))
+    [line] = rejected(caplog)
+    assert "\n" not in line
+
+
+def test_a_flood_of_rejections_is_counted_not_logged(world, lst, caplog, monkeypatch):
+    t = [1000.0]
+    monkeypatch.setattr(listener, "time", types.SimpleNamespace(time=lambda: 0.0, monotonic=lambda: t[0]))
+
+    def flood(n):
+        caplog.clear()
+        for _ in range(n):
+            lst.on_message(lst.client, None, Msg("homelab/deploy/ghost/set", b""))
+        return rejected(caplog)
+
+    lines = flood(500)
+    assert len(lines) == listener.REJECT_LINES
+    assert "more than" in caplog.records[-1].getMessage() and len(caplog.records) == listener.REJECT_LINES + 1
+    assert flood(500) == [] and caplog.records == []                  # the same minute
+    t[0] += listener.REJECT_WINDOW
+    assert len(flood(1)) == 1
+    assert f"{1000 - listener.REJECT_LINES} rejected messages" in caplog.records[0].getMessage()
+    t[0] += listener.REJECT_WINDOW
+    assert len(flood(1)) == 1 and len(caplog.records) == 1            # the count starts again
+
+
+def test_a_flood_of_commands_for_a_busy_project_is_not_logged_either(world, lst, caplog):
+    lst.running["sample"] = "deploy"
+    now = listener.time.time()
+    for n in range(listener.REJECT_LINES + 50):
+        body = json.dumps({"action": "restart", "request_id": f"r{n}", "ts": now}).encode()
+        lst.on_message(lst.client, None, Msg("homelab/deploy/sample/set", body))
+    assert len(rejected(caplog)) == listener.REJECT_LINES
+    state = json.loads([p for t, p, *_ in lst.client.sent if t == "homelab/deploy/sample/state"][-1])
+    assert state["rejected"]["request_id"] == f"r{listener.REJECT_LINES + 49}"   # still published
