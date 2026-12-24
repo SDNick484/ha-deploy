@@ -36,6 +36,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Fixed
 
+- A job that fails while it records its result, for example on a full disk or a file name git cannot decode, releases its project's lock, so the project no longer stays blocked until the listener restarts.
 - Control characters in the output of a build, a test, or a migration are written as `\x1b` in the job log, the state, and on the terminal, so a repository cannot send escape sequences to whoever reads them.
 - A value that ends in a newline, such as a commit in `request.json`, no longer passes the checks, which would have left a `current` link that blocks every later deploy.
 - A health check ends at its time limit even when the app keeps sending its answer a byte at a time, so one app can no longer hold the build lock and stop every other deploy.

@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import os
 import re
@@ -1058,3 +1059,48 @@ def test_control_characters_never_reach_the_log_the_terminal_or_the_state(runner
 def test_an_error_message_carries_no_control_characters(runner, monkeypatch):
     monkeypatch.setattr(runner, "do_build", lambda: (_ for _ in ()).throw(jobs.StepFailed("bad \033[2Jname")))
     assert runner.execute()["error"] == "bad \\x1b[2Jname"
+
+
+@pytest.mark.parametrize("broken", ["state", "publish"])
+def test_the_project_lock_is_released_whatever_fails_at_the_end(runner, monkeypatch, broken):
+    monkeypatch.setattr(runner, "do_build", lambda: None)
+    monkeypatch.setattr(runner, broken, lambda *a: (_ for _ in ()).throw(OSError("no space left")))
+    with pytest.raises(OSError):
+        runner.execute()
+    lock = jobs.FileLock(os.path.join(jobs.project_dir(runner.p), "lock"))
+    assert lock.acquire()
+    lock.release()
+    assert runner._log.closed
+
+
+def _checkout(path):
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"}
+    git = lambda *a: subprocess.run(["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@example.com",  # noqa: E731
+                                     *a], check=True, env=env, capture_output=True)
+    path.mkdir()
+    git("init", "-q", "-b", "main")
+    (path / "a").write_text("a")
+    git("add", "a")
+    git("commit", "-qm", "a")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    return git
+
+
+def test_git_info_survives_a_file_name_that_is_not_utf8(runner, tmp_path):
+    git = _checkout(tmp_path / "src")
+    git("config", "core.quotePath", "false")
+    with open(os.path.join(os.fsencode(tmp_path / "src"), b"caf\xe9"), "w") as f:
+        f.write("x")
+    git("add", ".")
+    p = dataclasses.replace(runner.p, src=str(tmp_path / "src"))
+    assert jobs.git_info(p)["dirty"] is True
+
+
+def test_git_info_reports_a_git_that_hangs(runner, tmp_path, monkeypatch):
+    _checkout(tmp_path / "src")
+    p = dataclasses.replace(runner.p, src=str(tmp_path / "src"))
+
+    def hang(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, 120)
+    monkeypatch.setattr(jobs.subprocess, "run", hang)
+    assert "timed out" in jobs.git_info(p)["error"]

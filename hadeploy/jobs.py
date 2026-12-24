@@ -176,7 +176,7 @@ def git_env(p: Project) -> dict:
 
 def git(p: Project, *args: str, check: bool = True) -> str:
     r = subprocess.run(["git", "-C", p.src, *args], env=git_env(p), capture_output=True,
-                       text=True, timeout=120)
+                       text=True, errors="replace", timeout=120)
     if check and r.returncode != 0:
         raise StepFailed(f"git {' '.join(args)}: {(r.stderr or r.stdout).strip()}")
     return r.stdout.strip()
@@ -197,6 +197,10 @@ def git_info(p: Project) -> dict:
         info["dirty"] = bool(git(p, "status", "--porcelain", "--untracked-files=no"))
     except StepFailed as e:
         info["error"] = str(e)
+    except subprocess.TimeoutExpired as e:
+        info["error"] = f"git timed out after {e.timeout:g}s"
+    except OSError as e:
+        info["error"] = f"cannot run git ({e.strerror})"
     return info
 
 
@@ -373,15 +377,17 @@ class Job:
             self.status, self.error = "failed", f"internal error: {e!r}"
             self.log(f"== {self.action} FAILED (internal): {e!r}")
         finally:
-            if blk:
-                blk.release()
-            final = self.state()
-            self.store.update(last={k: final[k] for k in (
-                "status", "action", "request_id", "started", "finished", "duration_s",
-                "error", "log", "logfile")})
-            self.publish(self.p, final)
-            self._log.close()
-            plock.release()
+            try:
+                if blk:
+                    blk.release()
+                final = self.state()
+                self.store.update(last={k: final[k] for k in (
+                    "status", "action", "request_id", "started", "finished", "duration_s",
+                    "error", "log", "logfile")})
+                self.publish(self.p, final)
+            finally:                    # the listener lives on, and would hold the lock for ever
+                plock.release()
+                self._log.close()
         return final
 
     # ------------------------------------------------------------ steps
