@@ -10,6 +10,7 @@ import io
 import itertools
 import json
 import os
+import resource
 import shutil
 import signal
 import socket
@@ -1415,3 +1416,43 @@ def test_a_backup_whose_output_is_kept_open_fails_on_time(live, monkeypatch):
         for fd in held:
             os.close(fd)
     assert time.monotonic() - t0 < 5 and os.listdir(live.backups / "sample") == []
+
+
+# ---------------------------------------------------------------- removing deep trees
+
+@pytest.fixture
+def few_descriptors():
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
+    yield
+    resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+def _deep(path, levels=3000):
+    os.mkdir(path)
+    fd = os.open(path, os.O_RDONLY)
+    for _ in range(levels):
+        os.mkdir("d", dir_fd=fd)
+        os.close(os.open("file", os.O_CREAT | os.O_WRONLY, dir_fd=fd))
+        nxt = os.open("d", os.O_RDONLY, dir_fd=fd)
+        os.close(fd)
+        fd = nxt
+    os.close(fd)
+
+
+def test_a_very_deep_tree_is_removed(tmp_path, few_descriptors):
+    keep = tmp_path / "keep"
+    keep.mkdir()
+    (keep / "file").write_text("x")
+    _deep(tmp_path / "deep")
+    os.symlink(keep, tmp_path / "deep" / "link")
+    rootrel._rmtree(str(tmp_path / "deep"))
+    assert sorted(os.listdir(tmp_path)) == ["keep"] and (keep / "file").exists()
+
+
+def test_restore_removes_a_very_deep_tree(live, few_descriptors):
+    name = snap(live)
+    (live.art / "request.json").write_text(json.dumps({"id": "sample", "sha": SHA, "snapshot": name}))
+    _deep(live.data / "deep")
+    assert rootrel.restore("sample") == 0
+    assert not (live.data / "deep").exists() and (live.data / "notes.txt").exists()

@@ -41,6 +41,7 @@ from __future__ import annotations
 import ctypes
 import datetime as dt
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -345,9 +346,41 @@ def _rmtree(path: str) -> None:
     except FileNotFoundError:
         return
     if stat.S_ISDIR(st.st_mode):
-        shutil.rmtree(path)             # never follows links (fd-based on Linux)
+        _remove_dir(path)
     else:
         os.unlink(path)
+
+
+def _remove_dir(name: str, dir_fd: int | None = None) -> None:
+    """Remove a directory and all in it, following no link. Its owner chose how deep it goes, and
+    shutil.rmtree recurses or holds a descriptor per level. Here each directory's subdirectories are
+    moved up into `name` before it is removed, so nothing is ever more than two levels down."""
+    prefix, count = f".ha-deploy-rm-{secrets.token_hex(8)}-", itertools.count()
+    top = os.open(name, _O_DIR, dir_fd=dir_fd)
+    try:
+        while entries := _entries(top):
+            for entry, is_dir in entries:
+                if not is_dir:
+                    os.unlink(entry, dir_fd=top)
+                    continue
+                fd = os.open(entry, _O_DIR, dir_fd=top)
+                try:
+                    for inner, inner_is_dir in _entries(fd):
+                        if inner_is_dir:
+                            os.rename(inner, f"{prefix}{next(count)}", src_dir_fd=fd, dst_dir_fd=top)
+                        else:
+                            os.unlink(inner, dir_fd=fd)
+                finally:
+                    os.close(fd)
+                os.rmdir(entry, dir_fd=top)
+    finally:
+        os.close(top)
+    os.rmdir(name, dir_fd=dir_fd)
+
+
+def _entries(fd: int) -> list[tuple[str, bool]]:
+    with os.scandir(fd) as it:
+        return [(e.name, e.is_dir(follow_symlinks=False)) for e in it]
 
 
 # ---------------------------------------------------------------- shared
@@ -1108,7 +1141,7 @@ class _Restore:
     @staticmethod
     def _remove(fd: int, name: str, st: os.stat_result) -> None:
         if stat.S_ISDIR(st.st_mode):
-            shutil.rmtree(name, dir_fd=fd)
+            _remove_dir(name, dir_fd=fd)
         else:
             os.unlink(name, dir_fd=fd)
 
