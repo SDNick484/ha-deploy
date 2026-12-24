@@ -825,6 +825,7 @@ def _bare_listener(projects, published):
     pytest.importorskip("paho.mqtt.client")
     from hadeploy import listener
     lst = object.__new__(listener.Listener)
+    lst.env = {}
     lst.projects, lst.running, lst.base, lst.avail_t = projects, {}, "homelab/deploy", "homelab/deploy/availability"
     lst.disc_prefix = "homeassistant"
     lst.client = types.SimpleNamespace(publish=lambda topic, payload=None, **kw: published.append((topic, payload)))
@@ -1041,6 +1042,15 @@ def test_check_fails_on_an_unusable_ca_and_warns_about_tls_on_the_plain_port(mon
     good = tmp_path / "ca.pem"
     good.write_text("x")
     assert cli.cmd_check({}, {**bad, "MQTT_CA": str(good)}) == 0
+
+
+def test_check_warns_about_a_publish_log_that_does_nothing(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "subprocess", types.SimpleNamespace(
+        run=lambda *a, **k: types.SimpleNamespace(returncode=1)))
+    env = {"MQTT_HOST": "127.0.0.1", "MQTT_USER": "u", "MQTT_PASSWORD": "p"}
+    for value, warned in (("true", True), ("1", False), ("0", False), ("", False)):
+        assert cli.cmd_check({}, {**env, "PUBLISH_LOG": value}) == 0
+        assert ("PUBLISH_LOG" in capsys.readouterr().out) is warned, value
 
 
 # ---------------------------------------------------------------- what a job writes, and what it leaves behind

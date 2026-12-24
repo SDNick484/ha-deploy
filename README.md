@@ -90,6 +90,12 @@ action, malformed JSON, the action that ended on this project less than 60 s ago
 21st command within an hour. The last two do not count `status`, and do not apply to `ha-deploy run`
 on the host.
 
+The state never carries what a job printed, because every login of the broker can read the message and
+it is retained: `log` is an empty list, and `logfile` names the job log on the host. `PUBLISH_LOG=1` in
+`/etc/ha-deploy/ha-deploy.env` puts the last 20 lines in `log`, for a broker whose every login you would
+show them to; restart the listener after changing it. `error`, one line on why the job failed, is always
+there, and can quote git's own message.
+
 ## Entities (per project `<oid>` = id with `-` → `_`)
 
 `button.deploy_<oid>_{status,pull,build,restart,deploy,rollback}`,
@@ -109,7 +115,7 @@ ha-deploy itself is behind a green `main` (see [Knowing when ha-deploy is behind
 | `/opt/ha-deploy/{lib,bin,venv}` | root | installed code |
 | `/opt/ha-deploy/COMMIT` | root 0644 | written by `install.sh`: the commit it installed from (SHA, checkout path, and `owner/name`, one per line); absent when the checkout was dirty or not a GitHub clone |
 | `/etc/ha-deploy/projects.conf` | root 0644 | registry |
-| `/etc/ha-deploy/ha-deploy.env` | root:deploy 0640 | MQTT settings (broker, login, `MQTT_TLS`, `MQTT_CA`) |
+| `/etc/ha-deploy/ha-deploy.env` | root:deploy 0640 | MQTT settings (broker, login, `MQTT_TLS`, `MQTT_CA`, `PUBLISH_LOG`) |
 | `/etc/ha-deploy/keys/` | deploy 0600 | read-only GitHub deploy keys (private repos) |
 | `/etc/doas.d/ha-deploy.conf` | root 0400 | generated: per project either `promote <id>` (recipe mode) or the six release verbs below (release mode), plus `rc-service <svc> restart` and `status` |
 | `/etc/init.d/ha-deploy` | root | OpenRC service |

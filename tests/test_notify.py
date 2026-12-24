@@ -373,6 +373,50 @@ def test_cli_refused_hold_publishes_nothing(cli_world):
     assert cli_world.factory_calls == []
 
 
+# ---------------------------------------------------------------- what a job printed stays on the host
+
+def _with_output(world):
+    jobs.StateStore(world.p).update(last={"status": "failed", "action": "deploy", "error": "build exited 1",
+                                          "log": ["$ sh deploy/build.sh", "  token=not-a-real-one"],
+                                          "logfile": "/var/log/ha-deploy/sample/x.log"})
+
+
+def _state(messages):
+    return json.loads([body for t, body, *_ in messages if t == "homelab/deploy/sample/state"][-1])
+
+
+@pytest.mark.parametrize("env", [{}, {"PUBLISH_LOG": "0"}, {"PUBLISH_LOG": ""}, {"PUBLISH_LOG": "true"}])
+def test_job_output_is_not_published_unless_asked_for(world, env):
+    _with_output(world)
+    client = Recorder()
+    assert notify.publish_state({**ENV, **env}, [world.p], lambda env: client) is True
+    assert "not-a-real-one" not in repr(client.sent)
+    st = _state(client.sent)
+    assert st["log"] == [] and st["status"] == "failed"                 # templates that read `log` still work
+    assert st["error"] == "build exited 1" and st["logfile"].endswith("x.log")
+
+
+def test_job_output_is_published_when_asked_for(world):
+    _with_output(world)
+    client = Recorder()
+    notify.publish_state({**ENV, "PUBLISH_LOG": "1"}, [world.p], lambda env: client)
+    assert _state(client.sent)["log"][-1] == "  token=not-a-real-one"
+
+
+def test_the_events_of_a_poll_run_carry_no_job_output(world):
+    _with_output(world)
+    client = Recorder()
+    notify.publish(ENV, [], lambda env: client, projects=world.projects, republish=["sample"])
+    assert _state(client.sent)["log"] == []
+
+
+@pytest.mark.parametrize("value, lines", [("0", []), ("1", ["  token=not-a-real-one"])])
+def test_the_listener_publishes_job_output_only_when_asked_for(world, lst, value, lines):
+    lst.env["PUBLISH_LOG"] = value
+    lst.publish_state(world.p, {"status": "running", "log": ["  token=not-a-real-one"]})
+    assert _state(lst.client.sent)["log"] == lines
+
+
 # ---------------------------------------------------------------- the listener and the hold switch
 
 class Msg:

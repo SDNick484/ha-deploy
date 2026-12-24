@@ -228,7 +228,7 @@ class Listener:
 
     # ---------------------------------------------------------------- publish
     def publish_state(self, p, state: dict, remember: bool = True) -> None:
-        state = notify.merge_state(p, state)      # a release project's state file rides along
+        state = notify.published_state(self.env, p, state)      # a release project's state file rides along
         payload = json.dumps(state, separators=(",", ":"))
         self.client.publish(discovery.state_topic(self.base, p.id), payload, qos=1, retain=True)
         if remember:
