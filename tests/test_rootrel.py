@@ -637,6 +637,56 @@ def test_apply_system_needs_a_built_release(world):
         rootrel.apply_system("sample")
 
 
+NESTED = MANIFEST.replace('data_dirs = ["/var/lib/sample"]', 'data_dirs = ["/var/lib/sample", "/var/lib/sample/a/b"]')
+
+
+def test_apply_system_creates_a_nested_data_directory(world):
+    world.build(manifest=NESTED)
+    assert rootrel.apply_system("sample") == 0
+    assert stat.S_IMODE((world.data / "a").stat().st_mode) == 0o755
+    assert stat.S_IMODE((world.data / "a/b").stat().st_mode) == 0o750
+
+
+def test_apply_system_does_not_create_a_directory_through_a_link_the_app_planted(world, tmp_path):
+    away = tmp_path / "away"
+    away.mkdir()
+    world.data.mkdir()
+    (world.data / "a").symlink_to(away)
+    world.build(manifest=NESTED)
+    with pytest.raises(rootrel.RelError, match="/var/lib/sample/a/b"):
+        rootrel.apply_system("sample")
+    assert os.listdir(away) == []
+
+
+@pytest.mark.parametrize("swapped", ["a", "b"])
+def test_apply_system_does_not_follow_a_link_swapped_in_while_it_works(world, tmp_path, monkeypatch, swapped):
+    away = tmp_path / "away"
+    away.mkdir(mode=0o711)
+    world.data.mkdir()
+    world.build(manifest=NESTED)
+    real = os.mkdir
+
+    def mkdir(path, *args, **kw):
+        real(path, *args, **kw)
+        if os.path.basename(path) == swapped:       # the app owns the parent, so it can do this
+            made = world.data / ("a" if swapped == "a" else "a/b")
+            made.rename(tmp_path / "moved")
+            made.symlink_to(away)
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    with pytest.raises(rootrel.RelError, match="/var/lib/sample/a/b"):
+        rootrel.apply_system("sample")
+    assert os.listdir(away) == [] and stat.S_IMODE(away.stat().st_mode) == 0o711
+
+
+def test_apply_system_leaves_an_existing_link_at_a_data_directory_alone(world, tmp_path):
+    away = tmp_path / "away"
+    away.mkdir(mode=0o711)
+    world.data.symlink_to(away)
+    world.build()
+    assert rootrel.apply_system("sample") == 0
+    assert world.data.is_symlink() and stat.S_IMODE(away.stat().st_mode) == 0o711
+
+
 # ---------------------------------------------------------------- snapshot and restore
 
 ORIGINAL_ROWS = [(1, "first"), (2, "second")]

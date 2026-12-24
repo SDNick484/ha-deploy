@@ -758,16 +758,37 @@ def _generated_cron(path: str, pid: str) -> bool:
 
 
 def _ensure_dir(path: str, uid: int, gid: int) -> bool:
-    """Create a directory owned by the service user, mode 0750, only when missing."""
+    """Create a directory owned by the service user, mode 0750, only when missing.
+
+    A directory above it may belong to the app, which can put a link there at any moment. So each
+    step works in the directory it has open, and no link is followed on the way or at the end."""
     if os.path.lexists(path):
         return False
-    parent = os.path.dirname(path)
-    if not os.path.isdir(parent):
-        os.makedirs(parent, mode=0o755)
-    os.mkdir(path, 0o750)
-    os.chown(path, uid, gid)
-    os.chmod(path, 0o750)
+    *parents, name = [c for c in path.split("/") if c]
+    fd = os.open("/", _O_DIR)
+    try:
+        for part in parents:
+            try:
+                os.mkdir(part, 0o755, dir_fd=fd)
+            except FileExistsError:
+                pass
+            fd = _step_into(fd, part)
+        os.mkdir(name, 0o750, dir_fd=fd)
+        fd = _step_into(fd, name)
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, 0o750)
+    except OSError as e:
+        raise RelError(f"cannot create {path}: {e.strerror} (is a link in the way?)") from None
+    finally:
+        os.close(fd)
     return True
+
+
+def _step_into(fd: int, name: str) -> int:
+    """Open the directory `name` in `fd`, which must not be a link, and close `fd`."""
+    nfd = os.open(name, _O_DIR, dir_fd=fd)
+    os.close(fd)
+    return nfd
 
 
 def apply_system(pid: str) -> int:
