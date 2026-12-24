@@ -1,6 +1,6 @@
 """Root verbs for release mode, reached only through doas (bin/ha-deploy-root <verb> <id>).
 
-    build         build the requested commit as deploy-build; place it at /opt/<name>/releases/<sha>
+    build         build the requested commit as the project's build user; place it at /opt/<name>/releases/<sha>
     apply-system  apply the system side of that release's manifest: user, packages, init
                   scripts, cron files, directories; prints {"changed": [...]}
     snapshot      copy the data directories of the running release to BACKUP_DIR/<id>/<name>/<n>
@@ -23,12 +23,12 @@ and validated as such:
   planted is replaced, never written through. SQLite files are read by the online backup API
   running as the service user, so a link swapped in under a database name gives the backup no
   more access than the app already has.
-- The build output is written by `deploy-build`. It is never moved into place: it is copied,
+- The build output is written by the project's own build user. It is never moved into place: it is copied,
   entry by entry, into a fresh root-owned tree, refusing anything the build user did not write,
   anything that is not a directory, regular file, or symlink, links that leave the tree, and
   trees over MAX_RELEASE. Setuid and setgid bits are dropped on the way.
 
-No code from an app repo runs as root here: `build` runs as BUILD_USER and `migrate` and cron
+No code from an app repo runs as root here: `build` runs as the project's build user and `migrate` and cron
 jobs run as the service user, each through su-exec with a fixed, minimal environment. The one
 exception is the init script, which OpenRC runs.
 
@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import ctypes
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -66,6 +67,7 @@ ROOT_UID = 0
 PROC = "/proc"
 INITD = "/etc/init.d"
 PERIODIC = "/etc/periodic"
+CRONTABS = "/etc/crontabs"
 ADDUSER = "/usr/sbin/adduser"
 ADDGROUP = "/usr/sbin/addgroup"
 PYTHON = sys.executable or "/usr/bin/python3"
@@ -86,6 +88,7 @@ STOP_TIMEOUT = 120                 # rc-service <service> stop in restore
 KILL_WAIT = 10                     # seconds to wait for a killed process group's leader
 SWEEP_ROUNDS = 50                  # passes over /proc when stopping what the build left running
 SWEEP_PAUSE = 0.05
+SWEEP_CLEAN = 3                    # empty passes in a row that end the sweep
 # Free space that must be there before a build or a snapshot starts. A release can be
 # MAX_RELEASE (2 GiB) and the deployer keeps two, but the limit is a ceiling and most apps are a
 # fraction of it: a floor that demanded the ceiling would refuse every deploy on a small host.
@@ -174,18 +177,48 @@ def _uid_pids(uid: int) -> list[int]:
     return pids
 
 
+def build_user(pid: str) -> str:
+    """The user that runs one project's build command and nothing else. Every project has its own,
+    so a process that slips past the sweep can reach no other project's build. An id that would
+    make a name longer than the 32 characters Linux allows is hashed."""
+    name = f"{BUILD_USER}-{pid}"
+    if len(name) > 32:
+        name = f"{BUILD_USER}-{hashlib.sha256(pid.encode()).hexdigest()[:32 - len(BUILD_USER) - 1]}"
+    return name
+
+
+def _ensure_build_user(user: str) -> tuple[int, int]:
+    if not _group_exists(user):
+        _check([ADDGROUP, "-S", user], "creating the build group", USER_TIMEOUT)
+    if not _user_exists(user):
+        _check([ADDUSER, "-S", "-D", "-H", "-h", "/var/empty", "-s", "/sbin/nologin", "-G", user, user],
+               "creating the build user", USER_TIMEOUT)
+    return _ids(user)
+
+
+def _drop_crontab(user: str) -> None:
+    """Where the host lets any user install a crontab, a build could leave one that crond runs."""
+    try:
+        os.unlink(os.path.join(CRONTABS, user))
+    except FileNotFoundError:
+        pass
+
+
 def _sweep_uid(uid: int) -> int:
     """Kill every process owned by `uid`; the number of processes signalled.
 
-    Only for BUILD_USER after a build: one build runs at a time (the global lock), and nothing
-    else runs as that user, so whatever is left is the build's. Repeats until a pass over /proc
-    finds nothing, so a process that forks while it is being killed is caught on the next pass."""
+    Only for a project's build user after its build: one build runs at a time (the global lock), and
+    nothing else runs as that user, so whatever is left is the build's. Repeats until SWEEP_CLEAN
+    passes over /proc in a row find nothing: a process that forks and exits while the directory is
+    read is missed by a single pass."""
     if uid in (0, os.getuid()):
         raise RelError(f"refusing to stop every process of uid {uid}")
     killed: set[int] = set()
+    clean = 0
     for _ in range(SWEEP_ROUNDS):
         pids = _uid_pids(uid)
-        if not pids:
+        clean = 0 if pids else clean + 1
+        if clean == SWEEP_CLEAN:
             return len(killed)
         for pid in pids:
             try:
@@ -195,7 +228,7 @@ def _sweep_uid(uid: int) -> int:
                 pass
         time.sleep(SWEEP_PAUSE)
     if left := _uid_pids(uid):
-        print(f"{len(left)} processes of {BUILD_USER} are still running after "
+        print(f"{len(left)} processes of build uid {uid} are still running after "
               f"{SWEEP_ROUNDS} passes: {' '.join(map(str, left[:10]))}", file=sys.stderr)
     return len(killed)
 
@@ -493,7 +526,7 @@ class _Copy:
             if st.st_uid != self.uid:
                 # A hard link to someone else's file (the build user cannot create one it may
                 # not read and write, but do not depend on protected_hardlinks).
-                raise RelError(f"build output {path!r} was not written by {BUILD_USER}")
+                raise RelError(f"build output {path!r} was not written by the build user")
             mode = 0o755 if st.st_mode & 0o100 else 0o644
             wfd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
             with os.fdopen(wfd, "wb") as fout:
@@ -574,7 +607,8 @@ def build(pid: str) -> int:
         if os.path.isfile(os.path.join(final, "COMMIT")) and not os.path.islink(final):
             print("exists")
             return 0
-        build_uid, build_gid = _ids(BUILD_USER)
+        user = build_user(p.id)
+        build_uid, build_gid = _ensure_build_user(user)
         scratch = os.path.join(BUILD_DIR, p.id)
         # Before anything is written: a build that fills the disk takes the running apps with it.
         # A refusal marks the commit bad like any failed build; it can be deployed by hand later.
@@ -605,9 +639,9 @@ def build(pid: str) -> int:
                     os.mkdir(d, 0o700)
                     os.chown(d, build_uid, build_gid)
                 env = {"PATH": BUILD_PATH, "HOME": home, "HADEPLOY_OUT": out, "HADEPLOY_SHA": sha}
-                print(f"building {p.id} {sha[:7]} as {BUILD_USER}: {' '.join(m.build)}", flush=True)
+                print(f"building {p.id} {sha[:7]} as {user}: {' '.join(m.build)}", flush=True)
                 try:
-                    r = _run([SU_EXEC, BUILD_USER, *m.build], cwd=src, env=env,
+                    r = _run([SU_EXEC, user, *m.build], cwd=src, env=env,
                              stdin=subprocess.DEVNULL, timeout=BUILD_TIMEOUT,
                              start_new_session=True, preexec_fn=_lowered_priority())
                 except subprocess.TimeoutExpired:
@@ -615,8 +649,10 @@ def build(pid: str) -> int:
                 finally:
                     # Before the output is copied and the scratch removed, whatever the result:
                     # the build user runs the build and nothing else, so nothing outlives it.
+                    _drop_crontab(user)
                     if n := _sweep_uid(build_uid):
                         print(f"stopped {n} processes the build left running", flush=True)
+                    _drop_crontab(user)          # again: a process may have put it back while it lived
                 if r.returncode != 0:
                     raise RelError(f"build exited {r.returncode}")
 

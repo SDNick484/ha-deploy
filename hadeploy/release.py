@@ -9,7 +9,7 @@ A deploy of <new> over the running <old>:
 
     fetch         git fetch, to know what is new
     build         root verb: get <new> from the pinned repo (never from here), and build it as
-                  deploy-build into /opt/<name>/releases/<new>
+                  deploy-build-<id> into /opt/<name>/releases/<new>
     apply_system  root verb: user, packages, init scripts, cron, and directories from <new>
     snapshot      root verb: copy the data directories, while <old> is still serving
     activate      root verb: point /opt/<name>/current at <new>

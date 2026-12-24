@@ -126,6 +126,7 @@ def test_release_mode_optional_keys():
     (("user=sample", ""), "missing user"),
     (("user=sample", "user=root"), "user"),
     (("user=sample", "user=deploy"), "user"),
+    (("user=sample", "user=deploy-build-other"), "user"),
     (("user=sample", "user=Bad"), "user"),
     (("mode=release", "mode=release recipe=copy"), "recipe"),
     (("mode=release", "mode=release files=app.py"), "files"),

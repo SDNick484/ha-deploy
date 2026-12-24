@@ -11,7 +11,7 @@
 #   /etc/doas.d/ha-deploy.conf         generated from projects.conf (root 0400)
 #   /var/lib/ha-deploy/                deploy's state, artifacts, locks (deploy 0750)
 #   /var/lib/ha-deploy-root/           root-only promote and request staging (0700)
-#   /var/lib/ha-deploy-build/          release-mode build scratch (root 0711; per job root:deploy-build 0750)
+#   /var/lib/ha-deploy-build/          release-mode build scratch (root 0711; per job root:deploy-build-<id> 0750)
 #   /var/lib/ha-deploy-fetch/          root's own copies of release-mode repos (root 0711; per project deploy-fetch 0700)
 #   /var/lib/ha-deploy-status/         release-mode public state files (deploy 0755)
 #   /var/backups/ha-deploy/<id>/       pre-deploy data snapshots, last 5 (root 0700)
@@ -45,14 +45,9 @@ say "User deploy"
 grep -q '^deploy:' /etc/group || addgroup -S deploy
 id deploy >/dev/null 2>&1 || adduser -S -D -H -h /var/lib/ha-deploy -s /sbin/nologin -G deploy deploy
 
-say "User deploy-build"
-# Runs release-mode repo build commands and nothing else: no home, no shell, its own group.
-grep -q '^deploy-build:' /etc/group || addgroup -S deploy-build
-id deploy-build >/dev/null 2>&1 || adduser -S -D -H -h /var/empty -s /sbin/nologin -G deploy-build deploy-build
-
 say "User deploy-fetch"
-# Runs root's own git fetches of release-mode repos and nothing else. It is not deploy and not
-# deploy-build, so neither can change what root builds a release from.
+# Runs root's own git fetches of release-mode repos and nothing else. It is not deploy and no
+# build user, so neither can change what root builds a release from.
 grep -q '^deploy-fetch:' /etc/group || addgroup -S deploy-fetch
 id deploy-fetch >/dev/null 2>&1 || adduser -S -D -H -h /var/empty -s /sbin/nologin -G deploy-fetch deploy-fetch
 

@@ -131,13 +131,13 @@ as_deploy "ha-deploy run sample deploy" >/dev/null || fail "deploy of B failed"
 	fail "state file after B: $(state 's')"
 loose=$(find /opt/sample ! -type l \( ! -user root -o ! -group root -o -perm -0020 -o -perm -0002 \))
 [ -z "$loose" ] || fail "writable by someone other than root under /opt/sample: $loose"
-for u in deploy deploy-build; do
+for u in deploy deploy-build-sample; do
 	for d in /opt/sample /opt/sample/releases "/opt/sample/releases/$B"; do
 		if su-exec "$u" touch "$d/.probe" 2>/dev/null; then fail "$u can write in $d"; fi
 	done
 	if su-exec "$u" sh -c "echo x >>/opt/sample/releases/$B/app.py" 2>/dev/null; then fail "$u can change app.py"; fi
 done
-ok "deployed B; releases holds A and B; nothing under /opt/sample is writable by deploy or deploy-build"
+ok "deployed B; releases holds A and B; nothing under /opt/sample is writable by deploy or the build user"
 
 step "3. deploy C, which exits at start, with a marker row in the data"
 sql "INSERT INTO starts VALUES (0, 'marker', 'marker')" >/dev/null
@@ -159,9 +159,9 @@ as_deploy "ha-deploy poll" >/tmp/poll.out 2>/tmp/poll.err || { cat /tmp/poll.err
 [ "$(health_commit)" = "$B" ] || fail "poll changed what runs after the rollback"
 ok "the bad head was left alone"
 
-step "4. the build ran as deploy-build"
-[ "$(cat /opt/sample/current/built-by)" = deploy-build ] || fail "built-by says $(cat /opt/sample/current/built-by)"
-ok "built-by says deploy-build"
+step "4. the build ran as the project's own build user"
+[ "$(cat /opt/sample/current/built-by)" = deploy-build-sample ] || fail "built-by says $(cat /opt/sample/current/built-by)"
+ok "built-by says deploy-build-sample"
 
 step "5. the root helper takes one id and nothing else"
 rc=0
@@ -187,7 +187,7 @@ for sha in "$FORGED" "$(echo "$FORGED" | tr 0-9a-f 1-9a-f0)"; do
 	grep -q 'is not on main of example/app' /tmp/forged.out || { cat /tmp/forged.out; fail "refused for another reason"; }
 	[ ! -e "/opt/sample/releases/$sha" ] || fail "the forged release exists"
 done
-for u in deploy deploy-build; do
+for u in deploy deploy-build-sample; do
 	if su-exec "$u" ls /var/lib/ha-deploy-fetch/sample.git >/dev/null 2>&1; then fail "$u can read the mirror"; fi
 	if su-exec "$u" touch /var/lib/ha-deploy-fetch/x 2>/dev/null; then fail "$u can write beside the mirror"; fi
 done

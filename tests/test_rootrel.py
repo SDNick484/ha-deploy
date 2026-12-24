@@ -90,19 +90,21 @@ def world(tmp_path, monkeypatch):
     w.root_tmp = tmp_path / "root-tmp"
     w.initd = w.root / "etc" / "init.d"
     w.periodic = w.root / "etc" / "periodic"
+    w.crontabs = w.root / "etc" / "crontabs"
     w.initd.mkdir(parents=True)
+    w.crontabs.mkdir()
     for period in ("15min", "hourly", "daily", "weekly", "monthly"):
         (w.periodic / period).mkdir(parents=True)
     w.projects = {"sample": registry.parse_line(REL, 1)}
     w.p = w.projects["sample"]
-    w.runs, w.users, w.groups, w.packages = [], set(), set(), set()
+    w.runs, w.users, w.groups, w.packages = [], {"deploy-build-sample"}, {"deploy-build-sample"}, set()
     w.build_impl = _default_build
     w.fail_build = 0
     w.sweeps = []
 
     for name, value in {"ROOT": str(w.root), "STATE_DIR": str(w.state), "BUILD_DIR": str(w.build_dir),
                         "BACKUP_DIR": str(w.backups), "ROOT_TMP": str(w.root_tmp),
-                        "INITD": str(w.initd), "PERIODIC": str(w.periodic),
+                        "INITD": str(w.initd), "PERIODIC": str(w.periodic), "CRONTABS": str(w.crontabs),
                         "ROOT_UID": os.getuid()}.items():
         monkeypatch.setattr(rootrel, name, value)
     monkeypatch.setattr(rootrel, "_load_projects", lambda: w.projects)
@@ -119,7 +121,7 @@ def world(tmp_path, monkeypatch):
         argv = list(argv)
         w.runs.append((argv, kw))
         ok = subprocess.CompletedProcess(argv, 0)
-        if argv[0] == SU_EXEC and argv[1] == "deploy-build":
+        if argv[0] == SU_EXEC and argv[1] == "deploy-build-sample":
             if w.fail_build:
                 return subprocess.CompletedProcess(argv, w.fail_build)
             return subprocess.CompletedProcess(argv, w.build_impl(kw["env"]["HADEPLOY_OUT"], kw["env"]["HADEPLOY_SHA"]))
@@ -224,9 +226,9 @@ def test_apk_does_not_run_in_the_callers_directory(world, monkeypatch, tmp_path)
 def test_build_runs_the_manifest_command_as_the_build_user(world):
     rootrel.build("sample")
     argv, kw = world.runs[-1]
-    assert argv[:3] == [SU_EXEC, "deploy-build", "sh"]
+    assert argv[:3] == [SU_EXEC, "deploy-build-sample", "sh"]
     assert kw["env"].keys() == {"PATH", "HOME", "HADEPLOY_OUT", "HADEPLOY_SHA"} and kw["timeout"] == 900
-    assert argv == [SU_EXEC, "deploy-build", "sh", "deploy/build.sh"]
+    assert argv == [SU_EXEC, "deploy-build-sample", "sh", "deploy/build.sh"]
     assert kw["env"]["HADEPLOY_SHA"] == SHA and kw["cwd"].endswith("/src")
     assert kw["env"]["HADEPLOY_OUT"].startswith(str(world.build_dir) + "/")
 
@@ -366,7 +368,7 @@ def test_build_output_not_written_by_the_build_user_is_refused(world, monkeypatc
 
 def test_build_is_started_in_its_own_session_with_a_time_limit(world):
     rootrel.build("sample")
-    [(argv, kw)] = [(a, k) for a, k in world.runs if a[:2] == [SU_EXEC, "deploy-build"]]
+    [(argv, kw)] = [(a, k) for a, k in world.runs if a[:2] == [SU_EXEC, "deploy-build-sample"]]
     assert kw["start_new_session"] is True and kw["timeout"] == rootrel.BUILD_TIMEOUT
 
 
@@ -389,7 +391,7 @@ def test_build_user_is_swept_after_a_timed_out_build(world, monkeypatch):
     run = rootrel._run
 
     def timing_out(argv, **kw):
-        if argv[:2] == [SU_EXEC, "deploy-build"]:
+        if argv[:2] == [SU_EXEC, "deploy-build-sample"]:
             world.runs.append((argv, kw))
             raise subprocess.TimeoutExpired(argv, kw["timeout"])
         return run(argv, **kw)
@@ -404,6 +406,50 @@ def test_build_reports_the_processes_the_sweep_stopped(world, monkeypatch, capsy
     monkeypatch.setattr(rootrel, "_sweep_uid", lambda uid: 3)
     rootrel.build("sample")
     assert "stopped 3 processes the build left running" in capsys.readouterr().out
+
+
+def test_each_project_is_built_as_a_user_of_its_own(world):
+    world.users.clear()
+    world.groups.clear()
+    asked = []
+    ids = rootrel._ids
+    rootrel._ids = lambda user: asked.append(user) or ids(user)
+    try:
+        rootrel.build("sample")
+    finally:
+        rootrel._ids = ids
+    assert [a[1:] for a in _commands(world, "addgroup")] == [["-S", "deploy-build-sample"]]
+    assert [a[1:] for a in _commands(world, "adduser")] == [
+        ["-S", "-D", "-H", "-h", "/var/empty", "-s", "/sbin/nologin", "-G", "deploy-build-sample", "deploy-build-sample"]]
+    assert asked == ["deploy-build-sample"]
+    assert [a[1] for a, _ in world.runs if a[0] == SU_EXEC] == ["deploy-build-sample"]
+
+
+def test_the_build_user_is_not_created_twice(world):
+    rootrel.build("sample")
+    assert _commands(world, "addgroup") == _commands(world, "adduser") == []
+
+
+def test_build_user_names_are_valid_distinct_and_reserved():
+    ids = ["a", "x" * 19, "x" * 20, "x" * 40, "x" * 39 + "y", "x" * 39 + "z"]
+    names = [rootrel.build_user(i) for i in ids]
+    assert names[:2] == ["deploy-build-a", "deploy-build-" + "x" * 19]
+    assert len(set(names)) == len(ids)
+    for n in names:
+        assert registry.USER_RE.match(n) and registry.reserved_user(n)
+
+
+def test_a_crontab_the_build_left_is_removed_before_the_sweep(world):
+    tab = world.crontabs / "deploy-build-sample"
+    seen = []
+    world.build_impl = lambda out, sha: tab.write_text("* * * * * true\n") and _default_build(out, sha)
+    sweep = rootrel._sweep_uid
+    rootrel._sweep_uid = lambda uid: seen.append(tab.exists()) or 0
+    try:
+        rootrel.build("sample")
+    finally:
+        rootrel._sweep_uid = sweep
+    assert seen == [False] and not tab.exists()
 
 
 def test_build_refuses_a_dest_others_can_write(world):
@@ -1030,6 +1076,15 @@ def test_sweep_gives_up_after_its_passes_and_says_so(tmp_path, monkeypatch, caps
     assert "still running" in capsys.readouterr().err
 
 
+def test_one_empty_look_at_proc_does_not_end_the_sweep(monkeypatch):
+    """A process that forks and exits can be missed by one listing."""
+    looks, killed = iter([[], [101], [], [], []]), []
+    monkeypatch.setattr(rootrel, "_uid_pids", lambda uid: next(looks))
+    monkeypatch.setattr(rootrel, "SWEEP_PAUSE", 0)
+    monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append(pid))
+    assert rootrel._sweep_uid(4242) == 1 and killed == [101]
+
+
 def test_sweep_refuses_root_and_its_own_uid(monkeypatch):
     monkeypatch.setattr(os, "kill", lambda pid, sig: pytest.fail("signalled something"))
     for uid in {0, os.getuid()}:
@@ -1117,7 +1172,7 @@ def test_build_is_refused_when_the_releases_filesystem_is_low(world, monkeypatch
     assert str(world.dest / "releases") in msg and str(low) in msg and str(rootrel.MIN_FREE_BUILD) in msg
     assert "ha-deploy run sample deploy" in msg
     assert _scratch_untouched(world) and not world.release.exists()
-    assert not [a for a, _ in world.runs if a[:2] == [SU_EXEC, "deploy-build"]]
+    assert not [a for a, _ in world.runs if a[:2] == [SU_EXEC, "deploy-build-sample"]]
 
 
 def test_build_is_refused_when_the_scratch_filesystem_is_low(world, monkeypatch):
@@ -1126,7 +1181,7 @@ def test_build_is_refused_when_the_scratch_filesystem_is_low(world, monkeypatch)
         rootrel.build("sample")
     assert _scratch_untouched(world) and not world.release.exists()
     assert not (world.build_dir / "sample").exists()
-    assert not [a for a, _ in world.runs if a[:2] == [SU_EXEC, "deploy-build"]]
+    assert not [a for a, _ in world.runs if a[:2] == [SU_EXEC, "deploy-build-sample"]]
 
 
 def test_build_proceeds_at_the_threshold(world, monkeypatch):
@@ -1149,11 +1204,11 @@ def test_build_of_an_existing_release_needs_no_space(world, monkeypatch, capsys)
 def test_build_child_runs_at_lowered_priority_and_the_helper_does_not(world):
     before = os.nice(0)
     rootrel.build("sample")
-    [(argv, kw)] = [(a, k) for a, k in world.runs if a[:2] == [SU_EXEC, "deploy-build"]]
+    [(argv, kw)] = [(a, k) for a, k in world.runs if a[:2] == [SU_EXEC, "deploy-build-sample"]]
     assert callable(kw["preexec_fn"])
     assert os.nice(0) == before
     rootrel.apply_system("sample")
-    others = [k for a, k in world.runs if a[:2] != [SU_EXEC, "deploy-build"]]
+    others = [k for a, k in world.runs if a[:2] != [SU_EXEC, "deploy-build-sample"]]
     assert others and all("preexec_fn" not in k for k in others)
 
 
@@ -1180,7 +1235,7 @@ def test_the_priority_step_survives_a_host_without_ioprio_set(monkeypatch):
 def test_migrate_and_the_sqlite_backup_keep_normal_priority(live):
     snap(live)
     rootrel.migrate("sample")
-    assert live.runs and all("preexec_fn" not in k for a, k in live.runs if a[:2] != [SU_EXEC, "deploy-build"])
+    assert live.runs and all("preexec_fn" not in k for a, k in live.runs if a[:2] != [SU_EXEC, "deploy-build-sample"])
 
 
 def _snapshot_names(world):

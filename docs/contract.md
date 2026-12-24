@@ -52,7 +52,7 @@ Unknown keys are an error, and so is a wrong type. The file is at most 64 KiB.
 | Field | Required | Meaning |
 |---|---|---|
 | `schema` | yes | The integer `1`. Any other value is refused. |
-| `service_user` | yes | The unprivileged user the services run as, for example `"sample"`. Matches `^[a-z_][a-z0-9_-]{0,31}$` and is never `root`, `deploy`, `deploy-build`, or `deploy-fetch`. Must equal the registry's `user=`. |
+| `service_user` | yes | The unprivileged user the services run as, for example `"sample"`. Matches `^[a-z_][a-z0-9_-]{0,31}$` and is never `root`, `deploy`, `deploy-build`, `deploy-fetch`, or a name that starts with `deploy-build-`. Must equal the registry's `user=`. |
 | `services` | yes | Non-empty list of OpenRC service names, for example `["sample", "sample-worker"]`. Each matches `^[a-z0-9][a-z0-9._-]{0,63}$`. Every one must be in the registry's `service=`. |
 | `init_scripts` | yes | Table of service name to the script's path in the repo, for example `sample = "deploy/sample.initd"`. Exactly one entry per service, no extras. Installed as `/etc/init.d/<service>`. |
 | `apk_packages` | no | Alpine packages to install if missing, for example `["python3", "sqlite"]`. Each matches `^[a-z0-9][a-z0-9+._-]{0,63}$`. Packages are added, never removed, and a rollback never removes them. Default none. |
@@ -105,7 +105,9 @@ manifest is valid and inside the pins, and 1 otherwise, with each problem on std
 
 ## The build
 
-`build` runs as the unprivileged `deploy-build` user, never as root and never as the deployer.
+`build` runs as an unprivileged user that belongs to this project alone, `deploy-build-<project id>`,
+never as root, never as the deployer, and never as the user another project's build runs as. The
+deployer creates the user.
 
 - The working directory is a read-only export of the commit (the equivalent of `git archive`),
   in a scratch directory that is emptied before and after the build.
@@ -124,7 +126,7 @@ manifest is valid and inside the pins, and 1 otherwise, with each problem on std
 - The build has a 15 minute limit. It runs in its own session, and at the limit its whole process
   group is killed.
 - Nothing the build starts outlives it. When the build ends, whether it passed, failed, or ran out
-  of time, every process still running as `deploy-build` is killed, before the output is read. A
+  of time, every process still running as the build user is killed, before the output is read. A
   build that starts a server or daemon to test against must stop it before it exits, and must not
   expect it to be there afterwards.
 - The output must be **relocatable**: it is built in one place and run from
