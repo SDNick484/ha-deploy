@@ -3,6 +3,7 @@ the client factory; nothing here opens a socket. The real broker is exercised in
 import json
 import logging
 import os
+import re
 import types
 
 import pytest
@@ -791,6 +792,44 @@ def test_tls_check_reports_the_plain_text_port_and_a_bad_ca(ca_pem):
     assert errors == [] and "MQTT_TLS=1 with MQTT_PORT=1883" in warnings[0]
     errors, _ = mqttclient.check({**ENV, "MQTT_TLS": "1", "MQTT_PORT": "8883", "MQTT_CA": "/nonexistent/ca.pem"})
     assert errors and "/nonexistent/ca.pem" in errors[0]
-    assert mqttclient.check(ENV) == ([], [])
-    errors, warnings = mqttclient.check({**ENV, "MQTT_CA": ca_pem})
+    local = {**ENV, "MQTT_HOST": "127.0.0.1"}
+    assert mqttclient.check(local) == ([], [])
+    errors, warnings = mqttclient.check({**local, "MQTT_CA": ca_pem})
     assert errors == [] and "ignored" in warnings[0]
+
+
+SHIPPED_LINE = "1          # set with port 8883 if you move to TLS; the broker's certificate is always verified"
+
+
+@pytest.mark.parametrize("value", ["true", "yes", "on", "2", "1 # comment", SHIPPED_LINE])
+def test_a_tls_setting_that_is_not_0_or_1_is_refused_instead_of_connecting_in_plain_text(tls_calls, value):
+    env = {**ENV, "MQTT_TLS": value}
+    with pytest.raises(mqttclient.MqttConfigError, match="MQTT_TLS must be 0 or 1"):
+        mqttclient.build_client(env, "sample-client")
+    errors, _ = mqttclient.check(env)
+    assert len(errors) == 1 and "MQTT_TLS must be 0 or 1" in errors[0]
+
+
+def test_an_empty_tls_setting_is_the_default(tls_calls):
+    mqttclient.build_client({**ENV, "MQTT_TLS": ""}, "sample-client")
+    assert tls_calls == [] and mqttclient.check({**ENV, "MQTT_TLS": ""})[0] == []
+
+
+def test_every_setting_in_the_shipped_env_file_works_when_its_line_is_uncommented(tmp_path):
+    """load_env keeps everything after the `=`, so a comment on the same line becomes the value."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "conf", "ha-deploy.env.example"), encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    path = tmp_path / "env"
+    path.write_text("\n".join(re.sub(r"^# ([A-Z_]+=)", r"\1", ln) for ln in lines) + "\n")
+    env = listener.load_env(str(path))
+    assert env["MQTT_TLS"] == "1" and {"MQTT_CA", "MQTT_CLIENT_ID", "GITHUB_TOKEN"} <= set(env)
+    assert [k for k, v in env.items() if "#" in v] == []
+
+
+@pytest.mark.parametrize("host, warned", [("192.0.2.10", True), ("broker.example.com", True), ("::2", True),
+                                          ("localhost", False), ("127.0.0.1", False), ("::1", False), ("", False)])
+def test_check_warns_when_the_broker_password_crosses_the_network_in_plain_text(host, warned):
+    errors, warnings = mqttclient.check({**ENV, "MQTT_HOST": host})
+    assert errors == [] and [("plain text" in w and host in w) for w in warnings] == [True] * warned
+    assert mqttclient.check({**ENV, "MQTT_HOST": host, "MQTT_TLS": "1", "MQTT_PORT": "8883"}) == ([], [])

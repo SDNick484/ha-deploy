@@ -398,14 +398,16 @@ all three.
 
 | key | default | what it is |
 |---|---|---|
-| `MQTT_TLS` | `0` | `1` connects with TLS (use the broker's TLS port, usually `8883`) and always verifies the broker's certificate against the system trust store |
+| `MQTT_TLS` | `0` | exactly `0` or `1`; `1` connects with TLS (use the broker's TLS port, usually `8883`) and always verifies the broker's certificate against the system trust store |
 | `MQTT_CA` | unset | the absolute path of a PEM file of CA certificates to trust, for a broker whose certificate comes from a private or self-signed authority; read only when `MQTT_TLS=1` |
 
-There is no setting that turns certificate verification off. An `MQTT_CA` that is not an absolute
-path, does not exist, or cannot be read by the `deploy` user is an error: the listener does not
+There is no setting that turns certificate verification off. An `MQTT_TLS` that is not `0` or `1`
+(`true`, or a comment on the same line), and an `MQTT_CA` that is not an absolute path, does not
+exist, or cannot be read by the `deploy` user, is an error: the listener does not
 start, `ha-deploy pub` refuses to connect, the poll's publisher logs it as a failed publish, and
 `ha-deploy check` names it and exits 1. `ha-deploy check` also warns about `MQTT_TLS=1` with port `1883`,
-the plain-text port.
+the plain-text port, and about a broker on another machine without TLS: the broker password and every
+command then cross the network in plain text.
 
 ## Install / upgrade
 
