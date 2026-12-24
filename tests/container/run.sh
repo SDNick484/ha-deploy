@@ -243,7 +243,23 @@ SELFSHA=$(as_deploy "git -C $SELFSRC rev-parse HEAD")
 projsum=$(md5sum < /etc/ha-deploy/projects.conf)
 sum1=$(md5sum < "$ENVF")
 statesum=$(md5sum < "$STATE")
-sh "$SELFSRC/install.sh" >/tmp/self-install.out 2>&1 || { cat /tmp/self-install.out; fail "install.sh from the checkout failed"; }
+# As root would run it, from a terminal. A stand-in for doas, which the check at the end calls, reports
+# whether what runs as deploy can open that terminal: if it can, it can type into it.
+cat >/usr/local/bin/doas <<'EOF'
+#!/bin/sh
+if [ "$(id -un)" = deploy ]; then
+	if (: </dev/tty) 2>/dev/null; then echo reached; else echo none; fi >/tmp/tty-probe
+fi
+exec /usr/bin/doas "$@"
+EOF
+chmod 0755 /usr/local/bin/doas
+python3 -c 'import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))' \
+	sh "$SELFSRC/install.sh" </dev/null >/tmp/self-install.out 2>&1 ||
+	{ cat /tmp/self-install.out; fail "install.sh from the checkout failed"; }
+rm /usr/local/bin/doas
+[ "$(cat /tmp/tty-probe)" = none ] || fail "what install.sh runs as deploy can open root's terminal"
+grep -q "registry OK" /tmp/self-install.out || fail "install.sh did not show what the check printed"
+ok "install.sh runs the check as deploy, away from root's terminal"
 [ "$(cat /opt/ha-deploy/COMMIT)" = "$(printf '%s\n%s\n%s' "$SELFSHA" "$SELFSRC" example/ha-deploy)" ] ||
 	fail "COMMIT is: $(cat /opt/ha-deploy/COMMIT)"
 [ "$(stat -c '%U:%G %a' /opt/ha-deploy/COMMIT)" = "root:root 644" ] || fail "COMMIT is $(stat -c '%U:%G %a' /opt/ha-deploy/COMMIT)"

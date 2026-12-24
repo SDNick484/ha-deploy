@@ -35,7 +35,7 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 [ -f /etc/alpine-release ] || die "this installer is for Alpine"
 [ -f "$HERE/hadeploy/__init__.py" ] || die "run from an ha-deploy checkout"
 [ -x /sbin/rc-service ] || die "/sbin/rc-service not found"
-cd /   # every `su deploy` below must start somewhere deploy can enter (not /root)
+cd /   # what runs as deploy below must start somewhere deploy can enter (not /root)
 
 say "Packages"
 apk add --no-cache python3 py3-pip git doas sqlite openssh-client su-exec logrotate >/dev/null </dev/null
@@ -184,7 +184,13 @@ say "doas rules"
 "$PREFIX/bin/ha-deploy-root" sync-doas
 
 say "Checks (as deploy)"
-su -s /bin/sh deploy -c "cd / && HOME=/var/lib/ha-deploy $PREFIX/bin/ha-deploy check" || echo "    (fix the items above, then: rc-service ha-deploy restart)"
+# In a session of its own, with no way to this terminal: what runs as deploy could otherwise type into
+# root's shell, or read what root types next. The substitution keeps the exit status.
+if CHECKED=$(HOME=/var/lib/ha-deploy setsid su-exec deploy "$PREFIX/bin/ha-deploy" check </dev/null 2>&1); then
+	printf '%s\n' "$CHECKED"
+else
+	printf '%s\n' "$CHECKED" "    (fix the items above, then: rc-service ha-deploy restart)"
+fi
 
 rc-update add ha-deploy default >/dev/null 2>&1 || true
 if grep -q '^MQTT_PASSWORD=.' "$ETC/ha-deploy.env" && grep -q '^MQTT_HOST=.' "$ETC/ha-deploy.env"; then

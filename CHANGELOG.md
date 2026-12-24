@@ -41,6 +41,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 - Rejected MQTT messages write at most 30 short lines a minute to `listener.log`, and the log rotates at 10 MB as well as weekly, so a broker client cannot fill the disk.
 - A manual rollback in release mode snapshots the current data before it restores the older snapshot, so the writes made since the last deploy are no longer gone for good.
 - The check for a newer ha-deploy asks GitHub by URL and no longer runs git in the checkout `install.sh` ran from, which anyone could recreate when it was under `/tmp`.
+- `install.sh` runs its check as `deploy` in a session without root's terminal, and `ha-deploy doctor` warns when the kernel lets a program type into the terminal it runs in.
 - A code change whose CI run was cancelled by a newer push is deployed once a later commit that changes only `ignore_paths` has passed the checks it lacks, instead of waiting as `ci_failed` or `ci_missing` until someone re-runs it.
 - `install.sh` installs logrotate, checks the rotation config with `logrotate -d`, and warns when crond is not running, so the configured rotation runs (#20).
 - Every command a job runs stops at its time limit even when it prints nothing, a timed-out build's whole process group is killed, and processes a build leaves behind are killed when it ends (#24).

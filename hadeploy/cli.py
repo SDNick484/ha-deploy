@@ -46,6 +46,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
@@ -406,6 +407,7 @@ def cmd_manifest_check(path: str, project_id: str | None) -> int:
 
 CRONTAB = f"/etc/crontabs/{DEPLOY_USER}"
 PROC = "/proc"
+TIOCSTI = "/proc/sys/dev/tty/legacy_tiocsti"
 HEARTBEAT_MAX_AGE = 30 * 60       # seconds; Workbench flags the deployer at the same age
 OUTBOX_FAIL_AGE = 6 * 3600        # events undelivered this long: several poll runs could not reach the broker
 CHECK_TIMEOUT = 60                # seconds for the one probe that runs other code (`check`)
@@ -594,6 +596,23 @@ def _doctor_logrotate() -> tuple[str, str]:
     return "WARN", "logrotate is not installed, so listener.log and poll.log grow without bound (apk add logrotate)"
 
 
+def _doctor_terminal() -> tuple[str, str]:
+    """`su deploy -c ...` in root's shell shares root's terminal with whatever runs as deploy."""
+    risk = "a program run with `su deploy -c` can type commands into root's shell"
+    try:
+        with open(TIOCSTI, encoding="utf-8") as f:
+            allowed = f.read().strip() != "0"
+    except FileNotFoundError:             # the setting came with Linux 6.2; before that, always allowed
+        kernel = re.match(r"(\d+)\.(\d+)", os.uname().release)
+        if kernel and (int(kernel[1]), int(kernel[2])) < (6, 2):
+            return "WARN", f"this kernel is older than 6.2, so {risk}"
+        return "OK", "the kernel has no setting that lets a program type into its terminal"
+    if allowed:
+        return "WARN", (f"{risk}; set dev.tty.legacy_tiocsti=0 in /etc/sysctl.conf (in a container, on the machine "
+                        "that runs it)")
+    return "OK", "a program cannot type into its terminal"
+
+
 def _doctor_token(projects, env) -> tuple[str, str]:
     release = [p for p in projects.values() if p.mode == "release"]
     if (env.get("GITHUB_TOKEN") or "").strip():
@@ -645,6 +664,7 @@ def doctor_results(projects, env, now: float, load_error: str | None = None) -> 
     run("outbox", _doctor_outbox, now)
     run("build lock", _doctor_build_lock)
     run("logrotate", _doctor_logrotate)
+    run("terminal", _doctor_terminal)
     if projects is not None:
         run("github token", _doctor_token, projects, env or {})
         for p in projects.values():
