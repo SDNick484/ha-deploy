@@ -9,7 +9,7 @@
 # rc-service stands in for /sbin/rc-service), the real network, and real data.
 set -eu
 
-SRC=/src
+SRC=/usr/local/src/ha-deploy
 HERE=$SRC/tests/container
 ORIGIN=/srv/origin/app.git
 WORK=/srv/origin/work
@@ -40,10 +40,27 @@ state() { python3 -c 'import json, sys; print(eval(sys.argv[2], {"s": json.load(
 sql() { su-exec sample python3 -c 'import sqlite3, sys; c = sqlite3.connect("/var/lib/sample/app.db"); r = c.execute(sys.argv[1]).fetchall(); c.commit(); print(r[0][0] if r else "")' "$1"; }
 
 step "OpenRC stand-in and what a full Alpine host already has"
+# /src belongs to whoever runs the rehearsal; root installs from a copy of its own.
+mkdir -p /usr/local/src
+cp -r /src "$SRC"
+chown -R root:root "$SRC"
+chmod -R go-w "$SRC"
 apk add --no-cache su-exec >/dev/null
 install -m 0755 "$HERE/rc-service" /sbin/rc-service
 mkdir -p /etc/init.d /etc/logrotate.d /etc/periodic/15min /etc/periodic/hourly /etc/periodic/daily \
 	/etc/periodic/weekly /etc/periodic/monthly
+
+step "install.sh refuses a checkout that someone other than root can change"
+refused() {
+	if sh "$SRC/install.sh" >/tmp/refused.out 2>&1; then fail "install.sh ran from a checkout with $1"; fi
+	grep -q "can be changed by a user other than root" /tmp/refused.out || { cat /tmp/refused.out; fail "wrong refusal for $1"; }
+	[ ! -e /opt/ha-deploy ] || fail "install.sh installed something from a checkout with $1"
+}
+chown 1234 "$SRC/hadeploy/cli.py"; refused "a file of another user"; chown root "$SRC/hadeploy/cli.py"
+chmod g+w "$SRC/bin"; refused "a directory its group can write"; chmod g-w "$SRC/bin"
+chown 1234 /usr/local/src; refused "a parent directory of another user"; chown root /usr/local/src
+chmod o+w /usr/local/src; refused "a parent directory anyone can write"; chmod o-w /usr/local/src
+ok "refused each time, with nothing installed"
 
 step "install.sh"
 sh "$SRC/install.sh"
@@ -55,11 +72,11 @@ step "install.sh records the commit it installed from"
 # /src is a checkout only when it is a clean clone with a GitHub origin (CI); a local worktree
 # mounted here has a .git file that points outside the container, so nothing is recorded.
 if [ -f /opt/ha-deploy/COMMIT ]; then
-	[ "$(sed -n 1p /opt/ha-deploy/COMMIT)" = "$(git -c safe.directory=/src -C /src rev-parse HEAD)" ] ||
-		fail "COMMIT line 1 is not /src's HEAD"
-	[ "$(sed -n 2p /opt/ha-deploy/COMMIT)" = /src ] || fail "COMMIT line 2 is $(sed -n 2p /opt/ha-deploy/COMMIT)"
+	[ "$(sed -n 1p /opt/ha-deploy/COMMIT)" = "$(git -C "$SRC" rev-parse HEAD)" ] ||
+		fail "COMMIT line 1 is not the checkout's HEAD"
+	[ "$(sed -n 2p /opt/ha-deploy/COMMIT)" = "$SRC" ] || fail "COMMIT line 2 is $(sed -n 2p /opt/ha-deploy/COMMIT)"
 	[ "$(stat -c '%U:%G %a' /opt/ha-deploy/COMMIT)" = "root:root 644" ] || fail "COMMIT is $(stat -c '%U:%G %a' /opt/ha-deploy/COMMIT)"
-	ok "COMMIT records /src's HEAD (step 7 checks the file in full)"
+	ok "COMMIT records the checkout's HEAD (step 7 checks the file in full)"
 else
 	echo "note: /src is not a clean GitHub clone here, so install.sh recorded nothing (step 7 covers the file)"
 fi
@@ -222,7 +239,7 @@ sh "$SRC/install.sh" >/tmp/upgrade.out 2>&1 || { cat /tmp/upgrade.out; fail "the
 ok "fresh: ha_deploy; upgrade: the installed id and name are kept, once, and nothing else changes"
 
 step "7. install.sh records the commit, and nothing when the checkout is dirty; the poll reports without installing"
-SELFSRC=/srv/ops/ha-deploy-src
+SELFSRC=/usr/local/src/ha-deploy-self
 SELFORIGIN=/srv/origin/ha-deploy-self.git
 install -d -o deploy -g deploy "$SELFSRC"
 for f in hadeploy bin conf openrc install.sh .gitignore; do cp -r "$SRC/$f" "$SELFSRC/"; done
@@ -240,6 +257,7 @@ git_deploy "-C $SELFSRC add -A"
 git_deploy "-C $SELFSRC commit -q -m self"
 git_deploy "-C $SELFSRC push -q $SELFORIGIN main"
 SELFSHA=$(as_deploy "git -C $SELFSRC rev-parse HEAD")
+chown -R root:root "$SELFSRC"
 projsum=$(md5sum < /etc/ha-deploy/projects.conf)
 sum1=$(md5sum < "$ENVF")
 statesum=$(md5sum < "$STATE")
@@ -274,7 +292,7 @@ as_deploy "ha-deploy poll" >/tmp/poll.out 2>/tmp/poll.err || { cat /tmp/poll.err
 	fail "self.json after the poll is: $(cat $SELF)"
 if grep "the remote gave no head commit" /tmp/poll.err; then fail "the poll could not read the remote head"; fi
 [ ! -e /tmp/checkout-config-ran ] || fail "the poll ran a program that the checkout's git config names"
-[ "$(as_deploy "git -C $SELFSRC rev-parse HEAD")" = "$SELFSHA" ] || fail "the poll moved the checkout"
+[ "$(git -C "$SELFSRC" rev-parse HEAD)" = "$SELFSHA" ] || fail "the poll moved the checkout"
 ok "the poll read COMMIT and the remote head: installed, nothing newer, and the checkout was not touched"
 echo '# local edit' >> "$SELFSRC/hadeploy/__init__.py"
 sh "$SELFSRC/install.sh" >/tmp/self-install.out 2>&1 || { cat /tmp/self-install.out; fail "install.sh from a dirty checkout failed"; }

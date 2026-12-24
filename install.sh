@@ -1,6 +1,8 @@
 #!/bin/sh
 # Install or upgrade ha-deploy on an Alpine host (OpenRC). Run as root from a checkout:
-#   cd /srv/ops/ha-deploy && sh install.sh
+#   git clone https://github.com/SDNick484/ha-deploy /usr/local/src/ha-deploy
+#   sh /usr/local/src/ha-deploy/install.sh
+# The checkout must belong to root: it refuses one that the deploy user, or anyone else, could change.
 # Safe to re-run: keeps /etc/ha-deploy/{ha-deploy.env,projects.conf}, state and logs.
 #
 # Layout:
@@ -35,6 +37,20 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 [ -f /etc/alpine-release ] || die "this installer is for Alpine"
 [ -f "$HERE/hadeploy/__init__.py" ] || die "run from an ha-deploy checkout"
 [ -x /sbin/rc-service ] || die "/sbin/rc-service not found"
+# What is here becomes the code doas runs as root. This cannot protect a run whose install.sh was
+# already changed; it is here so that such a checkout is never the one in use.
+untrusted() {
+	die "$1 can be changed by a user other than root, so root must not install from here. Use a checkout of root's own:
+    git clone https://github.com/SDNick484/ha-deploy /usr/local/src/ha-deploy && sh /usr/local/src/ha-deploy/install.sh"
+}
+bad=$(find "$HERE" \( ! -user root -o ! -type l \( -perm -0020 -o -perm -0002 \) \) | head -n 1)
+[ -z "$bad" ] || untrusted "$bad"
+up=$HERE
+while [ "$up" != / ]; do
+	up=$(dirname "$up")
+	# In a sticky directory, such as /tmp, only its owner can rename or remove what root made.
+	[ -n "$(find "$up" -maxdepth 0 -user root \( -perm -1000 -o ! -perm -0020 ! -perm -0002 \))" ] || untrusted "$up"
+done
 cd /   # what runs as deploy below must start somewhere deploy can enter (not /root)
 
 say "Packages"

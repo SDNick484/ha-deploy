@@ -110,7 +110,8 @@ def cmd_baseline(p: registry.Project, sha: str | None) -> int:
                 break
     if not sha:
         print(f"{p.id}: could not determine the installed commit ({how}); "
-              f"pass --sha, or run the repo's installer from {p.src} and use --sha HEAD", file=sys.stderr)
+              f"pass --sha, or run the repo's installer from a clone that belongs to root (not from "
+              f"{p.src}, which deploy can change) and use --sha HEAD", file=sys.stderr)
         return 1
     jobs.StateStore(p).update(deployed_sha=sha, deployed_at=jobs.utcnow(), prev_sha=None)
     print(f"{p.id}: baseline {sha[:7]} ({how})")

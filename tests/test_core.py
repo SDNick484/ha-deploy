@@ -453,6 +453,19 @@ def test_guard_installer_change_still_sends_him_to_the_installer(monkeypatch, tm
 
 # ---------------------------------------------------------------- registry lint (ha-deploy check)
 
+def test_messages_that_name_an_installer_do_not_send_root_into_the_deploy_checkout(monkeypatch, tmp_path, capsys):
+    """Root runs that installer, and deploy can change its own checkout."""
+    repo, commit = _repo(tmp_path)
+    c1 = commit(STEAM_V1)
+    c2 = commit({"installer/build.sh": "x\n"})
+    p = _steam_project(repo)
+    with pytest.raises(jobs.StepFailed, match="clone that belongs to root"):
+        _check(monkeypatch, tmp_path, p, c1, c2)
+    monkeypatch.setattr(jobs, "git", lambda *a: "")
+    assert cli.cmd_baseline(p, None) == 1
+    assert "clone that belongs to root" in capsys.readouterr().err
+
+
 def test_lint_lists_the_forgotten_modules_for_a_fixture_repo(tmp_path):
     repo, commit = _repo(tmp_path)
     commit(STEAM_V1)

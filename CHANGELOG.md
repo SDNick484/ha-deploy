@@ -27,6 +27,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 - Each release-mode project's build runs as a user of its own, `deploy-build-<id>`, which the root helper creates, so a process or crontab one build leaves behind cannot reach another project's build.
 - The listener refuses to repeat an action on a project within 60 seconds of its end, and takes at most 20 commands an hour for each project, so a broker login cannot keep an app restarting; `status` and `ha-deploy run` are not limited.
 - A path counts as ignored only when the running release's `ignore_paths` lists it too, and never when it is `deploy/app.toml` or a file that manifest runs or installs, so a commit cannot get an untested earlier one deployed.
+- `install.sh` runs only from a checkout that belongs to root (`/usr/local/src/ha-deploy` in the README) and refuses one the deploy user could change, such as the `/srv/ops/ha-deploy` the README used to describe.
 - The poll judges and deploys the newest commit that changes something outside `ignore_paths`, so data commits on top of a code change no longer block its deploy (#32).
 - `binary_sensor.deploy_<oid>_update` of a release-mode project is off when the poll found that only `ignore_paths` changed, instead of on until the next deploy (#32).
 - Every MQTT client is built in one place (`hadeploy/mqttclient.py`), so `ha-deploy pub` honours `MQTT_TLS`, and a new `MQTT_CA` setting names a private CA file (#23).
