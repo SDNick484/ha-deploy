@@ -19,12 +19,10 @@ No code from an app repository is ever executed as root.
 from __future__ import annotations
 
 import datetime as dt
-import glob
 import json
 import os
 import re
 import shutil
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -32,6 +30,7 @@ import tarfile
 import tempfile
 
 from . import BACKUP_DIR, DEPLOY_USER, DOAS_RULES, RC_SERVICE, ROOT_HELPER, ROOT_TMP, STATE_DIR
+from . import dbcopy
 from . import registry as reg
 from . import wheel
 
@@ -72,23 +71,32 @@ def _read_manifest(p: reg.Project, stage: str) -> dict:
 
 
 def backup_dbs(p: reg.Project, sha: str) -> str | None:
-    if not p.db_dir or not os.path.isdir(p.db_dir):
+    """Copy every database in db_dir, which the app owns, to a new directory under BACKUP_DIR."""
+    if not p.db_dir:
         return None
-    dbs = sorted(glob.glob(os.path.join(p.db_dir, "*.db")))
-    if not dbs:
+    try:
+        dfd = dbcopy.open_dir(p.db_dir)
+    except (FileNotFoundError, NotADirectoryError):
         return None
-    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    out = os.path.join(BACKUP_DIR, p.id, f"{stamp}-{sha[:7]}")
-    os.makedirs(out, mode=0o700)
-    for db in dbs:
-        if os.path.islink(db):
-            continue
-        src = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)
-        dst = sqlite3.connect(os.path.join(out, os.path.basename(db)))
-        with dst:
-            src.backup(dst)
-        src.close()
-        dst.close()
+    except dbcopy.DbError as e:
+        raise PromoteError(str(e)) from None
+    try:
+        dbs = dbcopy.databases(dfd)
+        if not dbs:
+            return None
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        out = os.path.join(BACKUP_DIR, p.id, f"{stamp}-{sha[:7]}")
+        os.makedirs(out, mode=0o700)
+        try:
+            for db in dbs:
+                dbcopy.copy(dfd, db, out)
+        except BaseException as e:
+            shutil.rmtree(out, ignore_errors=True)
+            if isinstance(e, dbcopy.DbError):
+                raise PromoteError(str(e)) from None
+            raise
+    finally:
+        os.close(dfd)
     runs = sorted(d for d in os.listdir(os.path.join(BACKUP_DIR, p.id)))
     for old in runs[:-KEEP_BACKUPS]:
         shutil.rmtree(os.path.join(BACKUP_DIR, p.id, old), ignore_errors=True)
@@ -254,7 +262,7 @@ def main(argv: list[str]) -> int:
                 return 2
             return sync_doas()
     except (PromoteError, rootrel.RelError, manifest.ManifestError, reg.RegistryError, OSError,
-            tarfile.TarError, sqlite3.Error) as e:
+            tarfile.TarError) as e:
         print(f"ha-deploy-root: {e}", file=sys.stderr)
         return 1
     print(f"usage: ha-deploy-root promote <id> | {{{'|'.join(RELEASE_VERBS)}}} <id> | sync-doas",

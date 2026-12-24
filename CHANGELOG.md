@@ -31,6 +31,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Fixed
 
+- The database backup before a recipe-mode deploy copies each file without following links and without SQLite opening the app's directory as root, and it removes an unfinished backup.
 - A code change whose CI run was cancelled by a newer push is deployed once a later commit that changes only `ignore_paths` has passed the checks it lacks, instead of waiting as `ci_failed` or `ci_missing` until someone re-runs it.
 - `install.sh` installs logrotate, checks the rotation config with `logrotate -d`, and warns when crond is not running, so the configured rotation runs (#20).
 - Every command a job runs stops at its time limit even when it prints nothing, a timed-out build's whole process group is killed, and processes a build leaves behind are killed when it ends (#24).
