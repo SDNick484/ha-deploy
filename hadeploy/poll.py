@@ -340,15 +340,16 @@ class _Run:
         if self.dry:
             return
         store = jobs.StateStore(p)
-        data = store.load()
-        before = dict(data)
-        for k, v in kw.items():
-            if v is None:
-                data.pop(k, None)
-            else:
-                data[k] = v
-        if data != before:
-            store.save(data)
+        with store.locked():
+            data = store.load()
+            before = dict(data)
+            for k, v in kw.items():
+                if v is None:
+                    data.pop(k, None)
+                else:
+                    data[k] = v
+            if data != before:
+                store.save(data)
 
     def due(self, key: str) -> bool:
         """True at most once per STUCK_EVERY for `key`, and records that it was."""

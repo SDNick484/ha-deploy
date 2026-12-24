@@ -29,7 +29,7 @@ import tempfile
 import threading
 import time
 
-from . import LOG_DIR, RC_SERVICE, ROOT_HELPER, STATE_DIR, guard, verify
+from . import LOG_DIR, RC_SERVICE, ROOT_HELPER, STATE_DIR, guard, status, verify
 from .registry import Project
 
 LOG_TAIL = 20
@@ -113,7 +113,7 @@ class StateStore:
         return {}
 
     def save(self, data: dict) -> None:
-        tmp = f"{self.path}.{os.getpid()}.tmp"
+        tmp = f"{self.path}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, sort_keys=True)
@@ -127,10 +127,14 @@ class StateStore:
                 pass
             raise
 
+    def locked(self):
+        return status.locked(os.path.join(os.path.dirname(self.path), "state.lock"))
+
     def update(self, **kw) -> dict:
-        data = self.load()
-        data.update(kw)
-        self.save(data)
+        with self.locked():
+            data = self.load()
+            data.update(kw)
+            self.save(data)
         return data
 
 
@@ -210,9 +214,9 @@ def git_info(p: Project) -> dict:
 
 def _prune_logs(logdir: str) -> None:
     names = sorted(n for n in os.listdir(logdir) if n.endswith(".log"))       # by time: the name starts with it
-    status = [n for n in names if n.endswith("-status.log")]
+    looks = [n for n in names if n.endswith("-status.log")]
     others = [n for n in names if not n.endswith("-status.log")]
-    for name in status[:-KEEP_STATUS_LOGS] + others[:-KEEP_LOGS]:
+    for name in looks[:-KEEP_STATUS_LOGS] + others[:-KEEP_LOGS]:
         try:
             os.unlink(os.path.join(logdir, name))
         except OSError as e:
