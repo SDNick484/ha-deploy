@@ -37,6 +37,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Fixed
 
+- A full disk no longer ends the poll at the first project: the event is sent, and the other projects are judged.
 - A hold set from Home Assistant while a job or the poll records a result no longer erases that result or a bad mark: every change to a state file takes a lock.
 - A job that fails while it records its result, for example on a full disk or a file name git cannot decode, releases its project's lock, so the project no longer stays blocked until the listener restarts.
 - Control characters in the output of a build, a test, or a migration are written as `\x1b` in the job log, the state, and on the terminal, so a repository cannot send escape sequences to whoever reads them.

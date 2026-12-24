@@ -362,7 +362,10 @@ class _Run:
         if not self.dry:
             sent[key] = t
             data["sent"] = sent
-            _save_json(_poll_json(), data)
+            try:
+                _save_json(_poll_json(), data)
+            except OSError as e:        # a full disk: better an event too often than none at all
+                log.error("cannot record that %s was sent: %r", key, e)
         return True
 
     def stuck(self, p: Project | None, reason: str, detail: str, **fields) -> None:
