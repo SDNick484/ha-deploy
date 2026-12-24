@@ -81,7 +81,9 @@ users, then install it as described there.
 
 Command payload: `{"action": "deploy", "request_id": "ha-…", "ts": 1794…}`. Dropped and
 logged: retained messages, `ts` older than 30 s (or >5 s in the future), unknown project or
-action, malformed JSON.
+action, malformed JSON, the action that ended on this project less than 60 s ago, and a project's
+21st command within an hour. The last two do not count `status`, and do not apply to `ha-deploy run`
+on the host.
 
 ## Entities (per project `<oid>` = id with `-` → `_`)
 

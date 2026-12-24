@@ -882,3 +882,65 @@ def test_a_flood_of_commands_for_a_busy_project_is_not_logged_either(world, lst,
     assert len(rejected(caplog)) == listener.REJECT_LINES
     state = json.loads([p for t, p, *_ in lst.client.sent if t == "homelab/deploy/sample/state"][-1])
     assert state["rejected"]["request_id"] == f"r{listener.REJECT_LINES + 49}"   # still published
+# ---------------------------------------------------------------- how often a command may run
+
+@pytest.fixture
+def cmds(world, lst, monkeypatch):
+    """Commands through on_message; the job runs at once and only records itself."""
+    c = types.SimpleNamespace(ran=[], t=[5000.0], n=0)
+    monkeypatch.setattr(listener, "time", types.SimpleNamespace(time=lambda: 0.0, monotonic=lambda: c.t[0]))
+    monkeypatch.setattr(listener.jobs, "Job", lambda p, action, rid, publish: types.SimpleNamespace(
+        execute=lambda: c.ran.append(action)))
+    monkeypatch.setattr(lst, "pool", types.SimpleNamespace(submit=lambda fn, *a: fn(*a)))
+
+    def send(action):
+        """True when the command ran; else the reason it was refused."""
+        c.n += 1
+        before = len(c.ran)
+        body = json.dumps({"action": action, "request_id": f"r{c.n}", "ts": 0.0}).encode()
+        lst.on_message(lst.client, None, Msg("homelab/deploy/sample/set", body))
+        if len(c.ran) > before:
+            return True
+        state = json.loads([p for t, p, *_ in lst.client.sent if t == "homelab/deploy/sample/state"][-1])
+        assert state["rejected"]["request_id"] == f"r{c.n}"
+        return state["rejected"]["reason"]
+
+    c.send = send
+    return c
+
+
+@pytest.mark.parametrize("action", ["restart", "deploy", "rollback", "build", "pull"])
+def test_the_same_action_is_refused_right_after_it_ran(cmds, action):
+    assert cmds.send(action) is True
+    cmds.t[0] += 20
+    assert "try again in 40 s" in str(cmds.send(action))
+    cmds.t[0] += 40
+    assert cmds.send(action) is True
+
+
+def test_another_action_is_not_held_up(cmds):
+    assert [cmds.send(a) for a in ("deploy", "rollback", "restart")] == [True] * 3     # a bad deploy, undone
+
+
+def test_status_may_be_asked_again_at_once(cmds):
+    assert [cmds.send("status") for _ in range(50)] == [True] * 50
+
+
+def test_a_project_takes_only_so_many_commands_an_hour(cmds):
+    sent = []
+    for n in range(100):
+        sent.append(cmds.send(("restart", "deploy")[n % 2]))
+        cmds.t[0] += 30
+    assert sent.count(True) == listener.HOURLY_COMMANDS
+    assert "in the last hour" in sent[listener.HOURLY_COMMANDS]
+    cmds.t[0] += 3600
+    assert cmds.send("restart") is True
+
+
+def test_a_refused_command_does_not_push_the_next_one_back(cmds):
+    assert cmds.send("restart") is True
+    for _ in range(6):
+        cmds.t[0] += 9
+        assert cmds.send("restart") is not True
+    cmds.t[0] += 6
+    assert cmds.send("restart") is True

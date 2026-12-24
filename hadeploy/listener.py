@@ -20,6 +20,11 @@ LOG_CHARS = 200                 # of a topic, a reason, or a payload
 REJECT_LINES = 30               # lines per REJECT_WINDOW seconds; the rest are counted
 REJECT_WINDOW = 60.0
 
+# A broker login is enough to send a command, so a project cannot be kept restarting by repeating
+# one. `status` changes nothing and is not counted; `ha-deploy run` on the host has no limit.
+COOLDOWN = 60.0                 # seconds from the end of an action until the same one is accepted again
+HOURLY_COMMANDS = 20            # per project, whatever the action
+
 
 def load_env(path: str = ENV_FILE) -> dict[str, str]:
     env: dict[str, str] = {}
@@ -44,6 +49,8 @@ class Listener:
         self.projects = registry.load(REGISTRY)
         self.pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="job")
         self.running: dict[str, str] = {}
+        self.ended: dict[tuple[str, str], float] = {}     # (project, action): when it last ended
+        self.accepted: dict[str, list[float]] = {}        # project: when each command of the last hour came
         self.lock = threading.Lock()
         self.reject_from, self.reject_seen = float("-inf"), 0
         self.client = mqttclient.build_client(env, env.get("MQTT_CLIENT_ID", "ha-deploy"))
@@ -155,6 +162,20 @@ class Listener:
             st["rejected"] = {"reason": r.reason, "request_id": r.request_id, "at": jobs.utcnow()}
             self.publish_state(p, st)
 
+    def too_soon(self, cmd: Command) -> str | None:
+        """Why this command has to wait, or None after counting it as accepted."""
+        if cmd.action == "status":
+            return None
+        now = time.monotonic()
+        ended = self.ended.get((cmd.project, cmd.action))
+        if ended is not None and (left := COOLDOWN - (now - ended)) > 0:
+            return f"{cmd.action} has only just run; try again in {left:.0f} s"
+        recent = [t for t in self.accepted.get(cmd.project, []) if now - t < 3600]
+        if len(recent) >= HOURLY_COMMANDS:
+            return f"{len(recent)} commands in the last hour; use `ha-deploy run` on the host"
+        self.accepted[cmd.project] = [*recent, now]
+        return None
+
     def dispatch(self, cmd: Command) -> None:
         p = self.projects[cmd.project]
         with self.lock:
@@ -163,6 +184,10 @@ class Listener:
                                  cmd.project, cmd.request_id)
                 self.log_rejected("%s %s (%s): %s", cmd.project, cmd.action, cmd.request_id, busy.reason)
                 self._publish_busy(p, busy)
+                return
+            if wait := self.too_soon(cmd):
+                self.log_rejected("%s %s (%s): %s", cmd.project, cmd.action, cmd.request_id, wait)
+                self._publish_busy(p, Rejection(wait, cmd.project, cmd.request_id))
                 return
             self.running[cmd.project] = cmd.action
         log.info("ACCEPTED %s %s (%s)", cmd.project, cmd.action, cmd.request_id)
@@ -188,6 +213,7 @@ class Listener:
         finally:
             with self.lock:
                 self.running.pop(cmd.project, None)
+                self.ended[cmd.project, cmd.action] = time.monotonic()
 
     # ---------------------------------------------------------------- publish
     def publish_state(self, p, state: dict, remember: bool = True) -> None:
