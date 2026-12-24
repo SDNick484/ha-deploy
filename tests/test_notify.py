@@ -433,6 +433,41 @@ def test_on_does_not_overwrite_a_hold_that_already_says_why(world, lst):
     assert holds.get(world.p) == label and last_hold_state(lst) == ("ON", 1, True)
 
 
+@pytest.mark.parametrize("by, pr", [("cli", None), ("label", 7)])
+def test_the_switch_does_not_lift_a_hold_it_did_not_set(world, lst, by, pr):
+    h = holds.set(world.p, "vendor outage", by, pr=pr)
+    hold_cmd(lst, b"OFF")
+    assert holds.get(world.p) == h
+    assert last_hold_state(lst) == ("ON", 1, True)                     # the switch goes back
+    state = json.loads([p for t, p, *_ in lst.client.sent if t == "homelab/deploy/sample/state"][-1])
+    assert "ha-deploy release sample" in state["rejected"]["reason"] and state["hold"] == h
+
+
+def test_the_switch_does_not_lift_a_hold_that_cannot_be_read(world, lst):
+    path = world.tmp / "state" / "sample" / "hold.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{")
+    hold_cmd(lst, b"OFF")
+    assert path.exists() and last_hold_state(lst) == ("ON", 1, True)
+
+
+def test_a_command_from_the_broker_is_judged_as_the_poll_would(world, lst, monkeypatch):
+    made = []
+
+    class Job:
+        def __init__(self, p, action, request_id, publish, judge=None):
+            made.append((action, judge))
+
+        def execute(self):
+            pass
+
+    monkeypatch.setattr(listener.jobs, "Job", Job)
+    monkeypatch.setattr(listener.poll, "judge", lambda p, env: (p.id, env["MQTT_USER"]))
+    lst._run(world.p, listener.Command("sample", "deploy", "r", 0.0))
+    action, judge = made[0]
+    assert action == "deploy" and judge(world.p) == ("sample", "ha-deploy")
+
+
 def test_a_retained_hold_command_is_dropped(world, lst):
     hold_cmd(lst, b"ON", retain=True)
     assert holds.get(world.p) is None
@@ -889,7 +924,7 @@ def cmds(world, lst, monkeypatch):
     """Commands through on_message; the job runs at once and only records itself."""
     c = types.SimpleNamespace(ran=[], t=[5000.0], n=0)
     monkeypatch.setattr(listener, "time", types.SimpleNamespace(time=lambda: 0.0, monotonic=lambda: c.t[0]))
-    monkeypatch.setattr(listener.jobs, "Job", lambda p, action, rid, publish: types.SimpleNamespace(
+    monkeypatch.setattr(listener.jobs, "Job", lambda p, action, rid, publish, judge=None: types.SimpleNamespace(
         execute=lambda: c.ran.append(action)))
     monkeypatch.setattr(lst, "pool", types.SimpleNamespace(submit=lambda fn, *a: fn(*a)))
 

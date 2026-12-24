@@ -51,6 +51,7 @@ import json
 import logging
 import os
 import subprocess
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Callable
@@ -326,6 +327,30 @@ def run_once(projects, env: dict, *, remote_head: Callable[[Project], str],
     return run.events
 
 
+def judge(p: Project, env: dict, *, remote_head: Callable[[Project], str] = git_remote_head,
+          fetch: github.Fetch = github.http_fetch, now: Callable[[], float] = time.time,
+          checkout: Checkout | None = None) -> tuple[str | None, str]:
+    """(the commit a deploy of release-mode project `p` may take now, ""), or (None, why there is none).
+
+    For a deploy that somebody asks for over MQTT, where every login of the broker can: it gets what
+    the poll would deploy and nothing else, so a hold, the bad list, and CI count for it as well. The
+    running release is the answer when there is nothing newer. This writes nothing and sends no
+    event: what needs a person is the next poll run's to report."""
+    if hold := holds.get(p):
+        return None, f"the project is held ({hold['reason']})"
+
+    def deploy(_p, _sha):
+        raise AssertionError("a dry run deploys nothing")
+    run = _Run(env, remote_head, deploy, fetch, now, checkout or Checkout(), True)
+    run.project(p)
+    for e in run.events:
+        if e.kind == "would_deploy":
+            return e.fields["sha"], ""
+    if run.nothing:
+        return status.read(p)["running"], ""
+    return None, run.why or "the poll would not deploy it"
+
+
 class _Run:
     def __init__(self, env, remote_head, deploy, fetch, now, checkout, dry):
         self.token = (env.get("GITHUB_TOKEN") or "").strip() or None
@@ -333,6 +358,8 @@ class _Run:
         self.now, self.checkout, self.dry = now, checkout, dry
         self.events: list[Event] = []
         self.problems: set[str] = set()
+        self.why = ""                        # what last spoke against a deploy, and
+        self.nothing = False                 # whether there was simply nothing to deploy (for judge)
 
     # -- bookkeeping
     def keep(self, p: Project, **kw) -> None:
@@ -370,6 +397,7 @@ class _Run:
 
     def stuck(self, p: Project | None, reason: str, detail: str, **fields) -> None:
         key = f"{p.id}:{reason}" if p else reason
+        self.why = detail
         self.problems.add(key)
         log.warning("stuck %s: %s", key, detail)
         if self.due(key):
@@ -383,9 +411,14 @@ class _Run:
         if _epoch(since) is None:
             since = _iso(self.now())
             self.keep(p, down_since=since)
-        log.info("%s: waiting, no usable answer (%s)", p.id, detail)
+        self.no(p, f"waiting, no usable answer ({detail})")
         if _age(since, self.now()) >= UNREACHABLE_AFTER:
             self.stuck(p, "github_unreachable", f"no usable answer from GitHub since {since}: {detail}")
+
+    def no(self, p: Project, why: str) -> None:
+        """Log and remember why this run does not deploy `p`."""
+        self.why = why
+        log.info("%s: %s", p.id, why)
 
     def up(self, p: Project) -> None:
         if "down_since" in jobs.StateStore(p).load():
@@ -404,7 +437,7 @@ class _Run:
             return
         st = status.read(p)
         if st["running"] is None:
-            log.info("%s: not adopted yet; skipping", p.id)
+            self.no(p, "not adopted yet; skipping")
             return
         try:
             head = self.remote_head(p)
@@ -419,12 +452,13 @@ class _Run:
         if d in ("skip_held", "consider") and head == ps.get("ignored_head"):
             d = "skip_current"               # decided earlier: this head changes nothing that runs
         if d == "skip_current":
+            self.nothing = True
             self.up(p)
             self.idle(p, st)
             return
         if d == "skip_bad":
             self.up(p)
-            log.info("%s: head %s is marked bad; not retried", p.id, head[:7])
+            self.no(p, f"head {head[:7]} is marked bad; not retried")
             return
         sha = self.candidate(p, st, hold, head)
         if sha is None:
@@ -440,7 +474,7 @@ class _Run:
             if d == "skip_bad":
                 self.up(p)
                 self.idle(p, st)
-                log.info("%s: candidate %s is marked bad; not retried", p.id, sha[:7])
+                self.no(p, f"candidate {sha[:7]} is marked bad; not retried")
                 return
         self.consider(p, st, hold, sha, d, head)
 
@@ -486,6 +520,7 @@ class _Run:
                      type(e).__name__)
             return head
         if nothing:
+            self.nothing = True
             log.info("%s: %s changes only ignored paths; nothing to deploy", p.id, head[:7])
             self.up(p)
             if not self.dry:
@@ -574,12 +609,12 @@ class _Run:
             return
         self.up(p)
         if ci == "failed":
-            log.info("%s: CI failed on %s (%s)", p.id, sha[:7], detail)
+            self.no(p, f"CI failed on {sha[:7]} ({detail})")
             self.wait(p, st, "ci_failed", since)
             return
         if ci in ("pending", "missing"):
             old = _age(since, t) >= PENDING_REPORT_AFTER
-            log.info("%s: CI %s on %s (%s)", p.id, ci, sha[:7], detail)
+            self.no(p, f"CI {ci} on {sha[:7]} ({detail})")
             if ci == "missing":
                 self.wait(p, st, "ci_missing", since)
             else:
@@ -639,7 +674,7 @@ class _Run:
                 "since": hold["at"], "reason": hold["reason"], "by": hold["by"], "sha": sha}))
 
     def held(self, p: Project, hold: dict, sha: str) -> None:
-        log.info("%s: %s is green but the project is held (%s)", p.id, sha[:7], hold["reason"])
+        self.no(p, f"{sha[:7]} is green but the project is held ({hold['reason']})")
         if jobs.StateStore(p).load().get("held_notified") != sha:
             self.keep(p, held_notified=sha)
             self.events.append(Event("held", p.id, {

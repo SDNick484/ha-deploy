@@ -570,6 +570,39 @@ def test_run_deploy_fails_the_job_unless_deployed(world, monkeypatch, outcome):
     assert final["status"] == "failed" and outcome.value.replace("_", " ") in final["error"]
 
 
+def test_a_judged_deploy_takes_the_commit_it_is_told(world, monkeypatch):
+    calls = []
+    monkeypatch.setattr(release, "deploy", lambda job, sha: calls.append(sha) or Outcome.DEPLOYED)
+    job = world.new_job("deploy")
+    job.judge = lambda p: (PREV, "")                 # not the head, which is NEW
+    assert job.execute()["status"] == "succeeded" and calls == [PREV]
+
+
+def test_a_judged_deploy_that_is_refused_says_why_and_deploys_nothing(world, monkeypatch):
+    monkeypatch.setattr(release, "deploy", lambda job, sha: pytest.fail("deployed"))
+    before = status.read(world.p)
+    job = world.new_job("deploy")
+    job.judge = lambda p: (None, "it is held (vendor outage)")
+    final = job.execute()
+    assert final["status"] == "failed" and "vendor outage" in final["error"]
+    assert "ha-deploy run sample deploy" in final["error"]            # where the override is
+    assert status.read(world.p) == before
+
+
+def test_a_judged_rollback_does_not_go_back_to_a_bad_release(world, monkeypatch):
+    monkeypatch.setattr(release, "manual_rollback", lambda job: Outcome.ROLLED_BACK)
+    status.write(world.p, previous=PREV, bad=[PREV])
+    job = world.new_job("rollback")
+    job.judge = lambda p: pytest.fail("a rollback does not ask GitHub")
+    final = job.execute()
+    assert final["status"] == "failed" and "marked bad" in final["error"]
+    assert world.new_job("rollback").execute()["status"] == "succeeded"       # on the host it is allowed
+    status.write(world.p, bad=[])
+    job = world.new_job("rollback")
+    job.judge = lambda p: (None, "it is held")
+    assert job.execute()["status"] == "succeeded"                     # a hold is about new code
+
+
 def test_run_rollback_routes_to_the_manual_rollback(world, monkeypatch):
     monkeypatch.setattr(release, "manual_rollback", lambda job: Outcome.ROLLED_BACK)
     assert world.new_job("rollback").execute()["status"] == "succeeded"

@@ -229,9 +229,11 @@ def _prune_logs(logdir: str) -> None:
 
 
 class Job:
-    def __init__(self, p: Project, action: str, request_id: str, publish, rejected=None):
+    def __init__(self, p: Project, action: str, request_id: str, publish, judge=None):
+        """`judge(p)` says which commit a deploy may take, or why none (poll.judge). The listener
+        passes it, because every login of the broker can send a command; `ha-deploy run` does not."""
         self.p, self.action, self.request_id = p, action, request_id
-        self.publish = publish
+        self.publish, self.judge = publish, judge
         self.store = StateStore(p)
         self.tail: collections.deque[str] = collections.deque(maxlen=LOG_TAIL)
         self.started = utcnow()
@@ -551,6 +553,10 @@ class Job:
     def do_rollback(self) -> None:
         if self.p.mode == "release":
             from . import release
+            if self.judge:
+                st = status.read(self.p)
+                if st["previous"] in st["bad"]:
+                    self._refuse(f"the previous release {st['previous'][:7]} is marked bad")
             self._release_outcome(release.manual_rollback(self), "ROLLED_BACK")
             return
         persisted = self.store.load()
@@ -575,11 +581,19 @@ class Job:
 
     # ------------------------------------------------------------ release mode
     def _release_deploy(self):
-        """Deploy the head of origin/<branch> (the button and `run <id> deploy`)."""
+        """Deploy the head of origin/<branch> (`run <id> deploy`), or what `judge` allows (the button)."""
         from . import release
+        if self.judge:
+            sha, why = self.judge(self.p)
+            if sha is None:
+                self._refuse(why)
+            return release.deploy(self, sha)
         self.fetch()
         head = git(self.p, "rev-parse", f"origin/{self.p.branch}")
         return release.deploy(self, head)
+
+    def _refuse(self, why: str) -> None:
+        raise StepFailed(f"refused: {why}; only `ha-deploy run {self.p.id} {self.action}` on the host overrides this")
 
     def _release_outcome(self, outcome, wanted: str) -> None:
         self.extra["outcome"] = outcome.value

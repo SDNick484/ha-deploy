@@ -22,6 +22,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Changed
 
+- In release mode, the Home Assistant deploy button deploys only what the poll would: it is refused while the project is held or the commit is marked bad or not green, and the hold switch no longer lifts a hold set by `ha-deploy hold`, a label, or a failed rollback; use `ha-deploy run <id> deploy` and `ha-deploy release <id>` on the host.
 - The init scripts an adoption replaces are saved by the root helper under `/var/backups/ha-deploy/<id>/init.d/`, not where `deploy` could change them before root copies one back.
 - The first backup or snapshot of each day is kept for 7 days beside the newest 5, so repeated commands cannot rotate out every copy from before them; a project now keeps at most 12.
 - A project keeps its newest 200 job logs, and the newest 20 of `status`, so repeated commands cannot fill the disk with logs.

@@ -19,7 +19,7 @@ HA sensors ◀──MQTT── homelab/deploy/<id>/state (retained JSON) ◀┘
 | pull     | refuses on a dirty tree or wrong branch; `fetch` + `merge --ff-only origin/main` |
 | build    | installer guard, then builds the artifact (no install) |
 | restart  | `rc-service <svc> restart` for each service, then the health check |
-| deploy   | pull → guard → build → DB snapshot + promote → restart → health; stops at the first failure |
+| deploy   | pull → guard → build → DB snapshot + promote → restart → health; stops at the first failure (release mode: [below](#release-mode-deploy-rollback-and-adopt)) |
 | rollback | back to the SHA that was live before the last successful deploy, then build → promote → restart |
 
 One job per project at a time: a second command while one runs is **rejected** (and shown
@@ -65,7 +65,11 @@ there by an old setuptools (`.egg-info`, `.egg-link`).
 
 The HA Mosquitto app currently treats every login as a superuser, so a broker ACL cannot
 stop other MQTT clients from publishing to `homelab/deploy/+/set`. See
-`conf/mosquitto/README.md`. The listener's own checks are what bound the impact.
+`conf/mosquitto/README.md`. The listener's own checks are what bound the impact: over MQTT, a
+release-mode deploy takes only a commit the poll itself would deploy, and the hold switch lifts only a
+hold that it set. `ha-deploy run` and `ha-deploy release` on the host are not limited. A broker login can
+still restart an app, roll it back to the previous release, and hold it. A recipe-mode project has no
+holds, no bad list, and no CI check, so a deploy over MQTT takes the head of its branch there.
 A least-privilege ACL for when that changes ships as `conf/mosquitto/accesscontrollist.example`
 (plus `acl.conf.example`): copy each to the name without `.example` (gitignored), edit the
 users, then install it as described there.
@@ -162,8 +166,11 @@ Release mode adds six verbs. `deploy` names the commit in `artifacts/<id>/reques
 ## Release mode: deploy, rollback, and adopt
 
 A release-mode project (`mode=release` in the registry; see `docs/contract.md`) is deployed from
-`deploy/app.toml` in its repo instead of a recipe. `ha-deploy run <id> deploy` and the Home
-Assistant deploy button deploy the head of `origin/<branch>`:
+`deploy/app.toml` in its repo instead of a recipe. `ha-deploy run <id> deploy` deploys the head of
+`origin/<branch>`, whatever its CI, the bad list, or a hold says. The Home Assistant deploy button takes
+what the poll would deploy now (see [the poll](#release-mode-continuous-deploys-poll)), without waiting
+for the next run: it is refused while the project is held, or while that commit is marked bad, not
+green, or on a pull request with the `hold-deploy` label. The state's `error` says which. Both do this:
 
 | step | as | what |
 |---|---|---|
@@ -186,7 +193,8 @@ is left for a person, and the state file says so.
 `ha-deploy run <id> rollback` (or the rollback button) goes back to the previous release with the
 newest snapshot taken while that release was running, so the app no longer has the writes made since
 the last deploy; the release it leaves is marked bad. The data as it was is snapshotted first, and the
-log names that snapshot. If that fails, as it does for a damaged database, the log says so and the
+log names that snapshot. The button, unlike the command, refuses a previous release that is marked bad;
+a hold does not stop a rollback. If the snapshot fails, as it does for a damaged database, the log says so and the
 rollback goes on. `build` builds the head of `origin/<branch>` without
 switching to it.
 
@@ -349,24 +357,26 @@ To pause all polling, comment the line out of `/etc/crontabs/deploy` (`vim /etc/
 `ha-deploy hold <id> --reason TEXT` stops automatic deploys of one app (a reason is one line of
 at most 200 characters); `ha-deploy release <id>` lifts it. A hold is `/var/lib/ha-deploy/<id>/hold.json`,
 mirrored into the state file's `hold` as `{reason, by, at, pr}` with `by` one of `cli`, `ha`, or
-`label`. A hold is only ever lifted by `release` or the Home Assistant switch:
+`label`. A hold is only ever lifted by `release`, or by the Home Assistant switch when `by` is `ha`:
 removing a label or merging a newer commit does not lift it. A hold file that cannot be read still
 holds. The poll sets one itself in two cases: the merged pull request has the `hold-deploy` label,
 and a rollback that did not end healthy (`rollback_failed`, by `cli`, so nothing deploys on top
 of a broken app). A hold that has lasted 3 days while the branch has a newer commit sends a
 `stale_hold` event, repeated every 24 hours. A held app still gets its target and CI state
-recorded, so the state file shows what is waiting. Holds do not affect `ha-deploy run <id> deploy`
-by hand.
+recorded, so the state file shows what is waiting. Holds stop the Home Assistant deploy button too, but
+not `ha-deploy run <id> deploy` by hand.
 
 #### The hold switch in Home Assistant
 
 Each release-mode project gets two more entities in discovery: `switch.deploy_<oid>_hold` and
 `sensor.deploy_<oid>_result` (the state file's `result`, with the whole state as attributes). The
 switch sends `ON` or `OFF` to `<base>/<id>/hold/set` and shows the retained `<base>/<id>/hold/state`.
-The listener sets a hold with `by` `ha` and the reason `Home Assistant switch`, clears it on `OFF`,
-and republishes the hold state on connect, when Home Assistant restarts, on `reload`, and after any
+The listener sets a hold with `by` `ha` and the reason `Home Assistant switch`, clears that hold on
+`OFF`, and republishes the hold state on connect, when Home Assistant restarts, on `reload`, and after any
 change. `ON` on a project that is already held leaves that hold alone, so a label's reason and PR
-survive. Commands are dropped when retained, when the payload is anything but exactly `ON` or `OFF`,
+survive. `OFF` does not lift a hold that `ha-deploy hold`, a label, or a failed rollback set, because
+any broker login can send it: the switch goes back to on, the state's `rejected` says why, and
+`ha-deploy release <id>` on the host lifts it. Commands are dropped when retained, when the payload is anything but exactly `ON` or `OFF`,
 and for a project that is unknown or not in release mode. The topic has no `ts`, so repeating a
 command is harmless rather than rejected: setting a hold twice, or clearing a missing one, changes
 nothing. `ha-deploy hold` and `release`, and a hold the poll sets, publish the same retained state

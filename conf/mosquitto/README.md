@@ -15,7 +15,9 @@ by the `ha-deploy` login (which only has `read` there) was still delivered.
 
 Consequence for ha-deploy: any broker login can publish deploy commands. The listener
 bounds the damage (actions only, nothing but GitHub `main`, 30 s freshness, no retained
-commands, installer guard), so the worst case is an unwanted restart/deploy/rollback.
+commands, installer guard; in release mode, no deploy of a commit that is held, marked bad, or not
+green, and no lifting of a hold set on the host), so the worst case is an unwanted restart, rollback,
+hold, or deploy of the newest commit.
 
 Your own copies, `accesscontrollist` and `acl.conf` (without `.example`), are gitignored
 here so a real ACL never gets committed:
