@@ -36,6 +36,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Fixed
 
+- A health check ends at its time limit even when the app keeps sending its answer a byte at a time, so one app can no longer hold the build lock and stop every other deploy.
 - The database backup before a recipe-mode deploy copies each file without following links and without SQLite opening the app's directory as root, and it removes an unfinished backup.
 - `apply-system` no longer follows a link when it creates a data or log directory, so an app cannot have root create or re-own a directory elsewhere.
 - An `MQTT_TLS` other than `0` or `1`, such as `true` or the shipped line with its comment, stops the listener instead of connecting in plain text, and `ha-deploy check` warns when the broker is on another machine and TLS is off.

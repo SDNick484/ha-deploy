@@ -27,10 +27,8 @@ import tarfile
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 
-from . import LOG_DIR, RC_SERVICE, ROOT_HELPER, STATE_DIR, guard
+from . import LOG_DIR, RC_SERVICE, ROOT_HELPER, STATE_DIR, guard, verify
 from .registry import Project
 
 LOG_TAIL = 20
@@ -606,11 +604,8 @@ def _reset_owner(ti: tarfile.TarInfo) -> tarfile.TarInfo:
 
 def probe(url: str, timeout: float = 5) -> int | None:
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=timeout) as r:
-            return r.status
-    except urllib.error.HTTPError as e:
-        return e.code
-    except (urllib.error.URLError, OSError, ValueError):
+        return verify.get(url, timeout)[0]
+    except Exception:  # noqa: BLE001 - a misbehaving app must not stop the job
         return None
 
 

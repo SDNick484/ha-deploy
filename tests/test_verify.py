@@ -8,10 +8,11 @@ import json
 import socket
 import threading
 import time
+import types
 
 import pytest
 
-from hadeploy import verify
+from hadeploy import jobs, verify
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 OTHER = "fedcba9876543210fedcba9876543210fedcba98"
@@ -179,3 +180,74 @@ def test_wait_returns_on_first_current_and_gives_last_verdict_at_deadline(monkey
     assert v.name == "MISMATCH" and v.detail == f"call {len(calls)}"
     assert 3 <= len(calls) <= 5 and now[0] - 100.0 >= 10
     assert all(0 < t <= 5 for t in calls)
+
+
+# ---------------------------------------------------------------- a server that never finishes
+
+DRIPS = {
+    "header": (b"HTTP/1.1 200 OK\r\nX-Slow: ", b"a"),
+    "continue": (b"", b"HTTP/1.1 100 Continue\r\n\r\n"),
+    "body": (b"HTTP/1.1 200 OK\r\nContent-Length: 4000\r\n\r\n", b" "),
+}
+
+
+@pytest.fixture
+def drip():
+    """A server that answers each request with a little more every 0.1 s, for 8 s."""
+    listener, stop, closed = socket.create_server(("127.0.0.1", 0)), threading.Event(), threading.Event()
+    srv = types.SimpleNamespace(kind="header", closed=closed, port=listener.getsockname()[1])
+    srv.url = f"http://127.0.0.1:{srv.port}/healthz"
+
+    def answer(conn):
+        first, more = DRIPS[srv.kind]
+        try:
+            conn.recv(65536)
+            conn.sendall(first)
+            for _ in range(80):
+                if stop.wait(0.1):
+                    return
+                conn.sendall(more)
+        except OSError:
+            closed.set()                # the client hung up
+        finally:
+            conn.close()
+
+    def accept():
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=answer, args=(conn,), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    yield srv
+    stop.set()
+    listener.shutdown(socket.SHUT_RDWR)
+    listener.close()
+
+
+@pytest.mark.parametrize("kind", sorted(DRIPS))
+def test_a_dripping_answer_ends_at_the_timeout(drip, kind):
+    drip.kind = kind
+    t0 = time.monotonic()
+    v = verify.read(drip.url, SHA, timeout=1)
+    assert time.monotonic() - t0 < 3
+    assert (v.name, v.detail) == ("UNREACHABLE", "no answer (TimeoutError)")
+    assert drip.closed.wait(3)          # the connection is gone too, not left to a thread
+
+
+@pytest.mark.parametrize("kind", ["header", "continue"])
+def test_the_recipe_mode_probe_has_a_total_limit_too(drip, kind):
+    drip.kind = kind
+    t0 = time.monotonic()
+    assert jobs.probe(drip.url, timeout=1) is None      # a header cut short is not a 200
+    assert time.monotonic() - t0 < 3
+
+
+def test_the_recipe_mode_probe_reads_the_status(server):
+    for status in (200, 401, 503):
+        server.reply = (status, "x")
+        assert jobs.probe(server.url) == status
+    server.reply = (302, None)                          # followed: /login answers the same 302 for ever
+    assert jobs.probe(server.url) == 302
