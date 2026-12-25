@@ -42,6 +42,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Fixed
 
+- The slow-answer tests no longer fail now and then because the server of an earlier test answers; nothing in ha-deploy itself changes.
 - `update.deploy_self` turns off once the update is installed: its state always carries a valid `release_url`, where a null one made Home Assistant reject the whole message and go on offering the old update.
 - The example phone alert in `docs/home-assistant.md` accepts only the known event kinds and never uses a field as the whole message, because any broker login can publish an event; paste it again if you use it.
 - The daily clean-up of old job logs runs as `deploy` instead of root, so a link in the log directory cannot make root delete files elsewhere.

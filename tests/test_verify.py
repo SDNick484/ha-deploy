@@ -220,11 +220,14 @@ def drip():
                 return
             threading.Thread(target=answer, args=(conn,), daemon=True).start()
 
-    threading.Thread(target=accept, daemon=True).start()
+    acceptor = threading.Thread(target=accept, daemon=True)
+    acceptor.start()
     yield srv
     stop.set()
     listener.shutdown(socket.SHUT_RDWR)
+    acceptor.join(5)                    # before close: musl calls accept again, on whatever has the number by then
     listener.close()
+    assert not acceptor.is_alive()
 
 
 @pytest.mark.parametrize("kind", sorted(DRIPS))
