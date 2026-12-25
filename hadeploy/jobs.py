@@ -43,6 +43,8 @@ EXIT_GRACE = 2.0           # seconds to keep reading after a command exits (its 
 KILL_WAIT = 5.0            # seconds to wait for a killed command to go away
 POLL_EVERY = 0.5           # how often Job.run checks whether a silent command has exited
 DOAS = "/usr/bin/doas"
+GITHUB_KNOWN_HOSTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "github_known_hosts")
+HOST_KEYS = "ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256"
 
 log = logging.getLogger("ha-deploy")
 
@@ -174,7 +176,10 @@ def git_env(p: Project) -> dict:
     env = {"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": STATE_DIR,
            "GIT_TERMINAL_PROMPT": "0", "LANG": "C.UTF-8"}
     if p.ssh_key:
+        # GitHub's keys are pinned, and a server may offer only the kinds of key that are: another kind
+        # would count as new, which accept-new takes. Other git hosts are trusted on first use.
         env["GIT_SSH_COMMAND"] = (f"ssh -i {p.ssh_key} -o IdentitiesOnly=yes -o BatchMode=yes "
+                                  f"-o GlobalKnownHostsFile={GITHUB_KNOWN_HOSTS} -o HostKeyAlgorithms={HOST_KEYS} "
                                   f"-o StrictHostKeyChecking=accept-new "
                                   f"-o UserKnownHostsFile={STATE_DIR}/known_hosts")
     return env

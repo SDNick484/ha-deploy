@@ -177,8 +177,9 @@ logrotate -d /etc/logrotate.d/ha-deploy >/dev/null 2>&1 ||
 	die "/etc/logrotate.d/ha-deploy does not parse: run logrotate -d /etc/logrotate.d/ha-deploy to see why"
 cat > /etc/periodic/daily/ha-deploy-cleanup <<'EOF'
 #!/bin/sh
-# ha-deploy: drop per-job logs older than 90 days
-find /var/log/ha-deploy -mindepth 2 -name '*.log' -mtime +90 -delete 2>/dev/null
+# ha-deploy: drop per-job logs older than 90 days. As deploy, which owns the directories and could
+# otherwise lead root's find somewhere else with a link.
+cd / && su-exec deploy find /var/log/ha-deploy -mindepth 2 -name '*.log' -mtime +90 -delete 2>/dev/null
 EOF
 chmod 0755 /etc/periodic/daily/ha-deploy-cleanup
 

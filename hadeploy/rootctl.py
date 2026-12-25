@@ -18,6 +18,7 @@ No code from an app repository is ever executed as root.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import os
@@ -37,6 +38,7 @@ from . import wheel
 SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 RELEASE_VERBS = ("build", "apply-system", "snapshot", "restore", "activate", "migrate")
 KEEP_BACKUPS = 5
+KEEP_DAYS = 7
 MAX_ARTIFACT = 1024 * 1024 * 1024  # 1 GiB
 
 
@@ -44,9 +46,9 @@ class PromoteError(Exception):
     pass
 
 
-def _copy_untrusted(src: str, dst: str, limit: int = MAX_ARTIFACT) -> None:
-    """Copy a deploy-owned regular file without following symlinks."""
-    fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+def _copy_untrusted(src: str, dst: str, limit: int = MAX_ARTIFACT, dir_fd: int | None = None) -> None:
+    """Copy a deploy-owned regular file of at most `limit` bytes without following symlinks."""
+    fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -54,20 +56,45 @@ def _copy_untrusted(src: str, dst: str, limit: int = MAX_ARTIFACT) -> None:
         if st.st_size > limit:
             raise PromoteError(f"{src} is too large ({st.st_size} bytes)")
         with os.fdopen(os.dup(fd), "rb") as fin, open(dst, "wb") as fout:
-            shutil.copyfileobj(fin, fout)
+            left = limit                    # deploy can add to the file after the check above
+            while chunk := fin.read(min(left + 1, 1024 * 1024)):
+                left -= len(chunk)
+                if left < 0:
+                    raise PromoteError(f"{src} is too large (it grew past {limit} bytes)")
+                fout.write(chunk)
     finally:
         os.close(fd)
 
 
-def _read_manifest(p: reg.Project, stage: str) -> dict:
-    art = os.path.join(STATE_DIR, "artifacts", p.id)
+@contextlib.contextmanager
+def _closing(fd: int):
+    try:
+        yield
+    finally:
+        os.close(fd)
+
+
+def _read_manifest(p: reg.Project, stage: str, art_fd: int) -> dict:
     local = os.path.join(stage, "manifest.json")
-    _copy_untrusted(os.path.join(art, "manifest.json"), local, limit=64 * 1024)
+    _copy_untrusted("manifest.json", local, limit=64 * 1024, dir_fd=art_fd)
     with open(local, encoding="utf-8") as f:
         m = json.load(f)
-    if m.get("id") != p.id or m.get("recipe") != p.recipe or not SHA_RE.match(str(m.get("sha"))):
-        raise PromoteError(f"manifest does not match project {p.id}: {m}")
+    if (not isinstance(m, dict) or m.get("id") != p.id or m.get("recipe") != p.recipe
+            or not SHA_RE.match(str(m.get("sha")))):
+        raise PromoteError(f"manifest does not match project {p.id}")       # never what it says
     return m
+
+
+def expired(names: list[str], now: dt.datetime) -> list[str]:
+    """Which of these backups or snapshots, named by time, to delete: all but the newest KEEP_BACKUPS
+    and the first of each of the last KEEP_DAYS days. Whoever can repeat a deploy can push the older
+    ones out of the first group, but not the one from before they started."""
+    names = sorted(names)
+    keep = set(names[-KEEP_BACKUPS:])
+    for back in range(KEEP_DAYS):
+        day = f"{now - dt.timedelta(days=back):%Y%m%d}-"
+        keep.update([n for n in names if n.startswith(day)][:1])
+    return [n for n in names if n not in keep]
 
 
 def backup_dbs(p: reg.Project, sha: str) -> str | None:
@@ -97,8 +124,7 @@ def backup_dbs(p: reg.Project, sha: str) -> str | None:
             raise
     finally:
         os.close(dfd)
-    runs = sorted(d for d in os.listdir(os.path.join(BACKUP_DIR, p.id)))
-    for old in runs[:-KEEP_BACKUPS]:
+    for old in expired(os.listdir(os.path.join(BACKUP_DIR, p.id)), dt.datetime.now()):
         shutil.rmtree(os.path.join(BACKUP_DIR, p.id, old), ignore_errors=True)
     print(f"backed up {len(dbs)} database(s) to {out}")
     return out
@@ -194,20 +220,24 @@ def promote(pid: str) -> int:
         raise PromoteError(f"project {pid} is in {p.mode} mode; promote is for recipe mode only")
     os.makedirs(ROOT_TMP, mode=0o700, exist_ok=True)
     os.chmod(ROOT_TMP, 0o700)
-    with tempfile.TemporaryDirectory(dir=ROOT_TMP) as stage:
-        m = _read_manifest(p, stage)
-        art = os.path.join(STATE_DIR, "artifacts", p.id)
+    art = os.path.join(STATE_DIR, "artifacts", p.id)
+    try:
+        art_fd = dbcopy.open_dir(art)       # deploy's: a link in it, or in place of it, is refused
+    except (OSError, dbcopy.DbError) as e:
+        raise PromoteError(f"cannot open {art}: {e}") from None
+    with _closing(art_fd), tempfile.TemporaryDirectory(dir=ROOT_TMP) as stage:
+        m = _read_manifest(p, stage, art_fd)
         backup_dbs(p, m["sha"])
         if p.recipe in ("copy", "node"):
             local = os.path.join(stage, "artifact.tar")
-            _copy_untrusted(os.path.join(art, "artifact.tar"), local)
+            _copy_untrusted("artifact.tar", local, dir_fd=art_fd)
             promote_tree(p, local, stage)
         else:
-            wheels = [f for f in os.listdir(art) if f.endswith(".whl") and "/" not in f]
+            wheels = [f for f in os.listdir(art_fd) if f.endswith(".whl")]
             if len(wheels) != 1:
-                raise PromoteError(f"expected one wheel in {art}, found {wheels}")
+                raise PromoteError(f"expected one wheel in {art}, found {len(wheels)}")
             local = os.path.join(stage, wheels[0])
-            _copy_untrusted(os.path.join(art, wheels[0]), local)
+            _copy_untrusted(wheels[0], local, dir_fd=art_fd)
             promote_wheel(p, local)
         with open(os.path.join(p.dest, ".ha-deploy.json"), "w", encoding="utf-8") as f:
             json.dump({"sha": m["sha"], "promoted": dt.datetime.now(dt.timezone.utc).isoformat()}, f)

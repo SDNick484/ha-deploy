@@ -503,10 +503,9 @@ def test_adopt_without_a_reported_commit_needs_sha(fresh):
     assert fresh.verbs == [] and status.read(fresh.p)["result"] is None
 
 
-def test_adopt_keeps_a_copy_of_the_init_script_it_replaces(fresh, tmp_path):
-    release.adopt(fresh.job, None)
-    saved = tmp_path / "state" / "sample" / "adopt" / "sample.initd"
-    assert saved.read_text().startswith("#!/sbin/openrc-run\ncommand=/opt/sample/app.py")
+def test_adopt_leaves_saving_the_init_script_to_the_root_helper(fresh, tmp_path):
+    release.adopt(fresh.job, None)          # root copies it back by hand, so deploy must not hold it
+    assert not (tmp_path / "state" / "sample" / "adopt").exists()
 
 
 @pytest.mark.parametrize("step", ["restart", "verify"])
@@ -519,7 +518,7 @@ def test_adopt_failure_after_the_switch_says_how_to_recover(fresh, step):
     assert world.verbs.count("activate") == 1
     log = world.log()
     assert world.snapshot_name in log and "/opt/sample" in log
-    assert "state/sample/adopt/sample.initd" in log
+    assert "/var/backups/ha-deploy/sample/init.d/" in log
     assert world.snapshot_name in str(e.value)
     assert status.read(world.p)["result"] is None and not _marker(world)
 

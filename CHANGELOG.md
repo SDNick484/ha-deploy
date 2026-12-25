@@ -22,6 +22,8 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Changed
 
+- The init scripts an adoption replaces are saved by the root helper under `/var/backups/ha-deploy/<id>/init.d/`, not where `deploy` could change them before root copies one back.
+- The first backup or snapshot of each day is kept for 7 days beside the newest 5, so repeated commands cannot rotate out every copy from before them; a project now keeps at most 12.
 - A project keeps its newest 200 job logs, and the newest 20 of `status`, so repeated commands cannot fill the disk with logs.
 - The `wheel` recipe unpacks the wheel into the venv with the deployer's own code instead of running the venv's `pip` as root.
 - The release-mode `build` verb fetches the commit itself from the pinned `repo=` and `branch=`, as the new user `deploy-fetch`, and refuses a commit that is not on that branch, so an init script or a manifest can no longer come from the deploy user; run `install.sh` to create the user, and set `ssh_key=` for a private repository.
@@ -37,6 +39,12 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Fixed
 
+- The example phone alert in `docs/home-assistant.md` accepts only the known event kinds and never uses a field as the whole message, because any broker login can publish an event; paste it again if you use it.
+- The daily clean-up of old job logs runs as `deploy` instead of root, so a link in the log directory cannot make root delete files elsewhere.
+- `deploy` checks GitHub's published SSH host keys, which now ship with ha-deploy, instead of trusting whatever key the first connection offers; another git host is still trusted on first use, and must offer an ed25519, ECDSA P-256, or RSA key.
+- The scratch of a build that left a very deep directory tree is removed, where the clean-up used to fail each time and leave the disk space in use.
+- A release-mode snapshot stops before it fills the disk, however large or sparse the app's files are, and the SQLite backup writes to a pipe, so the app's user never holds the snapshot file.
+- `promote` opens the artifact directory without following a link, stops copying a file that grows past its limit, and no longer repeats what it read in an error, so `deploy` cannot use root to read or fill what it may not.
 - A full disk no longer ends the poll at the first project: the event is sent, and the other projects are judged.
 - A hold set from Home Assistant while a job or the poll records a result no longer erases that result or a bad mark: every change to a state file takes a lock.
 - A job that fails while it records its result, for example on a full disk or a file name git cannot decode, releases its project's lock, so the project no longer stays blocked until the listener restarts.

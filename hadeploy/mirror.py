@@ -30,17 +30,8 @@ RETRY_PAUSE = 5                    # seconds; also covers a GitHub replica that 
 FETCH_TIMEOUT = 300
 GIT_TIMEOUT = 120
 MAX_KEY = 64 * 1024
-# https://api.github.com/meta, "ssh_keys". When GitHub changes one, change it here.
-GITHUB_HOST_KEYS = (
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
-    "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNu"
-    "G5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=",
-    "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6"
-    "+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JH"
-    "nsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6Xyvxv"
-    "jJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5Q"
-    "UCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=",
-)
+# https://api.github.com/meta, "ssh_keys". When GitHub changes one, change it in that file.
+KNOWN_HOSTS = os.path.join(os.path.dirname(__file__), "github_known_hosts")
 
 
 class MirrorError(Exception):
@@ -48,7 +39,8 @@ class MirrorError(Exception):
 
 
 def known_hosts() -> str:
-    return "".join(f"github.com {key}\n" for key in GITHUB_HOST_KEYS)
+    with open(KNOWN_HOSTS, encoding="utf-8") as f:
+        return f.read()
 
 
 def export(p, sha: str, tar: str, *, run, ids) -> None:

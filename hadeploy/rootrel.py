@@ -41,6 +41,7 @@ from __future__ import annotations
 import ctypes
 import datetime as dt
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -54,6 +55,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 
 from . import APK, BACKUP_DIR, BUILD_DIR, BUILD_USER, RC_SERVICE, REGISTRY, ROOT_TMP, STATE_DIR, SU_EXEC
@@ -98,6 +100,8 @@ SWEEP_CLEAN = 3                    # empty passes in a row that end the sweep
 MIN_FREE_BUILD = 1024**3           # on the filesystem of the releases, and on the one of BUILD_DIR
 # A snapshot is about the size of the last one. The margin covers growth since then.
 SNAPSHOT_MARGIN = 128 * 1024**2    # added to the newest snapshot's size
+SNAPSHOT_RESERVE = 64 * 1024**2    # never used by a snapshot, however much the data has grown
+PIPE_GRACE = 10.0                  # seconds for the end of a database backup to arrive once it has exited
 MIN_FREE_SNAPSHOT = 256 * 1024**2  # the whole requirement when the project has no snapshot yet
 BUILD_NICE = 10                    # CPU priority of the build child, on top of its own (0 to 19)
 IOPRIO_CLASS_IDLE = 3              # the I/O scheduler serves the idle class only when no one else waits
@@ -342,9 +346,41 @@ def _rmtree(path: str) -> None:
     except FileNotFoundError:
         return
     if stat.S_ISDIR(st.st_mode):
-        shutil.rmtree(path)             # never follows links (fd-based on Linux)
+        _remove_dir(path)
     else:
         os.unlink(path)
+
+
+def _remove_dir(name: str, dir_fd: int | None = None) -> None:
+    """Remove a directory and all in it, following no link. Its owner chose how deep it goes, and
+    shutil.rmtree recurses or holds a descriptor per level. Here each directory's subdirectories are
+    moved up into `name` before it is removed, so nothing is ever more than two levels down."""
+    prefix, count = f".ha-deploy-rm-{secrets.token_hex(8)}-", itertools.count()
+    top = os.open(name, _O_DIR, dir_fd=dir_fd)
+    try:
+        while entries := _entries(top):
+            for entry, is_dir in entries:
+                if not is_dir:
+                    os.unlink(entry, dir_fd=top)
+                    continue
+                fd = os.open(entry, _O_DIR, dir_fd=top)
+                try:
+                    for inner, inner_is_dir in _entries(fd):
+                        if inner_is_dir:
+                            os.rename(inner, f"{prefix}{next(count)}", src_dir_fd=fd, dst_dir_fd=top)
+                        else:
+                            os.unlink(inner, dir_fd=fd)
+                finally:
+                    os.close(fd)
+                os.rmdir(entry, dir_fd=top)
+    finally:
+        os.close(top)
+    os.rmdir(name, dir_fd=dir_fd)
+
+
+def _entries(fd: int) -> list[tuple[str, bool]]:
+    with os.scandir(fd) as it:
+        return [(e.name, e.is_dir(follow_symlinks=False)) for e in it]
 
 
 # ---------------------------------------------------------------- shared
@@ -791,6 +827,25 @@ def _step_into(fd: int, name: str) -> int:
     return nfd
 
 
+def _save_init_scripts(p: reg.Project, init: dict[str, bytes]) -> None:
+    """Before an adoption replaces the init scripts of the old install, keep them for a recovery by
+    hand. Here, and not in release.py, because root copies them back: deploy must not hold them."""
+    base = os.path.join(BACKUP_DIR, p.id)
+    for service, data in init.items():
+        try:
+            with os.fdopen(os.open(os.path.join(INITD, service), _O_FILE), "rb") as f:
+                old = f.read(MAX_SCRIPT)
+        except OSError:                             # none, or a link: nothing of the old install's
+            continue
+        saved = os.path.join(base, "init.d", service)
+        if old == data or os.path.lexists(saved):   # the first attempt holds the original
+            continue
+        for d in (base, os.path.dirname(saved)):
+            os.makedirs(d, mode=0o700, exist_ok=True)
+        with os.fdopen(os.open(saved, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600), "wb") as f:
+            f.write(old)
+
+
 def apply_system(pid: str) -> int:
     p = _project(pid)
     with _staged() as stage:
@@ -830,6 +885,8 @@ def apply_system(pid: str) -> int:
         _check([APK, "add", "--no-cache", *missing], "apk add", APK_TIMEOUT)
         changed.add("packages")
 
+    if _current_sha(p) is None:
+        _save_init_scripts(p, init)
     for service, data in init.items():
         if _install(os.path.join(INITD, service), data, 0o755):
             changed.add("init_script")
@@ -862,7 +919,8 @@ def apply_system(pid: str) -> int:
 
 # Run as the service user: back up one database with the online backup API to a private
 # temporary file, check that copy with PRAGMA quick_check (never the live database), then
-# stream it to stdout, which is a root-owned file in the snapshot. A failed check exits 1
+# stream it to stdout, a pipe that root reads: another process of that user could take over
+# any descriptor this one holds, so it never holds the file in the snapshot. A failed check exits 1
 # with one line on stderr starting "quick_check failed: ".
 _SQLITE_BACKUP = """\
 import pathlib, shutil, sqlite3, sys, tempfile
@@ -936,8 +994,18 @@ def _copy_fd(fin, fd_out: int) -> None:
 
 
 class _Snap:
-    def __init__(self, user: str, exclude: tuple[str, ...]):
-        self.user, self.exclude, self.skipped = user, exclude, 0
+    """Copies the data of an app, which is hostile and goes on changing: `budget` is how many bytes
+    the copy may take, so that a sparse or growing file cannot fill the disk."""
+
+    def __init__(self, user: str, exclude: tuple[str, ...], budget: int):
+        self.user, self.exclude, self.budget, self.skipped = user, exclude, budget, 0
+
+    def _copy(self, fin, fout, logical: str) -> None:
+        while chunk := fin.read(1024 * 1024):
+            self.budget -= len(chunk)
+            if self.budget < 0:
+                raise RelError(f"not enough free space for the snapshot: it ran out at {logical}")
+            fout.write(chunk)
 
     def dir(self, fd: int, host: str, logical: str, dst: str, depth: int) -> None:
         if depth > MAX_DEPTH:
@@ -982,22 +1050,40 @@ class _Snap:
                 self.skipped += 1
                 return
             wfd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-            try:
-                _copy_fd(fin, wfd)
+            with os.fdopen(wfd, "wb") as fout:
+                self._copy(fin, fout, logical)
+                fout.flush()
                 _keep_attrs(wfd, st)
-            finally:
-                os.close(wfd)
+
+    def _receive(self, rfd: int, out, logical: str, failed: list[Exception]) -> None:
+        """Copy the pipe `rfd` to `out`. Closing it early stops the writer."""
+        try:
+            with os.fdopen(rfd, "rb", buffering=0) as fin:
+                self._copy(fin, out, logical)
+        except (OSError, ValueError, RelError) as e:
+            failed.append(e)
 
     def sqlite(self, host: str, logical: str, target: str, st: os.stat_result) -> None:
         wfd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         with os.fdopen(wfd, "wb") as out:
+            rfd, pipe = os.pipe()
+            failed: list[Exception] = []
+            reader = threading.Thread(target=self._receive, args=(rfd, out, logical, failed), daemon=True)
+            reader.start()
             try:
                 r = _run([SU_EXEC, self.user, PYTHON, "-I", "-c", _SQLITE_BACKUP, host],
-                         stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.PIPE, cwd="/",
+                         stdin=subprocess.DEVNULL, stdout=pipe, stderr=subprocess.PIPE, cwd="/",
                          env={"PATH": BUILD_PATH, "HOME": "/"}, timeout=SQLITE_TIMEOUT,
                          start_new_session=True)
             except subprocess.TimeoutExpired:
                 raise RelError(f"SQLite backup of {logical} timed out") from None
+            finally:
+                os.close(pipe)
+            reader.join(PIPE_GRACE)
+            if reader.is_alive():
+                raise RelError(f"SQLite backup of {logical} exited, but something still holds its output")
+            if failed:
+                raise failed[0]
             if r.returncode != 0:
                 lines = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()
                 why = f": {lines[-1][:300]}" if lines else ""
@@ -1010,8 +1096,7 @@ class _Snap:
 
 
 def _prune_snapshots(base: str, keep: str | None) -> None:
-    names = sorted(n for n in os.listdir(base) if SNAP_RE.match(n))
-    for old in names[: -rootctl.KEEP_BACKUPS]:
+    for old in rootctl.expired([n for n in os.listdir(base) if SNAP_RE.match(n)], _now()):
         if old != keep:
             _rmtree(os.path.join(base, old))
     for n in os.listdir(base):
@@ -1039,7 +1124,7 @@ def snapshot(pid: str) -> int:
         raise RelError(f"snapshot {name} already exists; try again in a second")
     _rmtree(partial)
     os.mkdir(partial, 0o700)
-    walker = _Snap(m.service_user, m.snapshot_exclude)
+    walker = _Snap(m.service_user, m.snapshot_exclude, _free_bytes(base) - SNAPSHOT_RESERVE)
     try:
         for n, d in enumerate(m.data_dirs):
             dst = os.path.join(partial, str(n))
@@ -1076,7 +1161,7 @@ class _Restore:
     @staticmethod
     def _remove(fd: int, name: str, st: os.stat_result) -> None:
         if stat.S_ISDIR(st.st_mode):
-            shutil.rmtree(name, dir_fd=fd)
+            _remove_dir(name, dir_fd=fd)
         else:
             os.unlink(name, dir_fd=fd)
 

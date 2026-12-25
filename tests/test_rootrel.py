@@ -10,6 +10,7 @@ import io
 import itertools
 import json
 import os
+import resource
 import shutil
 import signal
 import socket
@@ -823,24 +824,24 @@ def test_snapshot_honours_exclude(live):
     assert not (copy / "cache").exists() and (copy / "notes.txt").exists()
 
 
-def test_snapshot_keeps_five(live):
+def test_snapshot_keeps_five_and_the_first_of_the_day(live):
     names = [snap(live) for _ in range(7)]
     left = sorted(n for n in os.listdir(live.backups / "sample"))
-    assert left == names[-rootctl.KEEP_BACKUPS:] and len(left) == 5
+    assert left == [names[0], *names[-rootctl.KEEP_BACKUPS:]] and len(left) == 6
 
 
 def test_a_snapshot_the_request_names_is_not_pruned(live):
     """A manual rollback saves the current data first; that must not cost the one it goes back to."""
-    for _ in range(5):
+    for _ in range(6):
         rootrel.snapshot("sample")
-    first, *rest = _snapshot_names(live)
-    live.request(snapshot=first)
+    day, named, *rest = _snapshot_names(live)           # `day`, the first of the day, stays anyway
+    live.request(snapshot=named)
     rootrel.snapshot("sample")
     names = _snapshot_names(live)
-    assert names[0] == first and names[1:5] == rest and len(names) == 6
+    assert names[:2] == [day, named] and names[2:6] == rest and len(names) == 7
     live.request()
     rootrel.snapshot("sample")
-    assert len(_snapshot_names(live)) == 5 and first not in _snapshot_names(live)
+    assert len(_snapshot_names(live)) == 6 and named not in _snapshot_names(live)
 
 
 def test_snapshot_without_current_uses_the_requested_release(built, capsys):
@@ -1358,3 +1359,121 @@ def test_a_sha_with_a_trailing_newline_is_refused(world):
     (world.art / "request.json").write_text(json.dumps({"id": "sample", "sha": SHA + "\n"}))
     with pytest.raises(rootrel.RelError, match="sha must be 40"):
         rootrel.activate("sample")
+
+
+# ---------------------------------------------------------------- a snapshot of hostile data
+
+def test_a_snapshot_stops_before_a_sparse_file_fills_the_disk(live, monkeypatch):
+    with open(live.data / "sparse", "wb") as f:
+        f.truncate(rootrel.MIN_FREE_SNAPSHOT)               # costs the app nothing
+    live.backups.mkdir(mode=0o700)
+    _fake_free(monkeypatch, {str(live.backups): rootrel.MIN_FREE_SNAPSHOT})
+    with pytest.raises(rootrel.RelError, match="free space"):
+        rootrel.snapshot("sample")
+    assert os.listdir(live.backups / "sample") == []
+
+
+def test_a_snapshot_stops_before_a_database_fills_the_disk(live, monkeypatch):
+    monkeypatch.setattr(rootrel, "MIN_FREE_SNAPSHOT", 1)
+    monkeypatch.setattr(rootrel, "SNAPSHOT_RESERVE", 0, raising=False)
+    for f in live.data.rglob("*"):
+        if f.is_file() and not f.is_symlink() and f.suffix != ".db":
+            f.unlink()
+    live.backups.mkdir(mode=0o700)
+    _fake_free(monkeypatch, {str(live.backups): 5000})
+    with pytest.raises(rootrel.RelError, match="free space"):
+        rootrel.snapshot("sample")
+    assert os.listdir(live.backups / "sample") == []
+
+
+def _on_backup(monkeypatch, hook):
+    real = rootrel._run
+
+    def run(argv, **kw):
+        if argv[0] == SU_EXEC and argv[2] == rootrel.PYTHON:
+            hook(kw["stdout"])
+        return real(argv, **kw)
+    monkeypatch.setattr(rootrel, "_run", run)
+
+
+def test_the_database_backup_never_holds_the_snapshot_file(live, monkeypatch):
+    """It runs as the app's user, so any process of that user can take its descriptors."""
+    modes = []
+    _on_backup(monkeypatch, lambda out: modes.append(os.fstat(out if isinstance(out, int) else out.fileno()).st_mode))
+    snap(live)
+    assert modes and all(stat.S_ISFIFO(m) for m in modes)
+
+
+def test_a_backup_whose_output_is_kept_open_fails_on_time(live, monkeypatch):
+    monkeypatch.setattr(rootrel, "PIPE_GRACE", 0.5, raising=False)
+    held = []
+    _on_backup(monkeypatch, lambda out: held.append(os.dup(out if isinstance(out, int) else out.fileno())))
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(rootrel.RelError, match="still holds its output"):
+            rootrel.snapshot("sample")
+    finally:
+        for fd in held:
+            os.close(fd)
+    assert time.monotonic() - t0 < 5 and os.listdir(live.backups / "sample") == []
+
+
+# ---------------------------------------------------------------- removing deep trees
+
+@pytest.fixture
+def few_descriptors():
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
+    yield
+    resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+def _deep(path, levels=3000):
+    os.mkdir(path)
+    fd = os.open(path, os.O_RDONLY)
+    for _ in range(levels):
+        os.mkdir("d", dir_fd=fd)
+        os.close(os.open("file", os.O_CREAT | os.O_WRONLY, dir_fd=fd))
+        nxt = os.open("d", os.O_RDONLY, dir_fd=fd)
+        os.close(fd)
+        fd = nxt
+    os.close(fd)
+
+
+def test_a_very_deep_tree_is_removed(tmp_path, few_descriptors):
+    keep = tmp_path / "keep"
+    keep.mkdir()
+    (keep / "file").write_text("x")
+    _deep(tmp_path / "deep")
+    os.symlink(keep, tmp_path / "deep" / "link")
+    rootrel._rmtree(str(tmp_path / "deep"))
+    assert sorted(os.listdir(tmp_path)) == ["keep"] and (keep / "file").exists()
+
+
+def test_restore_removes_a_very_deep_tree(live, few_descriptors):
+    name = snap(live)
+    (live.art / "request.json").write_text(json.dumps({"id": "sample", "sha": SHA, "snapshot": name}))
+    _deep(live.data / "deep")
+    assert rootrel.restore("sample") == 0
+    assert not (live.data / "deep").exists() and (live.data / "notes.txt").exists()
+
+
+# ---------------------------------------------------------------- the init script an adoption replaces
+
+def test_an_adoption_saves_the_init_script_it_replaces(built, capsys):
+    script = built.initd / "sample"
+    script.write_text("#!/sbin/openrc-run\n# the old install\n")
+    rootrel.apply_system("sample")
+    saved = built.backups / "sample" / "init.d" / "sample"
+    assert saved.read_text() == "#!/sbin/openrc-run\n# the old install\n"
+    assert stat.S_IMODE(saved.stat().st_mode) == 0o600 and "current/app.py" in script.read_text()
+    script.write_text("#!/sbin/openrc-run\n# changed by a second attempt\n")
+    rootrel.apply_system("sample")                          # the first attempt holds the original
+    assert "the old install" in saved.read_text()
+
+
+def test_a_later_deploy_saves_no_init_script(built):
+    os.symlink(f"releases/{SHA}", built.dest / "current")
+    (built.initd / "sample").write_text("#!/sbin/openrc-run\n# the release before\n")
+    rootrel.apply_system("sample")
+    assert not (built.backups / "sample" / "init.d").exists()

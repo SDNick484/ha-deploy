@@ -117,7 +117,6 @@ ha-deploy itself is behind a green `main` (see [Knowing when ha-deploy is behind
 | `/var/lib/ha-deploy/outbox.json` | deploy | events the broker did not acknowledge, resent by the next poll run |
 | `/etc/crontabs/deploy` | root 0600 | the poll's cron line; created once by `install.sh`, never overwritten |
 | `/etc/logrotate.d/ha-deploy` | root | rotation of `listener.log` and `poll.log`, weekly or once one passes 10 MB at the daily run; written by `install.sh`, checked with `logrotate -d` |
-| `/var/lib/ha-deploy/<id>/adopt/` | deploy | release mode: the init scripts `adopt` replaced, kept for a hand recovery |
 | `/var/lib/ha-deploy/artifacts/<id>/` | deploy | recipe mode: the built artifact; release mode: `request.json` for the root verbs |
 | `/var/lib/ha-deploy-root/` | root 0700 | staging for what the root helper copies out of `artifacts/` |
 | `/var/lib/ha-deploy-build/<id>/` | root 0711, job dir root:deploy-build-`<id>` 0750 | release-mode build scratch: `src/` (root, read-only), `out/` and `home/` (`deploy-build-<id>` 0700); emptied after every build |
@@ -125,7 +124,8 @@ ha-deploy itself is behind a green `main` (see [Knowing when ha-deploy is behind
 | `/var/lib/ha-deploy-status/` | deploy 0755 | public state: `<id>.json` (release mode, files 0644), `<id>.deploying` while a deploy runs, `heartbeat.json`, `self.json` (whether ha-deploy is behind a green `main`; see [Knowing when ha-deploy is behind](#knowing-when-ha-deploy-is-behind)), and `registry.json` (every project's mode; see [Registry summary](#registry-summary)) |
 | `/opt/<name>/releases/<sha>/` | root 0755 | release mode: one built release, with `COMMIT` and `.ha-deploy/app.toml`; the current and previous ones are kept |
 | `/opt/<name>/current` | root | release mode: link to `releases/<sha>`, switched atomically |
-| `/var/backups/ha-deploy/<id>/` | root 0700 | pre-deploy snapshots (last 5): SQLite files in recipe mode, whole data directories in release mode |
+| `/var/backups/ha-deploy/<id>/` | root 0700 | pre-deploy snapshots (the last 5, and the first of each day for 7 days): SQLite files in recipe mode, whole data directories in release mode |
+| `/var/backups/ha-deploy/<id>/init.d/` | root 0700 | release mode: the init scripts `adopt` replaced, kept for a hand recovery |
 | `/var/log/ha-deploy/listener.log`, `/var/log/ha-deploy/<id>/` | deploy | listener and per-job logs; per project, the newest 200 job logs and the newest 20 of `status`, for at most 90 days |
 
 ## Trust model
@@ -152,7 +152,7 @@ Release mode adds six verbs. `deploy` names the commit in `artifacts/<id>/reques
 |---|---|
 | `build` | Refuses to start with less than 1 GiB free on the filesystem of the releases or of the build scratch directory. Fetches the registry's `repo=` and `branch=` from GitHub as `deploy-fetch`, refuses a SHA that is not on that branch, unpacks it read-only, checks `deploy/app.toml` against the registry's pins before running anything, then runs the manifest's `build` as the project's own build user, `deploy-build-<id>` (created when missing; an id over 19 characters is hashed in the name), with only `PATH`, `HOME`, `HADEPLOY_OUT`, and `HADEPLOY_SHA` set, for at most 15 minutes at lowered CPU priority and idle I/O priority, then kills every process still running as that user and removes a crontab it left. The output is copied, never moved, into a new root-owned `releases/<sha>`: links that leave the tree, anything that is not a file, directory, or link, files the build user did not write, and more than 2 GiB are refused, and setuid bits are dropped. Prints `exists` when that release is already built. |
 | `apply-system` | From the requested release's manifest: creates the service user and group when missing, adds missing apk packages (never removes one), installs init scripts as `/etc/init.d/<service>`, writes `/etc/periodic/<period>/<id>-<name>` cron files that run the script from `current` as the service user, removes cron files it wrote for this project that left the manifest (never a file someone else installed, whatever its name), and creates missing data and log directories (never re-owning one). Prints `{"changed": [...]}`. Never runs `rc-update`. |
-| `snapshot` | Refuses to start unless the backup filesystem has the newest snapshot's size plus 128 MiB free (256 MiB when there is none). Copies each data directory of the running release to `/var/backups/ha-deploy/<id>/<name>/<n>/`, keeping 5 and the one the request names, if any. SQLite files go through the online backup API, run as the service user, so a link planted under a database name reaches nothing the app cannot already read. Other files keep owner and mode; links, sockets, FIFOs, and devices are never followed or copied. Prints the name, `<YYYYmmdd>-<HHMMSS>-<sha7>`. |
+| `snapshot` | Refuses to start unless the backup filesystem has the newest snapshot's size plus 128 MiB free (256 MiB when there is none). Copies each data directory of the running release to `/var/backups/ha-deploy/<id>/<name>/<n>/`, stopping when less than 64 MiB would be left free, and keeping 5, the first of each of the last 7 days, and the one the request names, if any. SQLite files go through the online backup API, run as the service user, so a link planted under a database name reaches nothing the app cannot already read. Other files keep owner and mode; links, sockets, FIFOs, and devices are never followed or copied. Prints the name, `<YYYYmmdd>-<HHMMSS>-<sha7>`. |
 | `restore` | Stops the project's services, then makes each data directory match the requested snapshot (except `snapshot_exclude`) through directory descriptors, writing each file under a fresh name and renaming it into place, so it never writes through a link. Leaves the services stopped. |
 | `activate` | Points `/opt/<name>/current` at the requested release with a rename, and removes release directories other than the new and the previous one. |
 | `migrate` | Runs the manifest's `migrate` as the service user in the requested release, or prints `no migrate`. |
@@ -207,7 +207,7 @@ The first release-mode deploy has nothing to roll back to, so it is done by hand
 3. `su -s /bin/sh deploy -c 'ha-deploy adopt <id>'`. It reads the commit the running app reports
    on its health URL; when the old install reports none, pass the installed commit with
    `--sha <sha>`. It prints each step: fetch, build, apply_system (which installs the new init
-   script, after saving the old one under `/var/lib/ha-deploy/<id>/adopt/`), snapshot, activate,
+   script, after saving the old one under `/var/backups/ha-deploy/<id>/init.d/`), snapshot, activate,
    migrate, restart, verify.
 4. On success the state file says `adopted` and automatic deploys can start. Make sure the
    service starts at boot, which stays a hand step: `rc-update add <service> default`.
@@ -215,7 +215,7 @@ The first release-mode deploy has nothing to roll back to, so it is done by hand
    them by hand once the app has run from `current` for a while.
 
 On a failure `adopt` stops and undoes nothing. Its last lines say what to put back: the saved
-init scripts (copy each to `/etc/init.d/<service>` as root, after reading it), the snapshot of
+init scripts (copy each to `/etc/init.d/<service>` as root), the snapshot of
 the data taken before the switch (`/var/backups/ha-deploy/<id>/<name>/`), and the services to
 restart. Fix the cause and run `adopt` again; it is refused only once a release is running.
 
