@@ -165,6 +165,8 @@ def cmd_check(projects, env) -> int:
         print(f"env: {e}")
     for w in tls_warnings:
         print(f"  WARNING env: {w}")
+    if env.get("PUBLISH_LOG", "") not in ("", "0", "1"):
+        print("  WARNING env: PUBLISH_LOG must be 1 to publish job output; any other value leaves it off")
     r = subprocess.run(["doas", "-n", "true"], capture_output=True)
     print("doas: deploy has no blanket root (good)" if r.returncode else "doas: WARNING deploy can run anything as root!")
     return 1 if missing or bad_id or tls_errors else 0

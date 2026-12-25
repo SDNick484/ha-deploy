@@ -224,7 +224,8 @@ def test_listener_end_to_end(world):
 
     pub({"action": "status", "request_id": "ok-1", "ts": time.time()})
     s = wait_for(lambda s: s.get("request_id") == "ok-1" and s["status"] == "succeeded")
-    assert s["services"] == {"demo": "started"} and s["log"]
+    assert s["services"] == {"demo": "started"}
+    assert s["log"] == [] and "service demo: started" in open(s["logfile"]).read()   # output stays here
 
     # Rendered exactly like HA would render the button's command_template.
     tpl = disc["payload"]["cmps"]["demo_btn_status"]["cmd_tpl"]

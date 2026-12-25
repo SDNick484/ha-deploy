@@ -800,6 +800,100 @@ def test_cli_poll_refuses_to_run_as_root(world, monkeypatch):
     assert cli.main(["poll"]) == 2
 
 
+# ---------------------------------------------------------------- judge: a deploy asked for over MQTT
+
+def judge(world, **over):
+    kw = dict(remote_head=world.remote_head, fetch=world.gh, now=world.now, checkout=world.checkout)
+    kw.update(over)
+    return poll.judge(world.p, world.env, **kw)
+
+
+def test_judge_names_the_commit_the_poll_would_deploy_and_changes_nothing(world):
+    world.heads["sample"] = NEW
+    world.ci(NEW, "green")
+    before = world.status(), world.pstate()
+    assert judge(world) == (NEW, "")
+    assert (world.status(), world.pstate()) == before and world.deploys == []
+    assert not os.path.exists(poll._poll_json())                 # no event is counted as sent
+    assert [e.kind for e in world.run()] == ["deployed"]         # the poll itself is not affected
+
+
+def test_judge_has_nothing_to_say_against_what_already_runs(world):
+    assert judge(world) == (OLD, "") and world.gh.calls == []
+
+
+def test_judge_takes_a_head_that_changes_only_ignored_paths_as_what_runs(world):
+    world.checkout.manifests["sample"] = manifest(extra='ignore_paths = ["docs"]')
+    world.checkout.diffs["sample", NEW] = ["docs/a.md"]
+    world.heads["sample"] = NEW
+    assert judge(world) == (OLD, "")
+
+
+@pytest.mark.parametrize("kind, why", [
+    ("failed", "CI failed"), ("pending", "CI pending"), ("missing", "CI missing")])
+def test_judge_refuses_a_commit_that_is_not_green(world, kind, why):
+    world.heads["sample"] = NEW
+    world.ci(NEW, kind)
+    sha, reason = judge(world)
+    assert sha is None and why in reason and NEW[:7] in reason
+
+
+def test_judge_refuses_a_held_project_without_asking_github(world):
+    world.heads["sample"] = NEW
+    world.ci(NEW, "green")
+    holds.set(world.p, "vendor outage", "cli")
+    sha, reason = judge(world)
+    assert sha is None and "held" in reason and "vendor outage" in reason
+    assert world.gh.calls == []
+
+
+def test_judge_refuses_a_bad_commit(world):
+    world.heads["sample"] = NEW
+    world.ci(NEW, "green")
+    status.write(world.p, bad=[NEW])
+    sha, reason = judge(world)
+    assert sha is None and "marked bad" in reason
+
+
+def test_judge_refuses_a_labelled_pull_request_and_leaves_the_hold_to_the_poll(world):
+    world.heads["sample"] = NEW
+    world.ci(NEW, "green")
+    world.gh.pulls[NEW] = [{"number": 7, "labels": [{"name": "hold-deploy"}]}]
+    sha, reason = judge(world)
+    assert sha is None and "hold-deploy" in reason
+    assert holds.get(world.p) is None
+
+
+def test_judge_refuses_when_github_or_the_remote_does_not_answer(world):
+    world.heads["sample"] = NEW
+    world.gh.status = 503
+    sha, reason = judge(world)
+    assert sha is None and "no usable answer" in reason
+    world.head_errors.add("sample")
+    sha, reason = judge(world)
+    assert sha is None and "no usable answer" in reason
+
+
+def test_judge_names_the_token_when_github_rejects_it(world):
+    world.heads["sample"] = NEW
+    world.gh.status = 401
+    sha, reason = judge(world)
+    assert sha is None and "GITHUB_TOKEN" in reason and TOKEN not in reason
+
+
+def test_judge_refuses_a_manifest_outside_the_pins_a_dirty_checkout_and_an_unadopted_project(world):
+    world.heads["sample"] = NEW
+    world.ci(NEW, "green")
+    world.checkout.manifests["sample"] = manifest(user="other")
+    assert judge(world)[0] is None and "registry pins" in judge(world)[1]
+    del world.checkout.manifests["sample"]
+    world.checkout.is_dirty = True
+    assert judge(world)[0] is None and "local changes" in judge(world)[1]
+    world.checkout.is_dirty = False
+    status.write(world.p, running=None)
+    assert judge(world)[0] is None and "not adopted" in judge(world)[1]
+
+
 # ---------------------------------------------------------------- the real collaborators
 
 def _git(cwd, *args):

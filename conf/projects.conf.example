@@ -9,12 +9,14 @@
 # /etc/doas.d/ha-deploy.conf and republishes HA discovery)
 #
 # recipe=copy   git archive of files= overlaid into dest (system Python / gunicorn apps)
-# recipe=node   npm ci --omit=dev as deploy, then files= + node_modules overlaid into dest
-# recipe=wheel  pip wheel --no-deps as deploy, then unpacked into venv (root)
+# recipe=node   npm ci --omit=dev as deploy-build-<id>, then files= + node_modules overlaid into dest
+# recipe=wheel  pip wheel --no-deps as deploy-build-<id>, then unpacked into venv (root)
 # files= lists the top-level entries the repo's own installer copies into /opt. List EVERY
 #        shipped top-level module/asset: only files= is archived, and the installer guard
 #        (and `ha-deploy check`) flag shippable entries (*.py *.js *.mjs *.html *.sh,
 #        templates/ static/ src/ public/) that it misses.
+# test=  a command to run in a copy of the commit before the build, as deploy-build-<id>: the copy
+#        has no .git, and nothing that is only in the checkout, such as a venv
 # noship= top-level names that are deliberately NOT deployed, e.g. noship="dev_tool.py"
 #        (silences that guard check and the `ha-deploy check` warning for those names).
 #

@@ -9,7 +9,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from . import ENV_FILE, REGISTRY, STATE_DIR, VERSION, discovery, holds, jobs, mqttclient, notify, registry, status
+from . import ENV_FILE, REGISTRY, STATE_DIR, VERSION, discovery, holds, jobs, mqttclient, notify, poll, registry, status
 from .validate import Command, HoldCommand, Rejection, is_hold_topic, validate, validate_hold
 
 log = logging.getLogger("ha-deploy")
@@ -40,6 +40,7 @@ def load_env(path: str = ENV_FILE) -> dict[str, str]:
 
 class Listener:
     def __init__(self, env: dict[str, str]):
+        self.env = env
         self.base = env.get("BASE_TOPIC", "homelab/deploy").rstrip("/")
         self.disc_prefix = env.get("DISCOVERY_PREFIX", "homeassistant")
         self.max_age = float(env.get("MAX_COMMAND_AGE", "30"))
@@ -105,20 +106,29 @@ class Listener:
 
     def hold(self, cmd: HoldCommand) -> None:
         """The Home Assistant hold switch. ON holds the project (a hold that already exists is left
-        as it is, so a label's reason and PR survive), OFF releases it; both are idempotent, and the
-        retained hold state is republished whatever happened so the switch cannot stay wrong."""
+        as it is, so a label's reason and PR survive), OFF releases one that this switch set; both are
+        idempotent, and the retained hold state is republished whatever happened so the switch cannot
+        stay wrong. Any login of the broker can send OFF, so it does not lift a hold that somebody set on
+        the host or on a pull request, nor the one a failed rollback leaves."""
         p = self.projects[cmd.project]
+        refused = None
         try:
             if cmd.on:
                 if holds.get(p) is None:
                     holds.set(p, "Home Assistant switch", "ha")
                     log.info("HOLD %s set from Home Assistant", p.id)
+            elif (h := holds.get(p)) is not None and h["by"] != "ha":
+                refused = (f"this hold was set by {h['by']}, not by the Home Assistant switch; "
+                           f"`ha-deploy release {p.id}` on the host lifts it")
+                self.log_rejected("hold OFF for %s: %s", p.id, refused)
             elif holds.clear(p):
                 log.info("HOLD %s released from Home Assistant", p.id)
         except (OSError, ValueError) as e:
             log.error("hold command for %s failed: %r", p.id, e)
         self.publish_hold(p)
-        if p.id not in self.running:       # a running job publishes its own state, with the hold in it
+        if refused:
+            self._publish_busy(p, Rejection(refused, p.id))
+        elif p.id not in self.running:     # a running job publishes its own state, with the hold in it
             self.publish_state(p, jobs.snapshot(p))
 
     def publish_hold(self, p) -> None:
@@ -205,7 +215,8 @@ class Listener:
 
     def _run(self, p, cmd: Command) -> None:
         try:
-            jobs.Job(p, cmd.action, cmd.request_id, self.publish_state).execute()
+            jobs.Job(p, cmd.action, cmd.request_id, self.publish_state,
+                     judge=lambda p: poll.judge(p, self.env)).execute()
         except jobs.Busy as e:   # a job started outside the listener (ha-deploy run)
             self._publish_busy(p, Rejection(f"busy: {e}", p.id, cmd.request_id))
         except Exception:  # noqa: BLE001
@@ -217,7 +228,7 @@ class Listener:
 
     # ---------------------------------------------------------------- publish
     def publish_state(self, p, state: dict, remember: bool = True) -> None:
-        state = notify.merge_state(p, state)      # a release project's state file rides along
+        state = notify.published_state(self.env, p, state)      # a release project's state file rides along
         payload = json.dumps(state, separators=(",", ":"))
         self.client.publish(discovery.state_topic(self.base, p.id), payload, qos=1, retain=True)
         if remember:

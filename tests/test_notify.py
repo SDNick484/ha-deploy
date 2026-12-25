@@ -373,6 +373,50 @@ def test_cli_refused_hold_publishes_nothing(cli_world):
     assert cli_world.factory_calls == []
 
 
+# ---------------------------------------------------------------- what a job printed stays on the host
+
+def _with_output(world):
+    jobs.StateStore(world.p).update(last={"status": "failed", "action": "deploy", "error": "build exited 1",
+                                          "log": ["$ sh deploy/build.sh", "  token=not-a-real-one"],
+                                          "logfile": "/var/log/ha-deploy/sample/x.log"})
+
+
+def _state(messages):
+    return json.loads([body for t, body, *_ in messages if t == "homelab/deploy/sample/state"][-1])
+
+
+@pytest.mark.parametrize("env", [{}, {"PUBLISH_LOG": "0"}, {"PUBLISH_LOG": ""}, {"PUBLISH_LOG": "true"}])
+def test_job_output_is_not_published_unless_asked_for(world, env):
+    _with_output(world)
+    client = Recorder()
+    assert notify.publish_state({**ENV, **env}, [world.p], lambda env: client) is True
+    assert "not-a-real-one" not in repr(client.sent)
+    st = _state(client.sent)
+    assert st["log"] == [] and st["status"] == "failed"                 # templates that read `log` still work
+    assert st["error"] == "build exited 1" and st["logfile"].endswith("x.log")
+
+
+def test_job_output_is_published_when_asked_for(world):
+    _with_output(world)
+    client = Recorder()
+    notify.publish_state({**ENV, "PUBLISH_LOG": "1"}, [world.p], lambda env: client)
+    assert _state(client.sent)["log"][-1] == "  token=not-a-real-one"
+
+
+def test_the_events_of_a_poll_run_carry_no_job_output(world):
+    _with_output(world)
+    client = Recorder()
+    notify.publish(ENV, [], lambda env: client, projects=world.projects, republish=["sample"])
+    assert _state(client.sent)["log"] == []
+
+
+@pytest.mark.parametrize("value, lines", [("0", []), ("1", ["  token=not-a-real-one"])])
+def test_the_listener_publishes_job_output_only_when_asked_for(world, lst, value, lines):
+    lst.env["PUBLISH_LOG"] = value
+    lst.publish_state(world.p, {"status": "running", "log": ["  token=not-a-real-one"]})
+    assert _state(lst.client.sent)["log"] == lines
+
+
 # ---------------------------------------------------------------- the listener and the hold switch
 
 class Msg:
@@ -431,6 +475,41 @@ def test_on_does_not_overwrite_a_hold_that_already_says_why(world, lst):
     label = holds.set(world.p, "pull request 7 carries the hold-deploy label", "label", pr=7)
     hold_cmd(lst, b"ON")
     assert holds.get(world.p) == label and last_hold_state(lst) == ("ON", 1, True)
+
+
+@pytest.mark.parametrize("by, pr", [("cli", None), ("label", 7)])
+def test_the_switch_does_not_lift_a_hold_it_did_not_set(world, lst, by, pr):
+    h = holds.set(world.p, "vendor outage", by, pr=pr)
+    hold_cmd(lst, b"OFF")
+    assert holds.get(world.p) == h
+    assert last_hold_state(lst) == ("ON", 1, True)                     # the switch goes back
+    state = json.loads([p for t, p, *_ in lst.client.sent if t == "homelab/deploy/sample/state"][-1])
+    assert "ha-deploy release sample" in state["rejected"]["reason"] and state["hold"] == h
+
+
+def test_the_switch_does_not_lift_a_hold_that_cannot_be_read(world, lst):
+    path = world.tmp / "state" / "sample" / "hold.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{")
+    hold_cmd(lst, b"OFF")
+    assert path.exists() and last_hold_state(lst) == ("ON", 1, True)
+
+
+def test_a_command_from_the_broker_is_judged_as_the_poll_would(world, lst, monkeypatch):
+    made = []
+
+    class Job:
+        def __init__(self, p, action, request_id, publish, judge=None):
+            made.append((action, judge))
+
+        def execute(self):
+            pass
+
+    monkeypatch.setattr(listener.jobs, "Job", Job)
+    monkeypatch.setattr(listener.poll, "judge", lambda p, env: (p.id, env["MQTT_USER"]))
+    lst._run(world.p, listener.Command("sample", "deploy", "r", 0.0))
+    action, judge = made[0]
+    assert action == "deploy" and judge(world.p) == ("sample", "ha-deploy")
 
 
 def test_a_retained_hold_command_is_dropped(world, lst):
@@ -889,7 +968,7 @@ def cmds(world, lst, monkeypatch):
     """Commands through on_message; the job runs at once and only records itself."""
     c = types.SimpleNamespace(ran=[], t=[5000.0], n=0)
     monkeypatch.setattr(listener, "time", types.SimpleNamespace(time=lambda: 0.0, monotonic=lambda: c.t[0]))
-    monkeypatch.setattr(listener.jobs, "Job", lambda p, action, rid, publish: types.SimpleNamespace(
+    monkeypatch.setattr(listener.jobs, "Job", lambda p, action, rid, publish, judge=None: types.SimpleNamespace(
         execute=lambda: c.ran.append(action)))
     monkeypatch.setattr(lst, "pool", types.SimpleNamespace(submit=lambda fn, *a: fn(*a)))
 

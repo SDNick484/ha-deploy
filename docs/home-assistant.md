@@ -125,15 +125,22 @@ registry line decides: a project in `mode=release` gets them, the others do not)
 
 | entity | what it is |
 |---|---|
-| `switch.deploy_<oid>_hold` | on while the project is held, which stops automatic deploys of it. Turn it on to pause one app, off to let it deploy again. `<oid>` is the project id with `-` replaced by `_`. |
+| `switch.deploy_<oid>_hold` | on while the project is held, which stops automatic deploys of it. Turn it on to pause one app, off to let it deploy again (a hold set elsewhere is lifted on the host). `<oid>` is the project id with `-` replaced by `_`. |
 | `sensor.deploy_<oid>_result` | the last result: `deployed`, `rolled_back`, `rollback_failed`, `failed_before_switch`, `current`, or `adopted` (unknown before adoption). The attributes are the whole retained state: the state file's fields (`running`, `target`, `waiting`, `hold`, `failed_sha`, ...) beside the older job fields. |
 
 Turning the switch on records a hold with the reason `Home Assistant switch`. If the project is
 already held (by a pull request label, by `ha-deploy hold`, or after a failed rollback), turning
-the switch on changes nothing, and the sensor attributes keep showing the original reason. The
-switch is also what turns a hold off once you have dealt with its cause; removing a label or
-merging a newer commit never does. Change it from the shell with `ha-deploy hold <id>` and
-`ha-deploy release <id>` and the switch follows.
+the switch on changes nothing, and the sensor attributes keep showing the original reason. Turning
+the switch off lifts only a hold that the switch set. Any other hold is lifted on the host, with
+`ha-deploy release <id>`, once you have dealt with its cause: any login of the broker can send what the
+switch sends. The switch then goes back to on, and `rejected` in the attributes says why. Removing a
+label or merging a newer commit never lifts a hold. The switch follows what `ha-deploy hold <id>` and
+`ha-deploy release <id>` do.
+
+The deploy button of a release-mode project deploys only what the poll would deploy itself, and at once
+instead of within 5 minutes. While the project is held, or the commit is marked bad or not green, the job
+fails with `refused:` and the reason in the status sensor's `error`. To deploy anyway, run
+`ha-deploy run <id> deploy` on the host.
 
 Topics, for the curious: the switch publishes to `<base>/<id>/hold/set` (`ON` or `OFF`, not
 retained) and reads `<base>/<id>/hold/state` (retained). A retained or malformed command is ignored.

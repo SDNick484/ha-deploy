@@ -13,7 +13,7 @@
 #   /etc/doas.d/ha-deploy.conf         generated from projects.conf (root 0400)
 #   /var/lib/ha-deploy/                deploy's state, artifacts, locks (deploy 0750)
 #   /var/lib/ha-deploy-root/           root-only promote and request staging (0700)
-#   /var/lib/ha-deploy-build/          release-mode build scratch (root 0711; per job root:deploy-build-<id> 0750)
+#   /var/lib/ha-deploy-build/          build scratch (root 0711; per job root:deploy-build-<id> 0750)
 #   /var/lib/ha-deploy-fetch/          root's own copies of release-mode repos (root 0711; per project deploy-fetch 0700)
 #   /var/lib/ha-deploy-status/         release-mode public state files (deploy 0755)
 #   /var/backups/ha-deploy/<id>/       pre-deploy data snapshots, last 5 (root 0700)

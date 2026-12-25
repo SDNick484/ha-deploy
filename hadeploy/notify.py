@@ -117,8 +117,16 @@ def merge_state(p: Project, state: dict) -> dict:
     return out
 
 
-def state_payload(p: Project) -> str:
-    return json.dumps(merge_state(p, jobs.snapshot(p)), separators=(",", ":"))
+def published_state(env: dict, p: Project, state: dict) -> dict:
+    """`state` as it goes to the broker. Every login of the broker can read it, and it stays there until
+    the next one, so the last lines a job printed are left out unless PUBLISH_LOG=1 in the env file:
+    a build, a test, or a migration may print anything. They are in the job log on the host."""
+    out = merge_state(p, state)
+    return out if env.get("PUBLISH_LOG") == "1" or "log" not in out else {**out, "log": []}
+
+
+def state_payload(env: dict, p: Project) -> str:
+    return json.dumps(published_state(env, p, jobs.snapshot(p)), separators=(",", ":"))
 
 
 def hold_payload(p: Project) -> str:
@@ -126,9 +134,10 @@ def hold_payload(p: Project) -> str:
     return "ON" if holds.get(p) is not None else "OFF"
 
 
-def retained_messages(base: str, p: Project) -> list[tuple[str, str, bool]]:
+def retained_messages(env: dict, p: Project) -> list[tuple[str, str, bool]]:
     """What the retained topics of `p` should say now: its state and, in release mode, its hold."""
-    out = [(discovery.state_topic(base, p.id), state_payload(p), True)]
+    base = base_topic(env)
+    out = [(discovery.state_topic(base, p.id), state_payload(env, p), True)]
     if p.mode == "release":
         out.append((discovery.hold_state_topic(base, p.id), hold_payload(p), True))
     return out
@@ -319,8 +328,7 @@ def publish_state(env: dict, projects, client_factory=None) -> bool:
     """Republish the retained state (and hold state) of `projects` now: what `ha-deploy hold` and
     `release` do so the Home Assistant switch follows. False (logged) when the broker was not
     reachable; never raises."""
-    base = base_topic(env)
-    return _send(env, [m for p in projects for m in retained_messages(base, p)], client_factory)
+    return _send(env, [m for p in projects for m in retained_messages(env, p)], client_factory)
 
 
 def publish(env: dict, events, client_factory=None, *, projects=None, republish=(),
@@ -363,7 +371,7 @@ def _publish(env, out, ids, client_factory, projects, heartbeat, now, self_state
                                              for en in queued + fresh]
     for pid in ids:
         if pid in projects:
-            messages.extend(retained_messages(base, projects[pid]))
+            messages.extend(retained_messages(env, projects[pid]))
     if self_state:
         messages.append(self_state_message(base))
     done = _send_each(env, messages, client_factory)

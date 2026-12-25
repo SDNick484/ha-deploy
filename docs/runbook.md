@@ -96,7 +96,7 @@ it for good.
   the registry line's `src=`. If a newer code commit has landed, the poll deploys that one by itself once CI is green, and nothing here is
   needed.
 - That the app is not held (`hold` in the state file); the poll does not deploy a held app, but a
-  manual deploy does not look at holds either.
+  deploy with `ha-deploy run` does not look at holds either.
 
 **Commands**
 1. `ha-deploy run sample deploy`. It deploys the head of `origin/<branch>` and does not consult

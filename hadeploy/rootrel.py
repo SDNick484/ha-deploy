@@ -237,6 +237,26 @@ def _sweep_uid(uid: int) -> int:
     return len(killed)
 
 
+def run_as_build_user(user: str, uid: int, argv: list[str], *, preexec_fn=None, **kw) -> subprocess.CompletedProcess:
+    """Run `argv` as a build user, in a session of its own and at lowered priority, with whatever else
+    _run takes (a timeout among it). The build user runs builds and nothing else, so when this returns
+    or raises, nothing of it is left: no process, and no crontab."""
+    lower = _lowered_priority()
+
+    def before() -> None:
+        lower()
+        if preexec_fn is not None:
+            preexec_fn()
+    kw.setdefault("stdin", subprocess.DEVNULL)
+    try:
+        return _run([SU_EXEC, user, *argv], start_new_session=True, preexec_fn=before, **kw)
+    finally:
+        _drop_crontab(user)
+        if n := _sweep_uid(uid):
+            print(f"stopped {n} processes the build left running", flush=True)
+        _drop_crontab(user)          # again: a process may have put it back while it lived
+
+
 def _load_projects() -> dict[str, reg.Project]:
     return reg.load(REGISTRY)
 
@@ -677,18 +697,9 @@ def build(pid: str) -> int:
                 env = {"PATH": BUILD_PATH, "HOME": home, "HADEPLOY_OUT": out, "HADEPLOY_SHA": sha}
                 print(f"building {p.id} {sha[:7]} as {user}: {' '.join(m.build)}", flush=True)
                 try:
-                    r = _run([SU_EXEC, user, *m.build], cwd=src, env=env,
-                             stdin=subprocess.DEVNULL, timeout=BUILD_TIMEOUT,
-                             start_new_session=True, preexec_fn=_lowered_priority())
+                    r = run_as_build_user(user, build_uid, list(m.build), cwd=src, env=env, timeout=BUILD_TIMEOUT)
                 except subprocess.TimeoutExpired:
                     raise RelError(f"build timed out after {BUILD_TIMEOUT} s") from None
-                finally:
-                    # Before the output is copied and the scratch removed, whatever the result:
-                    # the build user runs the build and nothing else, so nothing outlives it.
-                    _drop_crontab(user)
-                    if n := _sweep_uid(build_uid):
-                        print(f"stopped {n} processes the build left running", flush=True)
-                    _drop_crontab(user)          # again: a process may have put it back while it lived
                 if r.returncode != 0:
                     raise RelError(f"build exited {r.returncode}")
 

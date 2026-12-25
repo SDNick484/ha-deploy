@@ -20,7 +20,7 @@ COMMIT_FILE = f"{PREFIX}/COMMIT"
 DEPLOY_USER = "deploy"
 
 # Release mode (see hadeploy/rootrel.py).
-BUILD_USER = "deploy-build"               # each project's build command runs as deploy-build-<id>
+BUILD_USER = "deploy-build"               # what a project's build runs, in either mode, runs as deploy-build-<id>
 BUILD_DIR = "/var/lib/ha-deploy-build"    # root-owned 0711: per-job scratch owned by its build user
 FETCH_USER = "deploy-fetch"               # runs root's own git fetches, nothing else
 FETCH_DIR = "/var/lib/ha-deploy-fetch"    # root-owned 0711: <id>.git, owned by deploy-fetch
