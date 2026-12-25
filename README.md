@@ -573,7 +573,7 @@ key paths. To list what is left to migrate:
 ```
 ha-deploy check | list                 # check also lints files= against each checkout
 ha-deploy list --json                  # both modes; release mode adds running, target, waiting, hold, bad
-ha-deploy doctor                       # is the deployer healthy? OK/WARN/FAIL per line, exit 1 on a FAIL
+ha-deploy doctor                       # is the deployer healthy? OK/WARN/FAIL per line, exit 1 on a FAIL (asks GitHub about the token)
 ha-deploy run <id> <action>            # same locks as the listener
 ha-deploy baseline <id> [--sha SHA]
 ha-deploy adopt <id> [--sha SHA]       # release mode, once per app (see above)

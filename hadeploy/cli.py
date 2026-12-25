@@ -9,7 +9,8 @@
                                           waiting reason, hold, the number of bad commits, and last result
                                           (the table shows those too)
   ha-deploy doctor                        read-only health report of the deployer: crond, the poll's cron
-                                          line, heartbeat, event outbox, build lock, logrotate, GITHUB_TOKEN,
+                                          line, heartbeat, event outbox, build lock, logrotate, GITHUB_TOKEN
+                                          (asks GitHub whether it is accepted, and the requests left),
                                           and each release-mode app; OK, WARN, or FAIL per line, exit 1
                                           when any FAIL
   ha-deploy run <id> <action>             run an action locally (same locks as the listener)
@@ -617,13 +618,33 @@ def _doctor_terminal() -> tuple[str, str]:
 
 
 def _doctor_token(projects, env) -> tuple[str, str]:
+    """Whether GitHub accepts the token, and how much of the request limit is left. The question itself
+    does not count against the limit."""
+    from . import github
     release = [p for p in projects.values() if p.mode == "release"]
-    if (env.get("GITHUB_TOKEN") or "").strip():
-        return "OK", "GITHUB_TOKEN is set"
-    if len(release) > 1:
+    token = (env.get("GITHUB_TOKEN") or "").strip() or None
+    if token is None and len(release) < 2:
+        return "OK", "not needed (at most one release-mode project)"
+    http, body = github.http_fetch(f"{github.API}/rate_limit", token)
+    if token and http == 401:
+        return "FAIL", ("GitHub rejects GITHUB_TOKEN (HTTP 401), so no release-mode project deploys; replace it "
+                        "in the env file, or remove it for public repositories")
+    try:
+        core = body["resources"]["core"] if http == 200 else {}
+        limit, remaining = int(core["limit"]), int(core["remaining"])
+        reset = time.strftime("%H:%M UTC", time.gmtime(int(core["reset"])))
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        left, used_up = "", False
+    else:
+        left, used_up = f"{remaining} of {limit} requests left until {reset}", remaining <= 0
+    wait = "; deploys wait until then" if used_up else ""
+    if token is None:
         return "WARN", (f"{len(release)} release-mode projects poll GitHub without GITHUB_TOKEN, so they share "
-                        "the unauthenticated limit of 60 requests an hour; set it in the env file")
-    return "OK", "not needed (at most one release-mode project)"
+                        "the unauthenticated limit of 60 requests an hour; set it in the env file"
+                        + (f" ({left}{wait})" if left else ""))
+    if not left:
+        return "WARN", "GITHUB_TOKEN is set but not checked: GitHub gave no usable answer"
+    return ("WARN" if used_up else "OK"), f"GitHub accepts GITHUB_TOKEN; {left}{wait}"
 
 
 def _doctor_project(p: registry.Project) -> tuple[str, str]:
