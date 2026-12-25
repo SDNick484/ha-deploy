@@ -171,12 +171,14 @@ def state(inst: Installed | None = None, recorded: dict | None = None) -> dict:
     """The JSON of the update entity, from what is installed now (COMMIT) and what the poll last
     recorded (self.json). The recorded answer is used only when it was made about this install:
     after an upgrade, until the next poll run, the entity says "current". Keys: installed_version,
-    latest_version (short SHAs), title, release_url (the compare view, only when behind), in_progress."""
+    latest_version (short SHAs), title, release_url (the compare view when behind, else the installed
+    commit), in_progress. The link is never null while an install is recorded: Home Assistant rejects
+    the whole message then, and goes on offering an update that is already installed."""
     inst = inst if inst is not None else read_commit()
     rec = recorded if recorded is not None else status.read_self()
     installed = inst.sha if inst else None
     latest = installed
-    url = None
+    url = f"https://github.com/{inst.repo}/commit/{inst.sha}" if inst else None
     green = rec["latest_green"]
     if inst and rec["installed"] == installed and green and green != installed:
         latest = green

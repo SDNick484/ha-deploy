@@ -292,8 +292,22 @@ def test_the_state_when_current_or_not_green_says_the_installed_version_twice(wo
     write_commit(world)
     status.write_self(installed=INSTALLED, latest_green=None)
     s = selfupdate.state()
-    assert s["installed_version"] == s["latest_version"] == "aaaaaaa" and s["release_url"] is None
+    assert s["installed_version"] == s["latest_version"] == "aaaaaaa"
+    assert s["release_url"] == f"https://github.com/{REPO}/commit/{INSTALLED}"
     assert s["in_progress"] is False
+
+
+@pytest.mark.parametrize("green", [None, HEAD])
+def test_home_assistant_accepts_every_state_of_a_recorded_install(world, green):
+    """Home Assistant drops the whole message when one value is not valid, and keeps showing the last
+    one it took: with a null release_url, an update that was installed was offered for ever. A key that
+    is left out keeps its old value there, so the link has to be sent each time."""
+    write_commit(world)
+    status.write_self(installed=INSTALLED, latest_green=green)
+    sent = json.loads(notify.self_state_message("homelab/deploy")[1])
+    assert set(sent) == {"installed_version", "latest_version", "title", "release_url", "in_progress"}
+    assert all(isinstance(sent[k], str) and sent[k] for k in sent if k != "in_progress")
+    assert sent["release_url"].startswith("https://github.com/") and sent["in_progress"] is False
 
 
 def test_the_state_with_nothing_installed_is_unknown(world):
@@ -306,7 +320,8 @@ def test_a_recorded_answer_about_an_older_install_is_not_used(world):
     write_commit(world, f"{HEAD}\n{CHECKOUT}\n{REPO}\n")              # upgraded since the poll last looked
     status.write_self(installed=INSTALLED, latest_green=HEAD)
     s = selfupdate.state()
-    assert s["installed_version"] == s["latest_version"] == "bbbbbbb" and s["release_url"] is None
+    assert s["installed_version"] == s["latest_version"] == "bbbbbbb"
+    assert s["release_url"] == f"https://github.com/{REPO}/commit/{HEAD}"
 
 
 def test_the_state_has_only_the_listed_keys(world):

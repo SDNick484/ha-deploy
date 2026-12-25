@@ -507,7 +507,8 @@ How it knows:
 The first run of `install.sh` after upgrading to this version records the commit; until then the
 entity shows unknown. The retained state is `homelab/deploy/self/state` (JSON with
 `installed_version`, `latest_version`, `title`, `release_url`, and `in_progress`, both versions
-being the first seven characters of a SHA), and the same answer is written for other tools to
+being the first seven characters of a SHA; the link is the comparison when an update is available,
+and the installed commit otherwise), and the same answer is written for other tools to
 `/var/lib/ha-deploy-status/self.json`:
 
 ```json
