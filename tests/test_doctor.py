@@ -6,7 +6,7 @@ import types
 
 import pytest
 
-from hadeploy import cli, holds, jobs, notify, registry, status
+from hadeploy import cli, github, holds, jobs, notify, registry, status
 
 REL = ('sample name="Sample" mode=release repo=example/app src=/srv/apps/app dest=/opt/{name} '
        'service=sample user=sample health=http://127.0.0.1:8900/healthz')
@@ -18,6 +18,19 @@ B = "b" * 40
 C = "c" * 40
 AT = "2026-12-05T10:00:00Z"
 T0 = notify._epoch(AT)
+
+
+class GitHub:
+    """Stands in for github.http_fetch and answers the question about the request limit."""
+
+    def __init__(self, status=200, limit=5000, remaining=4990, body=None):
+        self.status, self.calls = status, []
+        self.body = body if body is not None else {
+            "resources": {"core": {"limit": limit, "remaining": remaining, "reset": T0 + 600}}}
+
+    def __call__(self, url, token):
+        self.calls.append((url, token))
+        return self.status, self.body if self.status == 200 else None
 
 
 @pytest.fixture
@@ -33,6 +46,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "TIOCSTI", str(tmp_path / "tiocsti"))
     (tmp_path / "tiocsti").write_text("0\n")
     monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    monkeypatch.setattr(github, "http_fetch", GitHub())
     return tmp_path
 
 
@@ -243,6 +257,60 @@ def test_token_warning_needs_two_release_projects_and_no_token(world):
     assert cli._doctor_token(two, {"GITHUB_TOKEN": "  "})[0] == "WARN"
     level, detail = cli._doctor_token(two, {"GITHUB_TOKEN": "ghp_SECRETVALUE"})
     assert level == "OK" and "SECRET" not in detail and "ghp_" not in detail
+
+
+def two_projects(world):
+    return {"sample": release(world), "other": release(world, REL2)}
+
+
+def ask(world, monkeypatch, env, **answer):
+    gh = GitHub(**answer)
+    monkeypatch.setattr(github, "http_fetch", gh)
+    level, detail = cli._doctor_token(two_projects(world), env)
+    assert "SECRET" not in detail and "ghp_" not in detail
+    return level, detail, gh
+
+
+TOKEN = {"GITHUB_TOKEN": "ghp_SECRETVALUE"}
+
+
+def test_a_token_github_accepts_is_ok(world, monkeypatch):
+    level, detail, gh = ask(world, monkeypatch, TOKEN)
+    assert level == "OK" and "4990 of 5000" in detail
+    assert gh.calls == [("https://api.github.com/rate_limit", "ghp_SECRETVALUE")]     # which costs no request
+
+
+def test_a_token_github_rejects_fails(world, monkeypatch):
+    """With it, no release-mode project deploys."""
+    level, detail, _ = ask(world, monkeypatch, TOKEN, status=401)
+    assert level == "FAIL" and "401" in detail and "remove it" in detail
+
+
+@pytest.mark.parametrize("answer", [
+    {"status": 0}, {"status": 503}, {"body": []}, {"body": {"resources": {"core": {"limit": "x"}}}}])
+def test_a_token_that_could_not_be_checked_warns(world, monkeypatch, answer):
+    level, detail, _ = ask(world, monkeypatch, TOKEN, **answer)
+    assert level == "WARN" and "not checked" in detail
+
+
+@pytest.mark.parametrize("env, limit", [(TOKEN, 5000), ({}, 60)])
+def test_a_used_up_request_limit_warns_and_says_until_when(world, monkeypatch, env, limit):
+    level, detail, _ = ask(world, monkeypatch, env, limit=limit, remaining=0)
+    assert level == "WARN" and f"0 of {limit}" in detail and "10:10 UTC" in detail and "wait" in detail
+
+
+def test_without_a_token_the_requests_left_are_named(world, monkeypatch):
+    level, detail, gh = ask(world, monkeypatch, {}, limit=60, remaining=12)
+    assert level == "WARN" and "unauthenticated" in detail and "12 of 60" in detail
+    assert gh.calls[0][1] is None
+    level, detail, _ = ask(world, monkeypatch, {}, status=0)
+    assert level == "WARN" and "unauthenticated" in detail
+
+
+def test_github_is_not_asked_when_no_token_is_needed(world, monkeypatch):
+    gh = GitHub()
+    monkeypatch.setattr(github, "http_fetch", gh)
+    assert cli._doctor_token({"sample": release(world)}, {})[0] == "OK" and gh.calls == []
 
 
 def test_recipe_projects_do_not_count_for_the_token(world):
