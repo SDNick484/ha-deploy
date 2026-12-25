@@ -281,7 +281,8 @@ Otherwise the run picks the **candidate**, the one commit it judges and may depl
 | CI is `failed` | `waiting` is `ci_failed`, quietly |
 | CI is `pending` | `waiting` is `ci_pending` and a `stuck` event is sent once it has been pending for 2 hours |
 | CI is `missing` (no check runs, or a name in `checks=` never ran) | `waiting` is `ci_missing` at once, and a `stuck` event after 2 hours |
-| GitHub did not answer usefully (403, 429, 5xx, timeout, bad body) | treated as "wait", never as green or failed; a `stuck` event after 1 hour of it |
+| GitHub did not answer usefully (403, 429, 5xx, timeout, bad body) | treated as "wait", never as green or failed; `waiting` is `github_unreachable` from the second run in a row, and a `stuck` event after 1 hour of it |
+| GitHub rejects `GITHUB_TOKEN` (401) | `waiting` is `token_rejected` and a `stuck` event; nothing deploys until the token is replaced or removed |
 | the merged pull request carries the `hold-deploy` label | a hold is set (by `label`, naming the PR) and nothing deploys |
 | `deploy/app.toml` at the candidate is outside the registry pins | `waiting` is `needs_registry_edit` and a `stuck` event; nothing is built |
 | otherwise | `release.deploy` of the candidate, then an event for what came back |

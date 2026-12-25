@@ -51,7 +51,7 @@ from .registry import Project
 SCHEMA = 1
 KEEP_BAD = 20
 RESULTS = ("deployed", "rolled_back", "rollback_failed", "failed_before_switch", "current", "adopted")
-WAIT_REASONS = ("ci_pending", "ci_missing", "ci_failed", "needs_registry_edit")
+WAIT_REASONS = ("ci_pending", "ci_missing", "ci_failed", "needs_registry_edit", "github_unreachable", "token_rejected")
 HOLD_BY = ("ha", "cli", "label")
 SYSTEM_PARTS = ("user", "packages", "init_script", "cron", "dirs")
 SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")

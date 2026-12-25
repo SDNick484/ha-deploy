@@ -336,6 +336,63 @@ def test_github_unreachable_for_over_an_hour_emits_stuck_once_per_day(world):
     assert "down_since" not in world.pstate()
 
 
+@pytest.mark.parametrize("where", ["check-runs", "/pulls"])
+def test_the_second_run_without_an_answer_says_what_it_waits_for(world, where):
+    world.heads["sample"] = NEW
+    world.ci(NEW, "green")
+    real, code = world.gh, [403]
+
+    def fetch(url, token):
+        return (code[0], None) if where in url and code[0] != 200 else real(url, token)
+
+    assert world.run(fetch=fetch) == [] and world.status()["waiting"] is None      # one miss says nothing
+    world.advance(300)
+    assert world.run(fetch=fetch) == []
+    want = {"reason": "github_unreachable", "since": "2026-12-03T10:00:00Z"}
+    assert world.status()["waiting"] == want
+    world.advance(300)
+    assert world.run(fetch=fetch) == [] and world.status()["waiting"] == want
+    code[0] = 200
+    assert [e.kind for e in world.run(fetch=fetch)] == ["deployed"] and world.status()["waiting"] is None
+
+
+def test_a_label_question_that_stays_unanswered_raises_the_alarm_too(world):
+    world.heads["sample"] = NEW
+    world.ci(NEW, "green")                                       # GitHub answers this one every time
+    real = world.gh
+
+    def fetch(url, token):
+        return (500, None) if "/pulls" in url else real(url, token)
+
+    assert world.run(fetch=fetch) == []
+    world.advance(HOUR + 1)
+    assert kinds(world.run(fetch=fetch)) == [("stuck", "sample", "github_unreachable")] and world.deploys == []
+    assert [e.kind for e in world.run()] == ["deployed"] and "down_since" not in world.pstate()
+
+
+def test_a_dry_run_records_no_wait(world):
+    world.heads["sample"] = NEW
+    world.gh.status = 403
+    world.run()
+    world.advance(300)
+    before = world.status()
+    world.run(dry_run=True)
+    assert world.status() == before
+
+
+def test_a_refusal_by_github_names_the_request_limit(world, caplog):
+    caplog.set_level("INFO")
+    world.heads["sample"] = NEW
+    for code in (403, 429):
+        world.gh.status = code
+        world.run()
+        assert f"HTTP {code}" in caplog.text and "request limit" in caplog.text
+        caplog.clear()
+    world.gh.status = 503
+    world.run()
+    assert "HTTP 503" in caplog.text and "request limit" not in caplog.text
+
+
 def test_a_remote_that_does_not_answer_counts_the_same_way(world):
     world.head_errors = {"sample"}
     assert world.run() == []
@@ -677,6 +734,7 @@ def test_rejected_token_emits_stuck_naming_the_token_not_its_value(world, caplog
     assert kinds(events) == [("stuck", None, "token_rejected")]
     assert "GITHUB_TOKEN" in events[0].fields["detail"] and "401" in events[0].fields["detail"]
     assert world.deploys == []
+    assert world.status()["waiting"]["reason"] == "token_rejected"
     assert world.run() == []                                     # once per day
     blob = repr(events) + caplog.text + open(world.p and os.path.join(status.STATUS_DIR, "sample.json")).read()
     for root, _d, names in os.walk(world.tmp):                   # and nowhere on disk
