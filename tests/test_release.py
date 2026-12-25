@@ -97,7 +97,7 @@ def world(tmp_path, monkeypatch):
             os.replace(tmp, w.link)
             return [f"activated sample {sha[:7]}"]
         if verb == "restore":
-            assert req["snapshot"] == w.snapshot_name
+            assert req["snapshot"].endswith(f"-{sha[:7]}")
             return ["restored"]
         if verb == "migrate":
             return ["no migrate"]
@@ -409,12 +409,32 @@ def test_manual_rollback_goes_to_previous_with_its_snapshot(world):
     world.requests.clear()
     job = world.new_job("rollback")
     assert release.manual_rollback(job) is Outcome.ROLLED_BACK
-    assert world.verbs == ["build", "activate", "apply-system", "restore", "restart:sample"]
+    assert world.verbs == ["build", "snapshot", "activate", "apply-system", "restore", "restart:sample"]
+    assert world.requests[1] == {"id": "sample", "sha": NEW, "snapshot": snap}    # so pruning keeps it
     assert world.requests[-1] == {"id": "sample", "sha": OLD, "snapshot": snap}
     s = status.read(world.p)
     assert (s["running"], s["previous"], s["result"], s["failed_sha"], s["failed_step"]) == (
         OLD, None, "rolled_back", NEW, "manual")
     assert NEW in s["bad"]
+
+
+def test_manual_rollback_says_where_the_data_it_replaces_is_kept(world):
+    release.deploy(world.job, NEW)
+    job = world.new_job("rollback")
+    release.manual_rollback(job)
+    kept = world.snapshot_name
+    assert kept.endswith(f"-{NEW[:7]}") and kept in job.store.load()["snapshots"]
+    assert f"/var/backups/ha-deploy/sample/{kept}" in "\n".join(job.state()["log"])
+
+
+def test_manual_rollback_goes_on_when_the_current_data_cannot_be_saved(world):
+    """A damaged database fails its snapshot, and is a reason to roll back."""
+    release.deploy(world.job, NEW)
+    world.fail("snapshot")
+    job = world.new_job("rollback")
+    assert release.manual_rollback(job) is Outcome.ROLLED_BACK
+    assert status.read(world.p)["running"] == OLD
+    assert "could not be saved" in "\n".join(job.state()["log"])
 
 
 def test_manual_rollback_without_a_previous_release_refuses(world):

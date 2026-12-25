@@ -3,6 +3,7 @@ the client factory; nothing here opens a socket. The real broker is exercised in
 import json
 import logging
 import os
+import re
 import types
 
 import pytest
@@ -791,6 +792,155 @@ def test_tls_check_reports_the_plain_text_port_and_a_bad_ca(ca_pem):
     assert errors == [] and "MQTT_TLS=1 with MQTT_PORT=1883" in warnings[0]
     errors, _ = mqttclient.check({**ENV, "MQTT_TLS": "1", "MQTT_PORT": "8883", "MQTT_CA": "/nonexistent/ca.pem"})
     assert errors and "/nonexistent/ca.pem" in errors[0]
-    assert mqttclient.check(ENV) == ([], [])
-    errors, warnings = mqttclient.check({**ENV, "MQTT_CA": ca_pem})
+    local = {**ENV, "MQTT_HOST": "127.0.0.1"}
+    assert mqttclient.check(local) == ([], [])
+    errors, warnings = mqttclient.check({**local, "MQTT_CA": ca_pem})
     assert errors == [] and "ignored" in warnings[0]
+
+
+SHIPPED_LINE = "1          # set with port 8883 if you move to TLS; the broker's certificate is always verified"
+
+
+@pytest.mark.parametrize("value", ["true", "yes", "on", "2", "1 # comment", SHIPPED_LINE])
+def test_a_tls_setting_that_is_not_0_or_1_is_refused_instead_of_connecting_in_plain_text(tls_calls, value):
+    env = {**ENV, "MQTT_TLS": value}
+    with pytest.raises(mqttclient.MqttConfigError, match="MQTT_TLS must be 0 or 1"):
+        mqttclient.build_client(env, "sample-client")
+    errors, _ = mqttclient.check(env)
+    assert len(errors) == 1 and "MQTT_TLS must be 0 or 1" in errors[0]
+
+
+def test_an_empty_tls_setting_is_the_default(tls_calls):
+    mqttclient.build_client({**ENV, "MQTT_TLS": ""}, "sample-client")
+    assert tls_calls == [] and mqttclient.check({**ENV, "MQTT_TLS": ""})[0] == []
+
+
+def test_every_setting_in_the_shipped_env_file_works_when_its_line_is_uncommented(tmp_path):
+    """load_env keeps everything after the `=`, so a comment on the same line becomes the value."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "conf", "ha-deploy.env.example"), encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    path = tmp_path / "env"
+    path.write_text("\n".join(re.sub(r"^# ([A-Z_]+=)", r"\1", ln) for ln in lines) + "\n")
+    env = listener.load_env(str(path))
+    assert env["MQTT_TLS"] == "1" and {"MQTT_CA", "MQTT_CLIENT_ID", "GITHUB_TOKEN"} <= set(env)
+    assert [k for k, v in env.items() if "#" in v] == []
+
+
+@pytest.mark.parametrize("host, warned", [("192.0.2.10", True), ("broker.example.com", True), ("::2", True),
+                                          ("localhost", False), ("127.0.0.1", False), ("::1", False), ("", False)])
+def test_check_warns_when_the_broker_password_crosses_the_network_in_plain_text(host, warned):
+    errors, warnings = mqttclient.check({**ENV, "MQTT_HOST": host})
+    assert errors == [] and [("plain text" in w and host in w) for w in warnings] == [True] * warned
+    assert mqttclient.check({**ENV, "MQTT_HOST": host, "MQTT_TLS": "1", "MQTT_PORT": "8883"}) == ([], [])
+# ---------------------------------------------------------------- what a rejected message writes
+
+def rejected(caplog):
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("REJECTED")]
+
+
+@pytest.mark.parametrize("topic", ["homelab/deploy/{}/set", "homelab/deploy/{}/hold/set"])
+def test_a_rejected_message_writes_a_short_line_whatever_the_topic(world, lst, caplog, topic):
+    lst.on_message(lst.client, None, Msg(topic.format("x" * 60000), b"\x00" * 60000))
+    [line] = rejected(caplog)
+    assert len(line) < 1000 and "unknown project" in line
+
+
+def test_a_rejected_topic_cannot_start_a_line_of_its_own(world, lst, caplog):
+    lst.on_message(lst.client, None, Msg("homelab/deploy/x\nACCEPTED sample deploy/set", b""))
+    [line] = rejected(caplog)
+    assert "\n" not in line
+
+
+def test_a_flood_of_rejections_is_counted_not_logged(world, lst, caplog, monkeypatch):
+    t = [1000.0]
+    monkeypatch.setattr(listener, "time", types.SimpleNamespace(time=lambda: 0.0, monotonic=lambda: t[0]))
+
+    def flood(n):
+        caplog.clear()
+        for _ in range(n):
+            lst.on_message(lst.client, None, Msg("homelab/deploy/ghost/set", b""))
+        return rejected(caplog)
+
+    lines = flood(500)
+    assert len(lines) == listener.REJECT_LINES
+    assert "more than" in caplog.records[-1].getMessage() and len(caplog.records) == listener.REJECT_LINES + 1
+    assert flood(500) == [] and caplog.records == []                  # the same minute
+    t[0] += listener.REJECT_WINDOW
+    assert len(flood(1)) == 1
+    assert f"{1000 - listener.REJECT_LINES} rejected messages" in caplog.records[0].getMessage()
+    t[0] += listener.REJECT_WINDOW
+    assert len(flood(1)) == 1 and len(caplog.records) == 1            # the count starts again
+
+
+def test_a_flood_of_commands_for_a_busy_project_is_not_logged_either(world, lst, caplog):
+    lst.running["sample"] = "deploy"
+    now = listener.time.time()
+    for n in range(listener.REJECT_LINES + 50):
+        body = json.dumps({"action": "restart", "request_id": f"r{n}", "ts": now}).encode()
+        lst.on_message(lst.client, None, Msg("homelab/deploy/sample/set", body))
+    assert len(rejected(caplog)) == listener.REJECT_LINES
+    state = json.loads([p for t, p, *_ in lst.client.sent if t == "homelab/deploy/sample/state"][-1])
+    assert state["rejected"]["request_id"] == f"r{listener.REJECT_LINES + 49}"   # still published
+# ---------------------------------------------------------------- how often a command may run
+
+@pytest.fixture
+def cmds(world, lst, monkeypatch):
+    """Commands through on_message; the job runs at once and only records itself."""
+    c = types.SimpleNamespace(ran=[], t=[5000.0], n=0)
+    monkeypatch.setattr(listener, "time", types.SimpleNamespace(time=lambda: 0.0, monotonic=lambda: c.t[0]))
+    monkeypatch.setattr(listener.jobs, "Job", lambda p, action, rid, publish: types.SimpleNamespace(
+        execute=lambda: c.ran.append(action)))
+    monkeypatch.setattr(lst, "pool", types.SimpleNamespace(submit=lambda fn, *a: fn(*a)))
+
+    def send(action):
+        """True when the command ran; else the reason it was refused."""
+        c.n += 1
+        before = len(c.ran)
+        body = json.dumps({"action": action, "request_id": f"r{c.n}", "ts": 0.0}).encode()
+        lst.on_message(lst.client, None, Msg("homelab/deploy/sample/set", body))
+        if len(c.ran) > before:
+            return True
+        state = json.loads([p for t, p, *_ in lst.client.sent if t == "homelab/deploy/sample/state"][-1])
+        assert state["rejected"]["request_id"] == f"r{c.n}"
+        return state["rejected"]["reason"]
+
+    c.send = send
+    return c
+
+
+@pytest.mark.parametrize("action", ["restart", "deploy", "rollback", "build", "pull"])
+def test_the_same_action_is_refused_right_after_it_ran(cmds, action):
+    assert cmds.send(action) is True
+    cmds.t[0] += 20
+    assert "try again in 40 s" in str(cmds.send(action))
+    cmds.t[0] += 40
+    assert cmds.send(action) is True
+
+
+def test_another_action_is_not_held_up(cmds):
+    assert [cmds.send(a) for a in ("deploy", "rollback", "restart")] == [True] * 3     # a bad deploy, undone
+
+
+def test_status_may_be_asked_again_at_once(cmds):
+    assert [cmds.send("status") for _ in range(50)] == [True] * 50
+
+
+def test_a_project_takes_only_so_many_commands_an_hour(cmds):
+    sent = []
+    for n in range(100):
+        sent.append(cmds.send(("restart", "deploy")[n % 2]))
+        cmds.t[0] += 30
+    assert sent.count(True) == listener.HOURLY_COMMANDS
+    assert "in the last hour" in sent[listener.HOURLY_COMMANDS]
+    cmds.t[0] += 3600
+    assert cmds.send("restart") is True
+
+
+def test_a_refused_command_does_not_push_the_next_one_back(cmds):
+    assert cmds.send("restart") is True
+    for _ in range(6):
+        cmds.t[0] += 9
+        assert cmds.send("restart") is not True
+    cmds.t[0] += 6
+    assert cmds.send("restart") is True

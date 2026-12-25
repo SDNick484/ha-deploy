@@ -14,6 +14,17 @@ from .validate import Command, HoldCommand, Rejection, is_hold_topic, validate, 
 
 log = logging.getLogger("ha-deploy")
 
+# Any client of the broker can send a message that is refused, as often as it likes, and names the
+# topic itself, so what one refusal writes to the log is bounded, and so is how many are written.
+LOG_CHARS = 200                 # of a topic, a reason, or a payload
+REJECT_LINES = 30               # lines per REJECT_WINDOW seconds; the rest are counted
+REJECT_WINDOW = 60.0
+
+# A broker login is enough to send a command, so a project cannot be kept restarting by repeating
+# one. `status` changes nothing and is not counted; `ha-deploy run` on the host has no limit.
+COOLDOWN = 60.0                 # seconds from the end of an action until the same one is accepted again
+HOURLY_COMMANDS = 20            # per project, whatever the action
+
 
 def load_env(path: str = ENV_FILE) -> dict[str, str]:
     env: dict[str, str] = {}
@@ -38,7 +49,10 @@ class Listener:
         self.projects = registry.load(REGISTRY)
         self.pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="job")
         self.running: dict[str, str] = {}
+        self.ended: dict[tuple[str, str], float] = {}     # (project, action): when it last ended
+        self.accepted: dict[str, list[float]] = {}        # project: when each command of the last hour came
         self.lock = threading.Lock()
+        self.reject_from, self.reject_seen = float("-inf"), 0
         self.client = mqttclient.build_client(env, env.get("MQTT_CLIENT_ID", "ha-deploy"))
         self.client.will_set(self.avail_t, "offline", qos=1, retain=True)
         self.client.reconnect_delay_set(1, 60)
@@ -66,7 +80,7 @@ class Listener:
         try:
             self._on_message(msg)
         except Exception:  # noqa: BLE001  # one bad message must not end the network loop
-            log.exception("could not handle a message on %s", getattr(msg, "topic", "?"))
+            log.exception("could not handle a message on %.*r", LOG_CHARS, getattr(msg, "topic", "?"))
 
     def _on_message(self, msg):
         if msg.topic == f"{self.disc_prefix}/status":
@@ -125,14 +139,42 @@ class Listener:
         except Exception:  # noqa: BLE001
             log.exception("could not publish the self update state")
 
+    def log_rejected(self, fmt: str, *args) -> None:
+        """One REJECTED line, unless this window already has REJECT_LINES of them. Called from the
+        network thread only."""
+        now = time.monotonic()
+        if now - self.reject_from >= REJECT_WINDOW:
+            if (dropped := self.reject_seen - REJECT_LINES) > 0:
+                log.warning("%d rejected messages were not logged one by one", dropped)
+            self.reject_from, self.reject_seen = now, 0
+        self.reject_seen += 1
+        if self.reject_seen <= REJECT_LINES:
+            log.warning("REJECTED " + fmt, *args)
+        elif self.reject_seen == REJECT_LINES + 1:
+            log.warning("more than %d rejected messages within %.0f s; counting the rest", REJECT_LINES, REJECT_WINDOW)
+
     def reject(self, r: Rejection, msg) -> None:
-        log.warning("REJECTED topic=%s retain=%s reason=%s payload=%r",
-                    msg.topic, int(msg.retain), r.reason, msg.payload[:200])
+        self.log_rejected("topic=%.*r retain=%s reason=%.*s payload=%.*r", LOG_CHARS, msg.topic, int(msg.retain),
+                          LOG_CHARS, r.reason, LOG_CHARS, msg.payload[:LOG_CHARS])
         if r.project and r.project not in self.running:
             p = self.projects[r.project]
             st = jobs.snapshot(p)
             st["rejected"] = {"reason": r.reason, "request_id": r.request_id, "at": jobs.utcnow()}
             self.publish_state(p, st)
+
+    def too_soon(self, cmd: Command) -> str | None:
+        """Why this command has to wait, or None after counting it as accepted."""
+        if cmd.action == "status":
+            return None
+        now = time.monotonic()
+        ended = self.ended.get((cmd.project, cmd.action))
+        if ended is not None and (left := COOLDOWN - (now - ended)) > 0:
+            return f"{cmd.action} has only just run; try again in {left:.0f} s"
+        recent = [t for t in self.accepted.get(cmd.project, []) if now - t < 3600]
+        if len(recent) >= HOURLY_COMMANDS:
+            return f"{len(recent)} commands in the last hour; use `ha-deploy run` on the host"
+        self.accepted[cmd.project] = [*recent, now]
+        return None
 
     def dispatch(self, cmd: Command) -> None:
         p = self.projects[cmd.project]
@@ -140,8 +182,12 @@ class Listener:
             if cmd.project in self.running:
                 busy = Rejection(f"busy: {self.running[cmd.project]} already running",
                                  cmd.project, cmd.request_id)
-                log.warning("REJECTED %s %s (%s): %s", cmd.project, cmd.action, cmd.request_id, busy.reason)
+                self.log_rejected("%s %s (%s): %s", cmd.project, cmd.action, cmd.request_id, busy.reason)
                 self._publish_busy(p, busy)
+                return
+            if wait := self.too_soon(cmd):
+                self.log_rejected("%s %s (%s): %s", cmd.project, cmd.action, cmd.request_id, wait)
+                self._publish_busy(p, Rejection(wait, cmd.project, cmd.request_id))
                 return
             self.running[cmd.project] = cmd.action
         log.info("ACCEPTED %s %s (%s)", cmd.project, cmd.action, cmd.request_id)
@@ -167,6 +213,7 @@ class Listener:
         finally:
             with self.lock:
                 self.running.pop(cmd.project, None)
+                self.ended[cmd.project, cmd.action] = time.monotonic()
 
     # ---------------------------------------------------------------- publish
     def publish_state(self, p, state: dict, remember: bool = True) -> None:

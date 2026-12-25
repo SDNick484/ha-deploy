@@ -81,7 +81,9 @@ users, then install it as described there.
 
 Command payload: `{"action": "deploy", "request_id": "ha-…", "ts": 1794…}`. Dropped and
 logged: retained messages, `ts` older than 30 s (or >5 s in the future), unknown project or
-action, malformed JSON.
+action, malformed JSON, the action that ended on this project less than 60 s ago, and a project's
+21st command within an hour. The last two do not count `status`, and do not apply to `ha-deploy run`
+on the host.
 
 ## Entities (per project `<oid>` = id with `-` → `_`)
 
@@ -112,7 +114,7 @@ ha-deploy itself is behind a green `main` (see [Knowing when ha-deploy is behind
 | `/var/lib/ha-deploy/poll.json` | deploy | when each `stuck` and `stale_hold` event was last sent |
 | `/var/lib/ha-deploy/outbox.json` | deploy | events the broker did not acknowledge, resent by the next poll run |
 | `/etc/crontabs/deploy` | root 0600 | the poll's cron line; created once by `install.sh`, never overwritten |
-| `/etc/logrotate.d/ha-deploy` | root | weekly rotation of `listener.log` and `poll.log`; written by `install.sh`, checked with `logrotate -d` |
+| `/etc/logrotate.d/ha-deploy` | root | rotation of `listener.log` and `poll.log`, weekly or once one passes 10 MB at the daily run; written by `install.sh`, checked with `logrotate -d` |
 | `/var/lib/ha-deploy/<id>/adopt/` | deploy | release mode: the init scripts `adopt` replaced, kept for a hand recovery |
 | `/var/lib/ha-deploy/artifacts/<id>/` | deploy | recipe mode: the built artifact; release mode: `request.json` for the root verbs |
 | `/var/lib/ha-deploy-root/` | root 0700 | staging for what the root helper copies out of `artifacts/` |
@@ -148,7 +150,7 @@ Release mode adds six verbs. `deploy` names the commit in `artifacts/<id>/reques
 |---|---|
 | `build` | Refuses to start with less than 1 GiB free on the filesystem of the releases or of the build scratch directory. Fetches the registry's `repo=` and `branch=` from GitHub as `deploy-fetch`, refuses a SHA that is not on that branch, unpacks it read-only, checks `deploy/app.toml` against the registry's pins before running anything, then runs the manifest's `build` as the project's own build user, `deploy-build-<id>` (created when missing; an id over 19 characters is hashed in the name), with only `PATH`, `HOME`, `HADEPLOY_OUT`, and `HADEPLOY_SHA` set, for at most 15 minutes at lowered CPU priority and idle I/O priority, then kills every process still running as that user and removes a crontab it left. The output is copied, never moved, into a new root-owned `releases/<sha>`: links that leave the tree, anything that is not a file, directory, or link, files the build user did not write, and more than 2 GiB are refused, and setuid bits are dropped. Prints `exists` when that release is already built. |
 | `apply-system` | From the requested release's manifest: creates the service user and group when missing, adds missing apk packages (never removes one), installs init scripts as `/etc/init.d/<service>`, writes `/etc/periodic/<period>/<id>-<name>` cron files that run the script from `current` as the service user, removes cron files it wrote for this project that left the manifest (never a file someone else installed, whatever its name), and creates missing data and log directories (never re-owning one). Prints `{"changed": [...]}`. Never runs `rc-update`. |
-| `snapshot` | Refuses to start unless the backup filesystem has the newest snapshot's size plus 128 MiB free (256 MiB when there is none). Copies each data directory of the running release to `/var/backups/ha-deploy/<id>/<name>/<n>/`, keeping 5. SQLite files go through the online backup API, run as the service user, so a link planted under a database name reaches nothing the app cannot already read. Other files keep owner and mode; links, sockets, FIFOs, and devices are never followed or copied. Prints the name, `<YYYYmmdd>-<HHMMSS>-<sha7>`. |
+| `snapshot` | Refuses to start unless the backup filesystem has the newest snapshot's size plus 128 MiB free (256 MiB when there is none). Copies each data directory of the running release to `/var/backups/ha-deploy/<id>/<name>/<n>/`, keeping 5 and the one the request names, if any. SQLite files go through the online backup API, run as the service user, so a link planted under a database name reaches nothing the app cannot already read. Other files keep owner and mode; links, sockets, FIFOs, and devices are never followed or copied. Prints the name, `<YYYYmmdd>-<HHMMSS>-<sha7>`. |
 | `restore` | Stops the project's services, then makes each data directory match the requested snapshot (except `snapshot_exclude`) through directory descriptors, writing each file under a fresh name and renaming it into place, so it never writes through a link. Leaves the services stopped. |
 | `activate` | Points `/opt/<name>/current` at the requested release with a rename, and removes release directories other than the new and the previous one. |
 | `migrate` | Runs the manifest's `migrate` as the service user in the requested release, or prints `no migrate`. |
@@ -180,8 +182,10 @@ deployed automatically again. A rollback that does not end healthy is `rollback_
 is left for a person, and the state file says so.
 
 `ha-deploy run <id> rollback` (or the rollback button) goes back to the previous release with the
-newest snapshot taken while that release was running, so writes made since the last deploy are
-lost; the release it leaves is marked bad. `build` builds the head of `origin/<branch>` without
+newest snapshot taken while that release was running, so the app no longer has the writes made since
+the last deploy; the release it leaves is marked bad. The data as it was is snapshotted first, and the
+log names that snapshot. If that fails, as it does for a damaged database, the log says so and the
+rollback goes on. `build` builds the head of `origin/<branch>` without
 switching to it.
 
 Every result lands in `/var/lib/ha-deploy-status/<id>.json` (the schema is in
@@ -228,7 +232,7 @@ or `/etc`.
 
 Once a release-mode app is adopted, `ha-deploy poll` deploys every green merge to its branch.
 `install.sh` creates `/etc/crontabs/deploy` (only when it is absent) with one line that runs it
-every 5 minutes as `deploy` and appends to `/var/log/ha-deploy/poll.log` (rotated weekly). It
+every 5 minutes as `deploy` and appends to `/var/log/ha-deploy/poll.log` (rotated weekly, or at 10 MB). It
 needs busybox `crond` running: `rc-update add crond default && rc-service crond start`. The
 weekly log rotation (`logrotate`, installed by `install.sh`) also depends on `crond`, as does the
 daily cleanup of per-job logs. `install.sh` prints a note when `crond` is not running.
@@ -398,14 +402,16 @@ all three.
 
 | key | default | what it is |
 |---|---|---|
-| `MQTT_TLS` | `0` | `1` connects with TLS (use the broker's TLS port, usually `8883`) and always verifies the broker's certificate against the system trust store |
+| `MQTT_TLS` | `0` | exactly `0` or `1`; `1` connects with TLS (use the broker's TLS port, usually `8883`) and always verifies the broker's certificate against the system trust store |
 | `MQTT_CA` | unset | the absolute path of a PEM file of CA certificates to trust, for a broker whose certificate comes from a private or self-signed authority; read only when `MQTT_TLS=1` |
 
-There is no setting that turns certificate verification off. An `MQTT_CA` that is not an absolute
-path, does not exist, or cannot be read by the `deploy` user is an error: the listener does not
+There is no setting that turns certificate verification off. An `MQTT_TLS` that is not `0` or `1`
+(`true`, or a comment on the same line), and an `MQTT_CA` that is not an absolute path, does not
+exist, or cannot be read by the `deploy` user, is an error: the listener does not
 start, `ha-deploy pub` refuses to connect, the poll's publisher logs it as a failed publish, and
 `ha-deploy check` names it and exits 1. `ha-deploy check` also warns about `MQTT_TLS=1` with port `1883`,
-the plain-text port.
+the plain-text port, and about a broker on another machine without TLS: the broker password and every
+command then cross the network in plain text.
 
 ## Install / upgrade
 

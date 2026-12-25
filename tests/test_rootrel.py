@@ -829,6 +829,20 @@ def test_snapshot_keeps_five(live):
     assert left == names[-rootctl.KEEP_BACKUPS:] and len(left) == 5
 
 
+def test_a_snapshot_the_request_names_is_not_pruned(live):
+    """A manual rollback saves the current data first; that must not cost the one it goes back to."""
+    for _ in range(5):
+        rootrel.snapshot("sample")
+    first, *rest = _snapshot_names(live)
+    live.request(snapshot=first)
+    rootrel.snapshot("sample")
+    names = _snapshot_names(live)
+    assert names[0] == first and names[1:5] == rest and len(names) == 6
+    live.request()
+    rootrel.snapshot("sample")
+    assert len(_snapshot_names(live)) == 5 and first not in _snapshot_names(live)
+
+
 def test_snapshot_without_current_uses_the_requested_release(built, capsys):
     built.data.mkdir()
     (built.data / "x").write_text("x")

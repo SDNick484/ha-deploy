@@ -7,6 +7,7 @@ setting that turns it off. `MQTT_TLS=1` verifies the broker against the system t
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 
 DEFAULT_PORT = 1883
@@ -17,7 +18,19 @@ class MqttConfigError(ValueError):
 
 
 def tls_enabled(env: dict) -> bool:
-    return env.get("MQTT_TLS", "0") == "1"
+    """Raises MqttConfigError for a value that is neither 0 nor 1: whoever wrote `true`, or left a
+    comment on the line, asked for TLS, and must not get a plain-text connection instead."""
+    value = env.get("MQTT_TLS", "")
+    if value not in ("", "0", "1"):
+        raise MqttConfigError(f"MQTT_TLS must be 0 or 1 with nothing after it on the line, not {value[:60]!r}")
+    return value == "1"
+
+
+def _on_this_host(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host.lower() == "localhost"
 
 
 def ca_file(env: dict) -> str | None:
@@ -37,9 +50,9 @@ def ca_file(env: dict) -> str | None:
 
 
 def build_client(env: dict, client_id: str, *, clean_session: bool = True):
-    """A configured paho client that is not connected yet. Raises MqttConfigError when MQTT_CA is
-    set (with MQTT_TLS=1) to a path that is not an absolute, readable file; it never falls back
-    to an unverified connection."""
+    """A configured paho client that is not connected yet. Raises MqttConfigError when MQTT_TLS is
+    not 0 or 1, and when MQTT_CA is set (with MQTT_TLS=1) to a path that is not an absolute,
+    readable file; it never falls back to a plain or an unverified connection."""
     import paho.mqtt.client as mqtt
     ca = ca_file(env) if tls_enabled(env) else None
     c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id,
@@ -56,7 +69,11 @@ def build_client(env: dict, client_id: str, *, clean_session: bool = True):
 def check(env: dict) -> tuple[list[str], list[str]]:
     """What `ha-deploy check` reports about the broker's TLS settings: (errors, warnings)."""
     errors, warnings = [], []
-    if tls_enabled(env):
+    try:
+        tls = tls_enabled(env)
+    except MqttConfigError as e:
+        return [str(e)], []
+    if tls:
         try:
             ca_file(env)
         except MqttConfigError as e:
@@ -64,6 +81,11 @@ def check(env: dict) -> tuple[list[str], list[str]]:
         if env.get("MQTT_PORT", str(DEFAULT_PORT)).strip() == str(DEFAULT_PORT):
             warnings.append(f"MQTT_TLS=1 with MQTT_PORT={DEFAULT_PORT}: that is the plain-text port "
                             "(TLS brokers usually listen on 8883)")
-    elif env.get("MQTT_CA"):
+        return errors, warnings
+    if env.get("MQTT_CA"):
         warnings.append("MQTT_CA is set but MQTT_TLS is not 1, so it is ignored")
+    host = env.get("MQTT_HOST", "")
+    if host and not _on_this_host(host):
+        warnings.append(f"MQTT_TLS is not 1: the broker password and every command cross the network to {host} "
+                        "in plain text")
     return errors, warnings
