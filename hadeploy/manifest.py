@@ -27,7 +27,7 @@ import re
 import tomllib
 from dataclasses import dataclass
 
-from .registry import RESERVED_USERS, SVC_RE, USER_RE, Project
+from .registry import RESERVED_USERS, SVC_RE, USER_RE, Project, reserved_user
 
 MANIFEST_PATH = "deploy/app.toml"
 MAX_BYTES = 64 * 1024
@@ -145,9 +145,9 @@ def parse(text: str) -> Manifest:
         raise ManifestError(f"schema must be {SCHEMA}")
 
     user = data["service_user"]
-    if not isinstance(user, str) or not USER_RE.match(user) or user in RESERVED_USERS:
+    if not isinstance(user, str) or not USER_RE.match(user) or reserved_user(user):
         raise ManifestError(f"service_user {user!r} must match {USER_RE.pattern} and not be "
-                            f"{', '.join(RESERVED_USERS)}")
+                            f"{', '.join(RESERVED_USERS)}, or deploy-build-*")
 
     services = _str_list(data["services"], "services")
     if not services:

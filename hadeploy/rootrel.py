@@ -1,6 +1,6 @@
 """Root verbs for release mode, reached only through doas (bin/ha-deploy-root <verb> <id>).
 
-    build         build the requested commit as deploy-build; place it at /opt/<name>/releases/<sha>
+    build         build the requested commit as the project's build user; place it at /opt/<name>/releases/<sha>
     apply-system  apply the system side of that release's manifest: user, packages, init
                   scripts, cron files, directories; prints {"changed": [...]}
     snapshot      copy the data directories of the running release to BACKUP_DIR/<id>/<name>/<n>
@@ -13,21 +13,22 @@ Every verb takes one registered project id and nothing else. What it needs beyon
 from root-owned files (the registry, a release directory this helper wrote) or is hostile input
 and validated as such:
 
-- artifacts/<id>/request.json and source.tar are written by `deploy`. They are opened without
-  following links, through a directory descriptor that was itself opened without following
-  links, size-capped, and copied into root-only staging before use.
+- artifacts/<id>/request.json is written by `deploy`. It is opened without following links,
+  through a directory descriptor that was itself opened without following links, size-capped,
+  and copied into root-only staging before use. It names a commit and a snapshot, no more: the
+  source of a release comes from GitHub (hadeploy/mirror.py), never from `deploy`.
 - Data directories are owned by the app's service user. They are walked through directory
   descriptors without following any link; sockets, FIFOs, devices, and links are not copied;
   restore writes each file under a fresh name and renames it into place, so a link the app
   planted is replaced, never written through. SQLite files are read by the online backup API
   running as the service user, so a link swapped in under a database name gives the backup no
   more access than the app already has.
-- The build output is written by `deploy-build`. It is never moved into place: it is copied,
+- The build output is written by the project's own build user. It is never moved into place: it is copied,
   entry by entry, into a fresh root-owned tree, refusing anything the build user did not write,
   anything that is not a directory, regular file, or symlink, links that leave the tree, and
   trees over MAX_RELEASE. Setuid and setgid bits are dropped on the way.
 
-No code from an app repo runs as root here: `build` runs as BUILD_USER and `migrate` and cron
+No code from an app repo runs as root here: `build` runs as the project's build user and `migrate` and cron
 jobs run as the service user, each through su-exec with a fixed, minimal environment. The one
 exception is the init script, which OpenRC runs.
 
@@ -39,6 +40,7 @@ from __future__ import annotations
 
 import ctypes
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -56,6 +58,7 @@ import time
 
 from . import APK, BACKUP_DIR, BUILD_DIR, BUILD_USER, RC_SERVICE, REGISTRY, ROOT_TMP, STATE_DIR, SU_EXEC
 from . import manifest as mf
+from . import mirror
 from . import registry as reg
 from . import rootctl
 
@@ -64,6 +67,7 @@ ROOT_UID = 0
 PROC = "/proc"
 INITD = "/etc/init.d"
 PERIODIC = "/etc/periodic"
+CRONTABS = "/etc/crontabs"
 ADDUSER = "/usr/sbin/adduser"
 ADDGROUP = "/usr/sbin/addgroup"
 PYTHON = sys.executable or "/usr/bin/python3"
@@ -84,6 +88,7 @@ STOP_TIMEOUT = 120                 # rc-service <service> stop in restore
 KILL_WAIT = 10                     # seconds to wait for a killed process group's leader
 SWEEP_ROUNDS = 50                  # passes over /proc when stopping what the build left running
 SWEEP_PAUSE = 0.05
+SWEEP_CLEAN = 3                    # empty passes in a row that end the sweep
 # Free space that must be there before a build or a snapshot starts. A release can be
 # MAX_RELEASE (2 GiB) and the deployer keeps two, but the limit is a ceiling and most apps are a
 # fraction of it: a floor that demanded the ceiling would refuse every deploy on a small host.
@@ -172,18 +177,48 @@ def _uid_pids(uid: int) -> list[int]:
     return pids
 
 
+def build_user(pid: str) -> str:
+    """The user that runs one project's build command and nothing else. Every project has its own,
+    so a process that slips past the sweep can reach no other project's build. An id that would
+    make a name longer than the 32 characters Linux allows is hashed."""
+    name = f"{BUILD_USER}-{pid}"
+    if len(name) > 32:
+        name = f"{BUILD_USER}-{hashlib.sha256(pid.encode()).hexdigest()[:32 - len(BUILD_USER) - 1]}"
+    return name
+
+
+def _ensure_build_user(user: str) -> tuple[int, int]:
+    if not _group_exists(user):
+        _check([ADDGROUP, "-S", user], "creating the build group", USER_TIMEOUT)
+    if not _user_exists(user):
+        _check([ADDUSER, "-S", "-D", "-H", "-h", "/var/empty", "-s", "/sbin/nologin", "-G", user, user],
+               "creating the build user", USER_TIMEOUT)
+    return _ids(user)
+
+
+def _drop_crontab(user: str) -> None:
+    """Where the host lets any user install a crontab, a build could leave one that crond runs."""
+    try:
+        os.unlink(os.path.join(CRONTABS, user))
+    except FileNotFoundError:
+        pass
+
+
 def _sweep_uid(uid: int) -> int:
     """Kill every process owned by `uid`; the number of processes signalled.
 
-    Only for BUILD_USER after a build: one build runs at a time (the global lock), and nothing
-    else runs as that user, so whatever is left is the build's. Repeats until a pass over /proc
-    finds nothing, so a process that forks while it is being killed is caught on the next pass."""
+    Only for a project's build user after its build: one build runs at a time (the global lock), and
+    nothing else runs as that user, so whatever is left is the build's. Repeats until SWEEP_CLEAN
+    passes over /proc in a row find nothing: a process that forks and exits while the directory is
+    read is missed by a single pass."""
     if uid in (0, os.getuid()):
         raise RelError(f"refusing to stop every process of uid {uid}")
     killed: set[int] = set()
+    clean = 0
     for _ in range(SWEEP_ROUNDS):
         pids = _uid_pids(uid)
-        if not pids:
+        clean = 0 if pids else clean + 1
+        if clean == SWEEP_CLEAN:
             return len(killed)
         for pid in pids:
             try:
@@ -193,7 +228,7 @@ def _sweep_uid(uid: int) -> int:
                 pass
         time.sleep(SWEEP_PAUSE)
     if left := _uid_pids(uid):
-        print(f"{len(left)} processes of {BUILD_USER} are still running after "
+        print(f"{len(left)} processes of build uid {uid} are still running after "
               f"{SWEEP_ROUNDS} passes: {' '.join(map(str, left[:10]))}", file=sys.stderr)
     return len(killed)
 
@@ -491,7 +526,7 @@ class _Copy:
             if st.st_uid != self.uid:
                 # A hard link to someone else's file (the build user cannot create one it may
                 # not read and write, but do not depend on protected_hardlinks).
-                raise RelError(f"build output {path!r} was not written by {BUILD_USER}")
+                raise RelError(f"build output {path!r} was not written by the build user")
             mode = 0o755 if st.st_mode & 0o100 else 0o644
             wfd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
             with os.fdopen(wfd, "wb") as fout:
@@ -547,19 +582,17 @@ def _place_script(src_fd: int, rel: str, tree: str, *, executable: bool) -> None
     os.chmod(target, 0o755 if st.st_mode & 0o100 else 0o644)
 
 
-def _extract_source(p: reg.Project, stage: str, src: str) -> None:
-    dfd = _open_dir(os.path.join(STATE_DIR, "artifacts", p.id))
+def _extract_source(p: reg.Project, sha: str, stage: str, src: str) -> None:
+    """Unpack commit `sha`, as root itself got it from the pinned repository, into `src`."""
     local = os.path.join(stage, "source.tar")
     try:
-        rootctl._copy_untrusted(f"/proc/self/fd/{dfd}/source.tar", local)
-    except rootctl.PromoteError as e:
-        raise RelError(f"source.tar: {_why(e)}") from None
-    finally:
-        os.close(dfd)
+        mirror.export(p, sha, local, run=_run, ids=_ids)
+    except mirror.MirrorError as e:
+        raise RelError(str(e)) from None
     with tarfile.open(local, "r:") as t:
         members = t.getmembers()
         if sum(m.size for m in members if m.isreg()) > MAX_RELEASE:
-            raise RelError(f"source.tar unpacks to more than {MAX_RELEASE} bytes")
+            raise RelError(f"the commit unpacks to more than {MAX_RELEASE} bytes")
         os.mkdir(src, 0o755)
         t.extractall(src, filter="data")
     rootctl._normalise_tree(src)
@@ -574,7 +607,8 @@ def build(pid: str) -> int:
         if os.path.isfile(os.path.join(final, "COMMIT")) and not os.path.islink(final):
             print("exists")
             return 0
-        build_uid, build_gid = _ids(BUILD_USER)
+        user = build_user(p.id)
+        build_uid, build_gid = _ensure_build_user(user)
         scratch = os.path.join(BUILD_DIR, p.id)
         # Before anything is written: a build that fills the disk takes the running apps with it.
         # A refusal marks the commit bad like any failed build; it can be deployed by hand later.
@@ -590,7 +624,7 @@ def build(pid: str) -> int:
             os.chown(scratch, 0, build_gid)
             os.chmod(scratch, 0o750)
             src, out, home = (os.path.join(scratch, d) for d in ("src", "out", "home"))
-            _extract_source(p, stage, src)
+            _extract_source(p, sha, stage, src)
 
             # Check the manifest at this commit before anything from the repo runs.
             src_fd = _open_dir(src)
@@ -605,9 +639,9 @@ def build(pid: str) -> int:
                     os.mkdir(d, 0o700)
                     os.chown(d, build_uid, build_gid)
                 env = {"PATH": BUILD_PATH, "HOME": home, "HADEPLOY_OUT": out, "HADEPLOY_SHA": sha}
-                print(f"building {p.id} {sha[:7]} as {BUILD_USER}: {' '.join(m.build)}", flush=True)
+                print(f"building {p.id} {sha[:7]} as {user}: {' '.join(m.build)}", flush=True)
                 try:
-                    r = _run([SU_EXEC, BUILD_USER, *m.build], cwd=src, env=env,
+                    r = _run([SU_EXEC, user, *m.build], cwd=src, env=env,
                              stdin=subprocess.DEVNULL, timeout=BUILD_TIMEOUT,
                              start_new_session=True, preexec_fn=_lowered_priority())
                 except subprocess.TimeoutExpired:
@@ -615,8 +649,10 @@ def build(pid: str) -> int:
                 finally:
                     # Before the output is copied and the scratch removed, whatever the result:
                     # the build user runs the build and nothing else, so nothing outlives it.
+                    _drop_crontab(user)
                     if n := _sweep_uid(build_uid):
                         print(f"stopped {n} processes the build left running", flush=True)
+                    _drop_crontab(user)          # again: a process may have put it back while it lived
                 if r.returncode != 0:
                     raise RelError(f"build exited {r.returncode}")
 
@@ -651,7 +687,8 @@ def build(pid: str) -> int:
 
 def _check(argv: list[str], what: str, timeout: int) -> None:
     try:
-        r = _run(argv, stdin=subprocess.DEVNULL, timeout=timeout, start_new_session=True)
+        # From /, not from where the caller stood: apk takes a name ending in .apk as a local file.
+        r = _run(argv, stdin=subprocess.DEVNULL, timeout=timeout, start_new_session=True, cwd="/")
     except subprocess.TimeoutExpired:
         raise RelError(f"{what} timed out after {timeout} s: {' '.join(argv)}") from None
     if r.returncode != 0:
@@ -661,7 +698,7 @@ def _check(argv: list[str], what: str, timeout: int) -> None:
 def _apk_has(pkg: str) -> bool:
     try:
         r = _run([APK, "info", "-e", pkg], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                 stderr=subprocess.DEVNULL, timeout=APK_INFO_TIMEOUT, start_new_session=True)
+                 stderr=subprocess.DEVNULL, timeout=APK_INFO_TIMEOUT, start_new_session=True, cwd="/")
     except subprocess.TimeoutExpired:
         raise RelError(f"apk info -e {pkg} timed out after {APK_INFO_TIMEOUT} s") from None
     return r.returncode == 0
@@ -721,16 +758,37 @@ def _generated_cron(path: str, pid: str) -> bool:
 
 
 def _ensure_dir(path: str, uid: int, gid: int) -> bool:
-    """Create a directory owned by the service user, mode 0750, only when missing."""
+    """Create a directory owned by the service user, mode 0750, only when missing.
+
+    A directory above it may belong to the app, which can put a link there at any moment. So each
+    step works in the directory it has open, and no link is followed on the way or at the end."""
     if os.path.lexists(path):
         return False
-    parent = os.path.dirname(path)
-    if not os.path.isdir(parent):
-        os.makedirs(parent, mode=0o755)
-    os.mkdir(path, 0o750)
-    os.chown(path, uid, gid)
-    os.chmod(path, 0o750)
+    *parents, name = [c for c in path.split("/") if c]
+    fd = os.open("/", _O_DIR)
+    try:
+        for part in parents:
+            try:
+                os.mkdir(part, 0o755, dir_fd=fd)
+            except FileExistsError:
+                pass
+            fd = _step_into(fd, part)
+        os.mkdir(name, 0o750, dir_fd=fd)
+        fd = _step_into(fd, name)
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, 0o750)
+    except OSError as e:
+        raise RelError(f"cannot create {path}: {e.strerror} (is a link in the way?)") from None
+    finally:
+        os.close(fd)
     return True
+
+
+def _step_into(fd: int, name: str) -> int:
+    """Open the directory `name` in `fd`, which must not be a link, and close `fd`."""
+    nfd = os.open(name, _O_DIR, dir_fd=fd)
+    os.close(fd)
+    return nfd
 
 
 def apply_system(pid: str) -> int:

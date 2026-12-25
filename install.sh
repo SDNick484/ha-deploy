@@ -11,7 +11,8 @@
 #   /etc/doas.d/ha-deploy.conf         generated from projects.conf (root 0400)
 #   /var/lib/ha-deploy/                deploy's state, artifacts, locks (deploy 0750)
 #   /var/lib/ha-deploy-root/           root-only promote and request staging (0700)
-#   /var/lib/ha-deploy-build/          release-mode build scratch (root 0711; per job root:deploy-build 0750)
+#   /var/lib/ha-deploy-build/          release-mode build scratch (root 0711; per job root:deploy-build-<id> 0750)
+#   /var/lib/ha-deploy-fetch/          root's own copies of release-mode repos (root 0711; per project deploy-fetch 0700)
 #   /var/lib/ha-deploy-status/         release-mode public state files (deploy 0755)
 #   /var/backups/ha-deploy/<id>/       pre-deploy data snapshots, last 5 (root 0700)
 #   /var/log/ha-deploy/                listener.log, poll.log, and <id>/<time>-<action>.log
@@ -44,17 +45,18 @@ say "User deploy"
 grep -q '^deploy:' /etc/group || addgroup -S deploy
 id deploy >/dev/null 2>&1 || adduser -S -D -H -h /var/lib/ha-deploy -s /sbin/nologin -G deploy deploy
 
-say "User deploy-build"
-# Runs release-mode repo build commands and nothing else: no home, no shell, its own group.
-grep -q '^deploy-build:' /etc/group || addgroup -S deploy-build
-id deploy-build >/dev/null 2>&1 || adduser -S -D -H -h /var/empty -s /sbin/nologin -G deploy-build deploy-build
+say "User deploy-fetch"
+# Runs root's own git fetches of release-mode repos and nothing else. It is not deploy and no
+# build user, so neither can change what root builds a release from.
+grep -q '^deploy-fetch:' /etc/group || addgroup -S deploy-fetch
+id deploy-fetch >/dev/null 2>&1 || adduser -S -D -H -h /var/empty -s /sbin/nologin -G deploy-fetch deploy-fetch
 
 say "Directories"
 install -d -m 0755 -o root -g root "$PREFIX" "$PREFIX/bin" /srv/apps /srv/mcp /srv/steam /srv/ops
 install -d -m 0750 -o root -g deploy "$ETC" "$ETC/keys"
 install -d -m 0750 -o deploy -g deploy /var/lib/ha-deploy /var/lib/ha-deploy/artifacts /var/log/ha-deploy
 install -d -m 0700 -o root -g root /var/lib/ha-deploy-root /var/backups/ha-deploy
-install -d -m 0711 -o root -g root /var/lib/ha-deploy-build
+install -d -m 0711 -o root -g root /var/lib/ha-deploy-build /var/lib/ha-deploy-fetch
 install -d -m 0755 -o deploy -g deploy /var/lib/ha-deploy-status
 for d in /srv/apps /srv/mcp /srv/steam /srv/ops; do chown deploy:deploy "$d"; done
 

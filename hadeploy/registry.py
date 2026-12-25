@@ -44,7 +44,7 @@ RELEASE_ONLY_KEYS = ("repo", "user", "data", "checks")
 RECIPE_ONLY_KEYS = ("recipe", "files", "noship", "venv", "guard", "db_dir")
 REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
-RESERVED_USERS = ("root", "deploy", "deploy-build")
+RESERVED_USERS = ("root", "deploy", "deploy-build", "deploy-fetch")     # and deploy-build-*, see reserved_user
 RESERVED_IDS = ("heartbeat", "registry", "self")   # their <id>.json would clash with the status directory's own files
 CHECK_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,100}$")
 
@@ -96,6 +96,11 @@ def _clean_path(value: str, prefixes: tuple[str, ...], key: str, lineno: int) ->
     if not any(norm.startswith(p) and len(norm) > len(p) for p in prefixes):
         raise RegistryError(f"line {lineno}: {key}={value} must be under {' or '.join(prefixes)}")
     return norm
+
+
+def reserved_user(user: str) -> bool:
+    """True for a user no app may run as: ha-deploy's own, and the build users it creates."""
+    return user in RESERVED_USERS or user.startswith("deploy-build-")
 
 
 def parse_line(line: str, lineno: int) -> Project:
@@ -174,9 +179,9 @@ def parse_line(line: str, lineno: int) -> Project:
         repo, user = kv["repo"], kv["user"]
         if not REPO_RE.match(repo):
             raise RegistryError(f"line {lineno} ({pid}): repo must be owner/name, got {repo!r}")
-        if not USER_RE.match(user) or user in RESERVED_USERS:
+        if not USER_RE.match(user) or reserved_user(user):
             raise RegistryError(f"line {lineno} ({pid}): user={user!r} must match {USER_RE.pattern} "
-                                f"and not be one of {', '.join(RESERVED_USERS)}")
+                                f"and not be one of {', '.join(RESERVED_USERS)}, or deploy-build-*")
         data = tuple(_clean_path(d, (DB_PREFIX,), "data", lineno)
                      for d in (kv["data"].split(",") if kv.get("data") else [f"{DB_PREFIX}{os.path.basename(dest)}"]))
         checks = tuple(c.strip() for c in kv.get("checks", "").split(",") if c.strip())

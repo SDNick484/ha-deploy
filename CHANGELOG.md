@@ -22,6 +22,9 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Changed
 
+- The `wheel` recipe unpacks the wheel into the venv with the deployer's own code instead of running the venv's `pip` as root.
+- The release-mode `build` verb fetches the commit itself from the pinned `repo=` and `branch=`, as the new user `deploy-fetch`, and refuses a commit that is not on that branch, so an init script or a manifest can no longer come from the deploy user; run `install.sh` to create the user, and set `ssh_key=` for a private repository.
+- Each release-mode project's build runs as a user of its own, `deploy-build-<id>`, which the root helper creates, so a process or crontab one build leaves behind cannot reach another project's build.
 - The poll judges and deploys the newest commit that changes something outside `ignore_paths`, so data commits on top of a code change no longer block its deploy (#32).
 - `binary_sensor.deploy_<oid>_update` of a release-mode project is off when the poll found that only `ignore_paths` changed, instead of on until the next deploy (#32).
 - Every MQTT client is built in one place (`hadeploy/mqttclient.py`), so `ha-deploy pub` honours `MQTT_TLS`, and a new `MQTT_CA` setting names a private CA file (#23).
@@ -30,6 +33,8 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Fixed
 
+- The database backup before a recipe-mode deploy copies each file without following links and without SQLite opening the app's directory as root, and it removes an unfinished backup.
+- `apply-system` no longer follows a link when it creates a data or log directory, so an app cannot have root create or re-own a directory elsewhere.
 - A code change whose CI run was cancelled by a newer push is deployed once a later commit that changes only `ignore_paths` has passed the checks it lacks, instead of waiting as `ci_failed` or `ci_missing` until someone re-runs it.
 - `install.sh` installs logrotate, checks the rotation config with `logrotate -d`, and warns when crond is not running, so the configured rotation runs (#20).
 - Every command a job runs stops at its time limit even when it prints nothing, a timed-out build's whole process group is killed, and processes a build leaves behind are killed when it ends (#24).
