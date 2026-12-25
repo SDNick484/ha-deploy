@@ -48,7 +48,7 @@ RECHECK_AFTER = 3600            # a head that was not green (or not known to be)
 TRUSTED_UID = 0                 # who must own COMMIT
 MAX_COMMIT_BYTES = 4096
 TITLE = "ha-deploy"
-SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 STATES = ("behind", "current", "unknown")
 
 

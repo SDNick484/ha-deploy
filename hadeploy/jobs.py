@@ -19,6 +19,7 @@ import io
 import json
 import logging
 import os
+import re
 import selectors
 import shutil
 import signal
@@ -27,13 +28,13 @@ import tarfile
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 
-from . import LOG_DIR, RC_SERVICE, ROOT_HELPER, STATE_DIR, guard
+from . import LOG_DIR, RC_SERVICE, ROOT_HELPER, STATE_DIR, guard, status, verify
 from .registry import Project
 
 LOG_TAIL = 20
+KEEP_LOGS = 200             # job logs kept per project; install.sh also drops those older than 90 days
+KEEP_STATUS_LOGS = 20       # `status` jobs apart, so that they cannot push out the log of a deploy
 PUBLISH_INTERVAL = 2.0
 BUILD_LOCK_WAIT = 900      # seconds a job waits for another project's build
 HEALTH_WAIT = 45           # seconds to wait for the health URL after a restart
@@ -52,6 +53,15 @@ class StepFailed(Exception):  # noqa: N818 - public name, used across modules an
 
 class Busy(Exception):  # noqa: N818 - public name, used across modules and tests
     pass
+
+
+_CONTROL = re.compile("[\x00-\x08\x0a-\x1f\x7f-\x9f]")        # all but the tab
+
+
+def printable(text: str) -> str:
+    """`text` with its control characters spelled out. Commands print what a repository chose, and an
+    escape sequence in it could rewrite the terminal of whoever reads the log."""
+    return _CONTROL.sub(lambda m: f"\\x{ord(m[0]):02x}", text)
 
 
 def utcnow() -> str:
@@ -103,7 +113,7 @@ class StateStore:
         return {}
 
     def save(self, data: dict) -> None:
-        tmp = f"{self.path}.{os.getpid()}.tmp"
+        tmp = f"{self.path}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, sort_keys=True)
@@ -117,10 +127,14 @@ class StateStore:
                 pass
             raise
 
+    def locked(self):
+        return status.locked(os.path.join(os.path.dirname(self.path), "state.lock"))
+
     def update(self, **kw) -> dict:
-        data = self.load()
-        data.update(kw)
-        self.save(data)
+        with self.locked():
+            data = self.load()
+            data.update(kw)
+            self.save(data)
         return data
 
 
@@ -168,7 +182,7 @@ def git_env(p: Project) -> dict:
 
 def git(p: Project, *args: str, check: bool = True) -> str:
     r = subprocess.run(["git", "-C", p.src, *args], env=git_env(p), capture_output=True,
-                       text=True, timeout=120)
+                       text=True, errors="replace", timeout=120)
     if check and r.returncode != 0:
         raise StepFailed(f"git {' '.join(args)}: {(r.stderr or r.stdout).strip()}")
     return r.stdout.strip()
@@ -189,10 +203,25 @@ def git_info(p: Project) -> dict:
         info["dirty"] = bool(git(p, "status", "--porcelain", "--untracked-files=no"))
     except StepFailed as e:
         info["error"] = str(e)
+    except subprocess.TimeoutExpired as e:
+        info["error"] = f"git timed out after {e.timeout:g}s"
+    except OSError as e:
+        info["error"] = f"cannot run git ({e.strerror})"
     return info
 
 
 # ---------------------------------------------------------------- the job
+
+def _prune_logs(logdir: str) -> None:
+    names = sorted(n for n in os.listdir(logdir) if n.endswith(".log"))       # by time: the name starts with it
+    looks = [n for n in names if n.endswith("-status.log")]
+    others = [n for n in names if not n.endswith("-status.log")]
+    for name in looks[:-KEEP_STATUS_LOGS] + others[:-KEEP_LOGS]:
+        try:
+            os.unlink(os.path.join(logdir, name))
+        except OSError as e:
+            log.warning("could not delete the old log %s: %r", name, e)
+
 
 class Job:
     def __init__(self, p: Project, action: str, request_id: str, publish, rejected=None):
@@ -214,10 +243,11 @@ class Job:
         stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
         self.logfile = os.path.join(logdir, f"{stamp}-{action}.log")
         self._log = open(self.logfile, "a", encoding="utf-8", buffering=1)
+        _prune_logs(logdir)
 
     # -- logging / publishing
     def log(self, line: str) -> None:
-        line = line.rstrip()
+        line = printable(line.rstrip())
         self._log.write(f"{dt.datetime.now().strftime('%H:%M:%S')} {line}\n")
         if self.echo:
             print(line, flush=True)
@@ -359,21 +389,23 @@ class Job:
             self.status = "succeeded"
             self.log(f"== {self.action} succeeded")
         except StepFailed as e:
-            self.status, self.error = "failed", str(e)
+            self.status, self.error = "failed", printable(str(e))
             self.log(f"== {self.action} FAILED: {e}")
         except Exception as e:  # noqa: BLE001 - never leave a job "running"
             self.status, self.error = "failed", f"internal error: {e!r}"
             self.log(f"== {self.action} FAILED (internal): {e!r}")
         finally:
-            if blk:
-                blk.release()
-            final = self.state()
-            self.store.update(last={k: final[k] for k in (
-                "status", "action", "request_id", "started", "finished", "duration_s",
-                "error", "log", "logfile")})
-            self.publish(self.p, final)
-            self._log.close()
-            plock.release()
+            try:
+                if blk:
+                    blk.release()
+                final = self.state()
+                self.store.update(last={k: final[k] for k in (
+                    "status", "action", "request_id", "started", "finished", "duration_s",
+                    "error", "log", "logfile")})
+                self.publish(self.p, final)
+            finally:                    # the listener lives on, and would hold the lock for ever
+                plock.release()
+                self._log.close()
         return final
 
     # ------------------------------------------------------------ steps
@@ -606,11 +638,8 @@ def _reset_owner(ti: tarfile.TarInfo) -> tarfile.TarInfo:
 
 def probe(url: str, timeout: float = 5) -> int | None:
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=timeout) as r:
-            return r.status
-    except urllib.error.HTTPError as e:
-        return e.code
-    except (urllib.error.URLError, OSError, ValueError):
+        return verify.get(url, timeout)[0]
+    except Exception:  # noqa: BLE001 - a misbehaving app must not stop the job
         return None
 
 

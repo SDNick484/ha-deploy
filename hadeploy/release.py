@@ -36,8 +36,8 @@ from . import manifest as mf
 from .jobs import DOAS, Job, StepFailed
 
 STEPS = ("fetch", "build", "apply_system", "snapshot", "activate", "migrate", "restart", "verify")
-SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-SNAP_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{7}$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
+SNAP_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{7}\Z")
 # The helper stops the fetch after 5 minutes a try and the build after 15, and says which it was.
 BUILD_VERB_TIMEOUT = 2100
 KEEP_SNAPSHOTS = 5          # the root helper keeps this many; the names are remembered here

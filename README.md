@@ -111,6 +111,7 @@ ha-deploy itself is behind a green `main` (see [Knowing when ha-deploy is behind
 | `/etc/init.d/ha-deploy` | root | OpenRC service |
 | `/var/lib/ha-deploy/<id>/state.json` | deploy | deployed SHA, previous SHA, last job; release mode: the names of the last 5 snapshots, and what the poll remembers about the head it saw last (`target_seen`, `held_notified`, `ignored_head`, `candidate`) |
 | `/var/lib/ha-deploy/<id>/state.json.damaged` | deploy | the last `state.json` that was empty, cut short, or not a JSON object; kept when it is found so the deployed SHA can be recovered by hand (a newer one replaces it) |
+| `/var/lib/ha-deploy/<id>/state.lock`, `/var/lib/ha-deploy/<id>/status.lock` | deploy 0600 | locks held while `state.json` and the public state file are changed |
 | `/var/lib/ha-deploy/<id>/hold.json` | deploy | release mode: the deploy hold, when there is one |
 | `/var/lib/ha-deploy/poll.json` | deploy | when each `stuck` and `stale_hold` event was last sent |
 | `/var/lib/ha-deploy/outbox.json` | deploy | events the broker did not acknowledge, resent by the next poll run |
@@ -125,7 +126,7 @@ ha-deploy itself is behind a green `main` (see [Knowing when ha-deploy is behind
 | `/opt/<name>/releases/<sha>/` | root 0755 | release mode: one built release, with `COMMIT` and `.ha-deploy/app.toml`; the current and previous ones are kept |
 | `/opt/<name>/current` | root | release mode: link to `releases/<sha>`, switched atomically |
 | `/var/backups/ha-deploy/<id>/` | root 0700 | pre-deploy snapshots (last 5): SQLite files in recipe mode, whole data directories in release mode |
-| `/var/log/ha-deploy/listener.log`, `/var/log/ha-deploy/<id>/` | deploy | listener and per-job logs |
+| `/var/log/ha-deploy/listener.log`, `/var/log/ha-deploy/<id>/` | deploy | listener and per-job logs; per project, the newest 200 job logs and the newest 20 of `status`, for at most 90 days |
 
 ## Trust model
 

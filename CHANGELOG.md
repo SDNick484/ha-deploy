@@ -22,6 +22,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Changed
 
+- A project keeps its newest 200 job logs, and the newest 20 of `status`, so repeated commands cannot fill the disk with logs.
 - The `wheel` recipe unpacks the wheel into the venv with the deployer's own code instead of running the venv's `pip` as root.
 - The release-mode `build` verb fetches the commit itself from the pinned `repo=` and `branch=`, as the new user `deploy-fetch`, and refuses a commit that is not on that branch, so an init script or a manifest can no longer come from the deploy user; run `install.sh` to create the user, and set `ssh_key=` for a private repository.
 - Each release-mode project's build runs as a user of its own, `deploy-build-<id>`, which the root helper creates, so a process or crontab one build leaves behind cannot reach another project's build.
@@ -36,6 +37,12 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Fixed
 
+- A full disk no longer ends the poll at the first project: the event is sent, and the other projects are judged.
+- A hold set from Home Assistant while a job or the poll records a result no longer erases that result or a bad mark: every change to a state file takes a lock.
+- A job that fails while it records its result, for example on a full disk or a file name git cannot decode, releases its project's lock, so the project no longer stays blocked until the listener restarts.
+- Control characters in the output of a build, a test, or a migration are written as `\x1b` in the job log, the state, and on the terminal, so a repository cannot send escape sequences to whoever reads them.
+- A value that ends in a newline, such as a commit in `request.json`, no longer passes the checks, which would have left a `current` link that blocks every later deploy.
+- A health check ends at its time limit even when the app keeps sending its answer a byte at a time, so one app can no longer hold the build lock and stop every other deploy.
 - The database backup before a recipe-mode deploy copies each file without following links and without SQLite opening the app's directory as root, and it removes an unfinished backup.
 - `apply-system` no longer follows a link when it creates a data or log directory, so an app cannot have root create or re-own a directory elsewhere.
 - An `MQTT_TLS` other than `0` or `1`, such as `true` or the shipped line with its comment, stops the listener instead of connecting in plain text, and `ha-deploy check` warns when the broker is on another machine and TLS is off.

@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import os
 import re
@@ -1038,3 +1039,84 @@ def test_check_fails_on_an_unusable_ca_and_warns_about_tls_on_the_plain_port(mon
     good = tmp_path / "ca.pem"
     good.write_text("x")
     assert cli.cmd_check({}, {**bad, "MQTT_CA": str(good)}) == 0
+
+
+# ---------------------------------------------------------------- what a job writes, and what it leaves behind
+
+def test_control_characters_never_reach_the_log_the_terminal_or_the_state(runner, capsys):
+    runner.echo = True
+    raw = runner.run(["printf", "a\\033]0;title\\007b\\tc\\302\\233d\\rE\\n"])
+    assert raw == ["a\033]0;title\007b\tc\x9bd", "E"]             # the caller still gets the real output
+    shown = capsys.readouterr().out
+    runner._log.flush()
+    with open(runner.logfile, encoding="utf-8") as f:
+        logged = f.read()
+    for text in (shown, logged, "\n".join(runner.tail)):
+        assert "a\\x1b]0;title\\x07b\tc\\x9bd" in text
+        assert not re.search("[\x00-\x08\x0b-\x1f\x7f-\x9f]", text)
+
+
+def test_an_error_message_carries_no_control_characters(runner, monkeypatch):
+    monkeypatch.setattr(runner, "do_build", lambda: (_ for _ in ()).throw(jobs.StepFailed("bad \033[2Jname")))
+    assert runner.execute()["error"] == "bad \\x1b[2Jname"
+
+
+@pytest.mark.parametrize("broken", ["state", "publish"])
+def test_the_project_lock_is_released_whatever_fails_at_the_end(runner, monkeypatch, broken):
+    monkeypatch.setattr(runner, "do_build", lambda: None)
+    monkeypatch.setattr(runner, broken, lambda *a: (_ for _ in ()).throw(OSError("no space left")))
+    with pytest.raises(OSError):
+        runner.execute()
+    lock = jobs.FileLock(os.path.join(jobs.project_dir(runner.p), "lock"))
+    assert lock.acquire()
+    lock.release()
+    assert runner._log.closed
+
+
+def _checkout(path):
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"}
+    git = lambda *a: subprocess.run(["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@example.com",  # noqa: E731
+                                     *a], check=True, env=env, capture_output=True)
+    path.mkdir()
+    git("init", "-q", "-b", "main")
+    (path / "a").write_text("a")
+    git("add", "a")
+    git("commit", "-qm", "a")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    return git
+
+
+def test_git_info_survives_a_file_name_that_is_not_utf8(runner, tmp_path):
+    git = _checkout(tmp_path / "src")
+    git("config", "core.quotePath", "false")
+    with open(os.path.join(os.fsencode(tmp_path / "src"), b"caf\xe9"), "w") as f:
+        f.write("x")
+    git("add", ".")
+    p = dataclasses.replace(runner.p, src=str(tmp_path / "src"))
+    assert jobs.git_info(p)["dirty"] is True
+
+
+def test_git_info_reports_a_git_that_hangs(runner, tmp_path, monkeypatch):
+    _checkout(tmp_path / "src")
+    p = dataclasses.replace(runner.p, src=str(tmp_path / "src"))
+
+    def hang(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, 120)
+    monkeypatch.setattr(jobs.subprocess, "run", hang)
+    assert "timed out" in jobs.git_info(p)["error"]
+
+
+def test_a_project_keeps_a_limited_number_of_job_logs(runner):
+    d = os.path.dirname(runner.logfile)
+    for n in range(jobs.KEEP_LOGS + 5):
+        open(os.path.join(d, f"20260101-{n:06d}-deploy.log"), "w").close()
+    for n in range(jobs.KEEP_STATUS_LOGS + 5):
+        open(os.path.join(d, f"20260102-{n:06d}-status.log"), "w").close()
+    open(os.path.join(d, "notes.txt"), "w").close()                     # not a job log: not ours to delete
+    job = jobs.Job(runner.p, "status", "t", lambda _p, _s: None)
+    names = sorted(os.listdir(d))
+    status_logs = [n for n in names if n.endswith("-status.log")]
+    others = [n for n in names if n.endswith(".log") and not n.endswith("-status.log")]
+    assert len(status_logs) == jobs.KEEP_STATUS_LOGS and os.path.basename(job.logfile) in status_logs
+    assert len(others) == jobs.KEEP_LOGS and os.path.basename(runner.logfile) in others
+    assert "20260101-000000-deploy.log" not in others and "notes.txt" in names

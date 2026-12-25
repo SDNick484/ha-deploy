@@ -1395,3 +1395,21 @@ def test_run_deploy_takes_the_project_lock_and_runs_release_deploy(world, monkey
             poll.run_deploy(world.p, NEW)
     finally:
         lock.release()
+
+
+def test_a_full_disk_in_one_project_does_not_stop_the_others(world, monkeypatch):
+    """The error handler records what it sent in poll.json, which fails the same way."""
+    _second(world)
+    world.heads["sample"], world.heads["other"] = NEW, NEW
+    world.ci(NEW, "green")
+    world.checkout.dirty = lambda p: (_ for _ in ()).throw(OSError(28, "No space left on device")) \
+        if p.id == "sample" else False
+    real = poll._save_json
+
+    def full(path, data):
+        if path == poll._poll_json():
+            raise OSError(28, "No space left on device")
+        real(path, data)
+    monkeypatch.setattr(poll, "_save_json", full)
+    events = world.run()
+    assert [(e.kind, e.project) for e in events] == [("stuck", "sample"), ("deployed", "other")]

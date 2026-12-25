@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from . import ACTIONS
 
-REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}\Z")
 MAX_PAYLOAD = 1024
 FUTURE_SKEW = 5.0
 

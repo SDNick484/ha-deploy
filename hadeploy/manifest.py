@@ -33,8 +33,8 @@ MANIFEST_PATH = "deploy/app.toml"
 MAX_BYTES = 64 * 1024
 
 SCHEMA = 1
-APK_RE = re.compile(r"^[a-z0-9][a-z0-9+._-]{0,63}$")
-CRON_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+APK_RE = re.compile(r"^[a-z0-9][a-z0-9+._-]{0,63}\Z")
+CRON_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}\Z")
 CRON_PERIODS = ("15min", "hourly", "daily", "weekly", "monthly")
 DATA_PREFIX = "/var/lib/"
 HEALTH_TIMEOUT_DEFAULT = 60

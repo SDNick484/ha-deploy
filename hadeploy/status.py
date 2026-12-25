@@ -37,12 +37,15 @@ replaced atomically and are mode 0644: the directory is public on purpose.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import fcntl
 import json
 import os
 import re
+import threading
 
-from . import STATUS_DIR
+from . import STATE_DIR, STATUS_DIR
 from .registry import Project
 
 SCHEMA = 1
@@ -51,9 +54,9 @@ RESULTS = ("deployed", "rolled_back", "rollback_failed", "failed_before_switch",
 WAIT_REASONS = ("ci_pending", "ci_missing", "ci_failed", "needs_registry_edit")
 HOLD_BY = ("ha", "cli", "label")
 SYSTEM_PARTS = ("user", "packages", "init_script", "cron", "dirs")
-SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-STEP_RE = re.compile(r"^[a-z_]{1,40}$")
-TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
+STEP_RE = re.compile(r"^[a-z_]{1,40}\Z")
+TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
 FIELDS = ("running", "previous", "target", "result", "result_at", "failed_sha", "failed_step",
           "bad", "waiting", "hold", "system_changed", "commits", "log")
 
@@ -127,9 +130,23 @@ def read(p: Project) -> dict:
     return out
 
 
+@contextlib.contextmanager
+def locked(lock: str):
+    """Hold the lock file `lock` while changing a state file: the listener's threads, a job, and the
+    poll each read the whole file, change their own fields, and write it back. It is private (0600),
+    because whoever can open it can hold the lock."""
+    os.makedirs(os.path.dirname(lock), exist_ok=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def _write_json(path: str, data: dict) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.tmp"
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -157,9 +174,10 @@ def write(p: Project, **fields) -> dict:
         fields["bad"] = list(fields["bad"])[-KEEP_BAD:]
     if fields.get("result") is not None and "result_at" not in fields:
         fields["result_at"] = utcnow()
-    data = read(p)
-    data.update(fields)
-    _write_json(_path(p), data)
+    with locked(os.path.join(STATE_DIR, p.id, "status.lock")):
+        data = read(p)
+        data.update(fields)
+        _write_json(_path(p), data)
     return data
 
 

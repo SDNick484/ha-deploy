@@ -31,10 +31,10 @@ from dataclasses import dataclass, field
 
 from . import REGISTRY
 
-ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
-SVC_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-FILE_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]*$")  # top-level entries only
-BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}\Z")
+SVC_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
+FILE_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]*\Z")  # top-level entries only
+BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}\Z")
 RECIPES = ("copy", "node", "wheel")
 MODES = ("recipe", "release")
 KNOWN_KEYS = {"name", "src", "recipe", "service", "dest", "files", "health",
@@ -42,11 +42,11 @@ KNOWN_KEYS = {"name", "src", "recipe", "service", "dest", "files", "health",
               "mode", "repo", "user", "data", "checks"}
 RELEASE_ONLY_KEYS = ("repo", "user", "data", "checks")
 RECIPE_ONLY_KEYS = ("recipe", "files", "noship", "venv", "guard", "db_dir")
-REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
-USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+\Z")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}\Z")
 RESERVED_USERS = ("root", "deploy", "deploy-build", "deploy-fetch")     # and deploy-build-*, see reserved_user
 RESERVED_IDS = ("heartbeat", "registry", "self")   # their <id>.json would clash with the status directory's own files
-CHECK_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,100}$")
+CHECK_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,100}\Z")
 
 SRC_PREFIXES = ("/srv/apps/", "/srv/mcp/", "/srv/steam/", "/srv/ops/")
 DEST_PREFIX = "/opt/"
@@ -163,7 +163,7 @@ def parse_line(line: str, lineno: int) -> Project:
     if not BRANCH_RE.match(branch) or branch.startswith("-") or ".." in branch:
         raise RegistryError(f"line {lineno} ({pid}): bad branch {branch!r}")
     health = kv.get("health") or None
-    if health and not re.match(r"^https?://[A-Za-z0-9.:\[\]-]+(/[^\s]*)?$", health):
+    if health and not re.match(r"^https?://[A-Za-z0-9.:\[\]-]+(/[^\s]*)?\Z", health):
         raise RegistryError(f"line {lineno} ({pid}): bad health URL")
 
     dest = _clean_path(kv["dest"], (DEST_PREFIX,), "dest", lineno)

@@ -1352,3 +1352,9 @@ def test_snapshot_sizing_does_not_follow_links(live, tmp_path, monkeypatch):
     # sized from the newest (a link): the margin alone is needed
     _fake_free(monkeypatch, {str(live.backups): rootrel.SNAPSHOT_MARGIN})
     assert snap(live)
+
+
+def test_a_sha_with_a_trailing_newline_is_refused(world):
+    (world.art / "request.json").write_text(json.dumps({"id": "sample", "sha": SHA + "\n"}))
+    with pytest.raises(rootrel.RelError, match="sha must be 40"):
+        rootrel.activate("sample")

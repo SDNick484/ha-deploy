@@ -2,10 +2,12 @@
 import json
 import os
 import stat
+import threading
+import time
 
 import pytest
 
-from hadeploy import registry, status
+from hadeploy import jobs, registry, status
 
 REL = ('sample name="Sample" mode=release repo=example/app src=/srv/apps/app dest=/opt/sample '
        'service=sample user=sample health=http://127.0.0.1:8900/healthz')
@@ -137,3 +139,52 @@ def test_registry_summary_rejects_a_multi_line_name(p):
     with pytest.raises(ValueError):
         status.registry_summary({"sample": bad})
     assert not os.path.exists(os.path.join(status.STATUS_DIR, "registry.json"))
+
+
+def test_writes_at_the_same_time_lose_nothing(p, monkeypatch):
+    """A hold from the listener and a result from a job (or the poll, another process) each change
+    their own field, and each keeps the other's."""
+    real = status.read
+
+    def slow(project):
+        data = real(project)
+        time.sleep(0.05)                # widen the window between the read and the write
+        return data
+    monkeypatch.setattr(status, "read", slow)
+    errors = []
+
+    def writer(**fields):
+        try:
+            status.write(p, **fields)
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+    sha = "0123456789abcdef0123456789abcdef01234567"
+    hold = {"reason": "wait", "by": "ha", "at": "2026-12-03T10:00:00Z", "pr": None}
+    ts = [threading.Thread(target=writer, kwargs=kw) for kw in (
+        {"running": sha}, {"hold": hold}, {"bad": [sha]}, {"commits": 7})]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    got = real(p)
+    assert errors == []
+    assert (got["running"], got["hold"], got["bad"], got["commits"]) == (sha, hold, [sha], 7)
+
+
+def test_the_lock_file_cannot_be_opened_by_other_users(p, tmp_path):
+    status.write(p, commits=1)          # whoever can open it can hold the lock
+    lock = os.path.join(status.STATE_DIR, "sample", "status.lock")
+    assert stat.S_IMODE(os.stat(lock).st_mode) == 0o600
+
+
+def test_private_state_updates_at_the_same_time_lose_nothing(p, monkeypatch, tmp_path):
+    monkeypatch.setattr(jobs, "STATE_DIR", str(tmp_path / "state"))
+    real = jobs.StateStore.load
+
+    def slow(self):
+        data = real(self)
+        time.sleep(0.05)
+        return data
+    monkeypatch.setattr(jobs.StateStore, "load", slow)
+    ts = [threading.Thread(target=jobs.StateStore(p).update, kwargs={f"k{n}": n}) for n in range(4)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert real(jobs.StateStore(p)) == {f"k{n}": n for n in range(4)}

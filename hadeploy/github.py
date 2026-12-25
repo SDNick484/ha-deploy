@@ -25,8 +25,8 @@ MAX_PAGES = 20                      # 2000 check runs on one commit is something
 MAX_BODY = 8 * 1024 * 1024
 GREEN = ("success", "neutral", "skipped")
 TOKEN_REJECTED = "GitHub rejected the token (HTTP 401)"
-REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
-SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+\Z")
+SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 
 Fetch = Callable[[str, "str | None"], "tuple[int, object]"]     # (url, token) -> (status, parsed JSON or None)
 
