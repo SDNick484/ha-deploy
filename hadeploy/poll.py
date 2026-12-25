@@ -13,7 +13,8 @@ What is left has a candidate, the one commit this run judges and may deploy:
     candidate is on the project's bad list      nothing, and no older commit in its place
     project is held                             record the target, report; never deploy
     CI is not green (pending, failed, missing)  record why in the state file's `waiting`
-    GitHub did not answer usefully              wait; never deploy on an unknown answer
+    GitHub did not answer usefully              wait; never deploy on an unknown answer; from the
+                                                second run in a row, record that in `waiting`
     the PR carries the hold-deploy label        set a hold naming the PR; never deploy
     otherwise                                   release.deploy(candidate), and report what came back
 
@@ -404,13 +405,17 @@ class _Run:
             self.events.append(Event("stuck", p.id if p else None,
                                      {"reason": reason, "detail": _one_line(detail), **fields}))
 
-    def down(self, p: Project, detail: str) -> None:
-        """GitHub or the remote gave no usable answer: wait, and alarm after an hour of it."""
+    def down(self, p: Project, detail: str, st: dict | None = None) -> None:
+        """GitHub or the remote gave no usable answer: wait, and alarm after an hour of it. With `st`
+        (a commit is waiting for the answer) the state file says so from the second run in a row on,
+        so one missed answer changes nothing that is published."""
         ps = jobs.StateStore(p).load()
         since = ps.get("down_since")
         if _epoch(since) is None:
             since = _iso(self.now())
             self.keep(p, down_since=since)
+        elif st is not None:
+            self.wait(p, st, "github_unreachable", since)
         self.no(p, f"waiting, no usable answer ({detail})")
         if _age(since, self.now()) >= UNREACHABLE_AFTER:
             self.stuck(p, "github_unreachable", f"no usable answer from GitHub since {since}: {detail}")
@@ -604,10 +609,12 @@ class _Run:
             if detail == github.TOKEN_REJECTED:
                 self.stuck(None, "token_rejected", "GitHub rejected GITHUB_TOKEN (HTTP 401); "
                            "replace it in the env file, or remove it for public repositories")
+                self.wait(p, st, "token_rejected", since)
             else:
-                self.down(p, detail)
+                self.down(p, detail, st)
             return
-        self.up(p)
+        if ci != "green":                    # when it is, GitHub has one more question to answer
+            self.up(p)
         if ci == "failed":
             self.no(p, f"CI failed on {sha[:7]} ({detail})")
             self.wait(p, st, "ci_failed", since)
@@ -627,8 +634,9 @@ class _Run:
         log.info("%s: CI is green on %s (%s)", p.id, sha[:7], detail)
         known, pr = github.hold_label_pr(p.repo, sha, self.token, self.fetch)
         if not known:
-            self.down(p, "GitHub did not say whether the pull request is labelled")
+            self.down(p, "GitHub did not say whether the pull request is labelled", st)
             return
+        self.up(p)
         if pr is not None and hold is None:
             reason = f"pull request {pr} carries the {github.HOLD_LABEL} label"
             hold = ({"reason": reason, "by": "label", "at": _iso(t), "pr": pr} if self.dry else

@@ -22,6 +22,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Changed
 
+- A deploy that waits because GitHub does not answer, or rejects `GITHUB_TOKEN`, says so in `waiting` (`github_unreachable` or `token_rejected`), which `ha-deploy list` and the Home Assistant card show, and the poll log names the request limit.
 - In recipe mode, `npm ci`, `pip wheel`, and `test=` run as the project's own `deploy-build-<id>` user in a scratch copy of the commit, through the new root verb `build`, instead of as `deploy`, which holds the broker password, the GitHub token, and the deploy keys; a `test=` that needs `.git` or an untracked file of the checkout has to change, and `install.sh` writes the new doas rules.
 - The last lines a job printed are no longer published in the retained state, which every broker login can read; `PUBLISH_LOG=1` in the env file brings back the `log` attribute.
 - In release mode, the Home Assistant deploy button deploys only what the poll would: it is refused while the project is held or the commit is marked bad or not green, and the hold switch no longer lifts a hold set by `ha-deploy hold`, a label, or a failed rollback; use `ha-deploy run <id> deploy` and `ha-deploy release <id>` on the host.
@@ -46,6 +47,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 - `update.deploy_self` turns off once the update is installed: its state always carries a valid `release_url`, where a null one made Home Assistant reject the whole message and go on offering the old update.
 - The example phone alert in `docs/home-assistant.md` accepts only the known event kinds and never uses a field as the whole message, because any broker login can publish an event; paste it again if you use it.
 - The daily clean-up of old job logs runs as `deploy` instead of root, so a link in the log directory cannot make root delete files elsewhere.
+- The alert for an hour without an answer from GitHub is also sent when only the question about the `hold-deploy` label stays unanswered.
 - `deploy` checks GitHub's published SSH host keys, which now ship with ha-deploy, instead of trusting whatever key the first connection offers; another git host is still trusted on first use, and must offer an ed25519, ECDSA P-256, or RSA key.
 - The scratch of a build that left a very deep directory tree is removed, where the clean-up used to fail each time and leave the disk space in use.
 - A release-mode snapshot stops before it fills the disk, however large or sparse the app's files are, and the SQLite backup writes to a pipe, so the app's user never holds the snapshot file.

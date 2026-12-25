@@ -76,8 +76,11 @@ def _bad_args(repo: str, sha: str) -> bool:
 
 
 def _failure(status: int) -> str:
-    return TOKEN_REJECTED if status == 401 else ("no answer from GitHub" if status == 0
-                                                 else f"GitHub answered HTTP {status}")
+    if status == 401:
+        return TOKEN_REJECTED
+    if status in (403, 429):
+        return f"GitHub answered HTTP {status}, most often because the hourly request limit is used up"
+    return "no answer from GitHub" if status == 0 else f"GitHub answered HTTP {status}"
 
 
 def ci_state(repo: str, sha: str, required: tuple[str, ...], token: str | None,

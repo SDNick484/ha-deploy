@@ -160,7 +160,9 @@ No `deployed` event, no `stuck` event, and a new commit is not going out. A heal
    - CI pending, failed, or missing, or GitHub not answering: `waiting` in the state file says
      which. A run that GitHub cancelled because of a newer push counts as failed, or as missing when it
      had not started. It clears by itself when a later commit that changes only `ignore_paths` passes
-     the same checks; otherwise re-run the cancelled run on GitHub.
+     the same checks; otherwise re-run the cancelled run on GitHub. `github_unreachable` clears by itself.
+     When it comes back every hour, the request limit is used up: set `GITHUB_TOKEN`. `token_rejected`
+     needs a new token, or none.
 5. Is the poll paused on purpose? The line in `/etc/crontabs/deploy` may be commented out
    (README, "continuous deploys").
 
