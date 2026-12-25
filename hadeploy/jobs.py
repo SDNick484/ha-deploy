@@ -423,7 +423,8 @@ class Job:
                 self.log(f"  guard: {r}")
             if reasons:
                 raise StepFailed(f"{old[:7]}..{new[:7]} changes installer/dependency files; "
-                                 "run the repo's installer by hand once, then `ha-deploy baseline "
+                                 "run the repo's installer by hand once, from a clone that belongs to root "
+                                 f"(not from {self.p.src}, which deploy can change), then `ha-deploy baseline "
                                  f"{self.p.id}` (first: {reasons[0]})")
             raise StepFailed(f"{old[:7]}..{new[:7]} touches files the registry doesn't ship "
                              f"(first: {gaps[0]}); fix files= in projects.conf, run "

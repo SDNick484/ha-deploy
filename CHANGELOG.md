@@ -26,6 +26,8 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 - The release-mode `build` verb fetches the commit itself from the pinned `repo=` and `branch=`, as the new user `deploy-fetch`, and refuses a commit that is not on that branch, so an init script or a manifest can no longer come from the deploy user; run `install.sh` to create the user, and set `ssh_key=` for a private repository.
 - Each release-mode project's build runs as a user of its own, `deploy-build-<id>`, which the root helper creates, so a process or crontab one build leaves behind cannot reach another project's build.
 - The listener refuses to repeat an action on a project within 60 seconds of its end, and takes at most 20 commands an hour for each project, so a broker login cannot keep an app restarting; `status` and `ha-deploy run` are not limited.
+- A path counts as ignored only when the running release's `ignore_paths` lists it too, and never when it is `deploy/app.toml` or a file that manifest runs or installs, so a commit cannot get an untested earlier one deployed.
+- `install.sh` runs only from a checkout that belongs to root (`/usr/local/src/ha-deploy` in the README) and refuses one the deploy user could change, such as the `/srv/ops/ha-deploy` the README used to describe.
 - The poll judges and deploys the newest commit that changes something outside `ignore_paths`, so data commits on top of a code change no longer block its deploy (#32).
 - `binary_sensor.deploy_<oid>_update` of a release-mode project is off when the poll found that only `ignore_paths` changed, instead of on until the next deploy (#32).
 - Every MQTT client is built in one place (`hadeploy/mqttclient.py`), so `ha-deploy pub` honours `MQTT_TLS`, and a new `MQTT_CA` setting names a private CA file (#23).
@@ -39,6 +41,8 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 - An `MQTT_TLS` other than `0` or `1`, such as `true` or the shipped line with its comment, stops the listener instead of connecting in plain text, and `ha-deploy check` warns when the broker is on another machine and TLS is off.
 - Rejected MQTT messages write at most 30 short lines a minute to `listener.log`, and the log rotates at 10 MB as well as weekly, so a broker client cannot fill the disk.
 - A manual rollback in release mode snapshots the current data before it restores the older snapshot, so the writes made since the last deploy are no longer gone for good.
+- The check for a newer ha-deploy asks GitHub by URL and no longer runs git in the checkout `install.sh` ran from, which anyone could recreate when it was under `/tmp`.
+- `install.sh` runs its check as `deploy` in a session without root's terminal, and `ha-deploy doctor` warns when the kernel lets a program type into the terminal it runs in.
 - A code change whose CI run was cancelled by a newer push is deployed once a later commit that changes only `ignore_paths` has passed the checks it lacks, instead of waiting as `ci_failed` or `ci_missing` until someone re-runs it.
 - `install.sh` installs logrotate, checks the rotation config with `logrotate -d`, and warns when crond is not running, so the configured rotation runs (#20).
 - Every command a job runs stops at its time limit even when it prints nothing, a timed-out build's whole process group is killed, and processes a build leaves behind are killed when it ends (#24).

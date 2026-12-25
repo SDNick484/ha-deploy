@@ -30,6 +30,8 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "PROC", str(tmp_path / "proc"))
     monkeypatch.setattr(cli, "CRONTAB", str(tmp_path / "crontab"))
     monkeypatch.setattr(cli, "LOGROTATE_PATH", str(tmp_path / "sbin"))
+    monkeypatch.setattr(cli, "TIOCSTI", str(tmp_path / "tiocsti"))
+    (tmp_path / "tiocsti").write_text("0\n")
     monkeypatch.setenv("PATH", str(tmp_path / "bin"))
     return tmp_path
 
@@ -343,12 +345,12 @@ def test_doctor_prints_one_line_per_check_and_exits_1_on_a_fail(world, monkeypat
     assert cli.cmd_doctor() == 1                         # no crond, no crontab, no heartbeat here
     out = capsys.readouterr().out
     for name in ("config", "crond", "crontab", "heartbeat", "outbox", "build lock", "logrotate",
-                 "github token", "project sample", "project other"):
+                 "terminal", "github token", "project sample", "project other"):
         assert f"  {name}: " in out
     levels = [ln.split()[0] for ln in out.splitlines() if ln.split()[0] in ("OK", "WARN", "FAIL")]
-    assert levels == ["WARN", "FAIL", "FAIL", "FAIL", "OK", "OK", "WARN", "OK", "WARN", "WARN"]
+    assert levels == ["WARN", "FAIL", "FAIL", "FAIL", "OK", "OK", "WARN", "OK", "OK", "WARN", "WARN"]
     assert "ghp_" not in out and "SECRETVALUE" not in out
-    assert out.splitlines()[-1] == "10 checks: 3 failed, 4 warnings"
+    assert out.splitlines()[-1] == "11 checks: 3 failed, 4 warnings"
 
 
 def test_doctor_exits_0_when_nothing_failed(world, monkeypatch, capsys):
@@ -439,3 +441,23 @@ def test_list_table_with_only_recipe_projects_is_unchanged(world, capsys):
     assert cli.cmd_list(projects) == 0
     out = capsys.readouterr().out.splitlines()
     assert len(out) == 2 and out[0].startswith("project            recipe checkout deployed origin   behind dirty")
+
+
+# ---------------------------------------------------------------- typing into root's terminal
+
+@pytest.mark.parametrize("value, level", [("1\n", "WARN"), ("0\n", "OK")])
+def test_doctor_warns_when_the_kernel_lets_a_process_type_into_its_terminal(world, monkeypatch, value, level):
+    path = world / "legacy_tiocsti"
+    path.write_text(value)
+    monkeypatch.setattr(cli, "TIOCSTI", str(path))
+    [(got, detail)] = [(lv, d) for lv, name, d in cli.doctor_results({}, {}, T0) if name == "terminal"]
+    assert got == level and (level == "OK" or "dev.tty.legacy_tiocsti=0" in detail)
+
+
+@pytest.mark.parametrize("kernel, level", [("6.1.0-13-amd64", "WARN"), ("5.15.0", "WARN"), ("6.2.0", "OK"),
+                                           ("6.12.1-lts", "OK"), ("odd", "OK")])
+def test_doctor_warns_about_a_kernel_too_old_for_the_setting(world, monkeypatch, kernel, level):
+    monkeypatch.setattr(cli, "TIOCSTI", str(world / "missing"))
+    monkeypatch.setattr(cli.os, "uname", lambda: types.SimpleNamespace(release=kernel))
+    [got] = [lv for lv, name, _ in cli.doctor_results({}, {}, T0) if name == "terminal"]
+    assert got == level

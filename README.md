@@ -29,8 +29,9 @@ take a global lock, so only one build runs at a time on the 2-core container.
 **Installer guard.** HA only ships application code. If the diff from the deployed commit
 touches `installer/`, `deploy/`, `install/`, `ops/`, Python requirements, `pyproject.toml`
 dependencies (wheel/copy) or Node dependencies (copy), or adds a new top-level module that
-isn't in `files=`, the job fails and tells you to run the repo's own installer once by hand,
-then `ha-deploy baseline <id> --sha HEAD`.
+isn't in `files=`, the job fails and tells you to run the repo's own installer once by hand, from a
+clone that belongs to root and not from the checkout `deploy` owns, then
+`ha-deploy baseline <id> --sha HEAD`.
 
 For `copy` and `node` the guard also checks the registry, because only the entries in
 `files=` are archived. A shippable top-level entry that `files=` doesn't list (a `.py`,
@@ -100,7 +101,7 @@ ha-deploy itself is behind a green `main` (see [Knowing when ha-deploy is behind
 
 | path | owner | what |
 |---|---|---|
-| `/srv/ops/ha-deploy` | deploy | this repo |
+| `/usr/local/src/ha-deploy` | root | this repo, the checkout `install.sh` runs from; it refuses one that another user could change |
 | `/opt/ha-deploy/{lib,bin,venv}` | root | installed code |
 | `/opt/ha-deploy/COMMIT` | root 0644 | written by `install.sh`: the commit it installed from (SHA, checkout path, and `owner/name`, one per line); absent when the checkout was dirty or not a GitHub clone |
 | `/etc/ha-deploy/projects.conf` | root 0644 | registry |
@@ -416,16 +417,22 @@ command then cross the network in plain text.
 ## Install / upgrade
 
 ```sh
-# first install: bootstrap from any checkout (creates the deploy user and /srv/{apps,mcp,steam,ops}),
-# then keep the long-lived checkout under /srv/ops, owned by deploy
-git clone https://github.com/SDNick484/ha-deploy /tmp/ha-deploy && sh /tmp/ha-deploy/install.sh
-su -s /bin/sh deploy -c 'git clone https://github.com/SDNick484/ha-deploy /srv/ops/ha-deploy'
+# first install, as root, from a checkout that belongs to root (creates the deploy user and
+# /srv/{apps,mcp,steam,ops}); keep the checkout for upgrades
+git clone https://github.com/SDNick484/ha-deploy /usr/local/src/ha-deploy
+sh /usr/local/src/ha-deploy/install.sh
 su -s /bin/sh deploy -c 'ha-deploy list'
 su -s /bin/sh deploy -c 'ha-deploy baseline <id>'   # per project, once
 ```
 
-Upgrading ha-deploy itself: `su -s /bin/sh deploy -c 'git -C /srv/ops/ha-deploy pull --ff-only'`
-then `sh /srv/ops/ha-deploy/install.sh` as root. (ha-deploy never deploys itself from HA.)
+Upgrading ha-deploy itself, as root: `git -C /usr/local/src/ha-deploy pull --ff-only`, then
+`sh /usr/local/src/ha-deploy/install.sh`. (ha-deploy never deploys itself from HA.)
+
+The checkout belongs to root because root runs what is in it. `deploy` runs code from app
+repositories, so a checkout it owns could be changed by one of them, and `install.sh` refuses it.
+Earlier versions of this page kept the checkout in `/srv/ops/ha-deploy`, owned by `deploy`: do not
+run `install.sh` from there again, clone it as root as above, and delete the old one.
+
 A first install copies `conf/projects.conf.example` to `/etc/ha-deploy/projects.conf`: every line
 in it is a commented-out example, so a new host starts with no projects. `install.sh` never
 overwrites that file afterwards. Set `MQTT_HOST` and `MQTT_PASSWORD` in
@@ -438,8 +445,8 @@ changed in each one. Until a tag exists, `main` is the only version to install. 
 version, check it out in the checkout before running `install.sh`:
 
 ```sh
-su -s /bin/sh deploy -c 'git -C /srv/ops/ha-deploy fetch --tags && git -C /srv/ops/ha-deploy checkout v<version>'
-sh /srv/ops/ha-deploy/install.sh
+git -C /usr/local/src/ha-deploy fetch --tags && git -C /usr/local/src/ha-deploy checkout v<version>
+sh /usr/local/src/ha-deploy/install.sh
 ```
 
 A checkout of a tag is detached, so `git pull --ff-only` stops working there. To go back to `main`,
@@ -451,8 +458,8 @@ The device has one `update` entity, `update.deploy_self`. It shows the installed
 `main` has a newer commit whose checks all passed, that commit as the available version, with a link
 to the GitHub compare view. It never installs anything: it has no Install button, no command topic,
 and nothing in ha-deploy runs `git pull` or `install.sh` for you. Its root helper is the code `doas`
-trusts, so upgrading it stays your decision: `git pull --ff-only` as deploy, then `sh install.sh`
-as root, as above.
+trusts, so upgrading it stays your decision: `git pull --ff-only`, then `sh install.sh`, both as root, as
+above.
 
 How it knows:
 
@@ -461,8 +468,8 @@ How it knows:
   A checkout with local changes, or one that is not a git clone of a GitHub repository, writes no
   file and removes an older one, and the entity then shows unknown instead of guessing. A file the
   deploy user could write is never read.
-- Once per poll run (not per project) the poll runs a read-only `git ls-remote origin refs/heads/main`
-  in that checkout and, when the head is not what is installed, asks GitHub whether its checks all
+- Once per poll run (not per project) the poll runs a read-only `git ls-remote` on
+  `https://github.com/<owner>/<name>`, without a login and never in that checkout, and, when the head is not what is installed, asks GitHub whether its checks all
   passed (with `GITHUB_TOKEN` when one is set). A green head is asked about once; any other answer
   at most once an hour per head, so a rate limit costs nothing. An unreachable remote or GitHub is
   "unknown", never "update available", and a failure here never stops the apps' deploys or the
@@ -489,7 +496,9 @@ world-readable on purpose and carries no tokens or paths. The id `self` is reser
 ## Add a project
 
 1. Clone it as deploy: `su -s /bin/sh deploy -c 'git clone https://github.com/<owner>/<repo> /srv/<group>/<repo>'`
-2. Install it once with its own installer, so `/opt/<name>`, its user and its OpenRC service exist.
+2. Install it once with its own installer, so `/opt/<name>`, its user and its OpenRC service exist. If
+   that installer needs root, run it from a second clone that belongs to root (for example in
+   `/usr/local/src/<repo>`), never from the one `deploy` owns: whatever runs as `deploy` can change that.
 3. Add one line to `/etc/ha-deploy/projects.conf` (see `conf/projects.conf.example`). For
    `copy`/`node`, `files=` must list every top-level module and asset the repo ships; anything
    deliberately not deployed goes in `noship=`.

@@ -59,8 +59,8 @@ class Probe:
             raise self.commit_error
         return self.installed
 
-    def remote_head(self, checkout):
-        self.asked.append(checkout)
+    def remote_head(self, repo):
+        self.asked.append(repo)
         if self.head_error:
             raise self.head_error
         return self.head
@@ -145,26 +145,50 @@ def git(cwd, *args, check=True):
                           text=True).stdout.strip()
 
 
-def test_remote_head_reads_main_on_origin_without_fetching(world):
-    origin, work, clone = (world.tmp / n for n in ("origin.git", "work", "clone"))
+@pytest.fixture
+def github_mirror(world, monkeypatch):
+    """https://github.com/ is a directory of this test, through git's own `insteadOf`."""
+    base = world.tmp / "github"
+    origin, work = base / f"{REPO}.git", world.tmp / "work"
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
     subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
     (work / "a").write_text("a\n")
     git(work, "add", "-A")
     git(work, "commit", "-q", "-m", "A")
     git(work, "push", "-q", str(origin), "main")
-    subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True)
-    assert selfupdate.remote_head(str(clone)) == git(work, "rev-parse", "HEAD")
+    home = world.tmp / "home"
+    home.mkdir()
+    (home / ".gitconfig").write_text(f'[url "{base}/"]\n\tinsteadOf = https://github.com/\n'
+                                     "[safe]\n\tdirectory = *\n")
+    monkeypatch.setattr(selfupdate, "STATE_DIR", str(home))
+    return types.SimpleNamespace(origin=origin, work=work)
+
+
+def test_remote_head_reads_main_of_the_recorded_repository(github_mirror):
+    work = github_mirror.work
+    assert selfupdate.remote_head(REPO) == git(work, "rev-parse", "HEAD")
     (work / "a").write_text("b\n")
     git(work, "commit", "-q", "-am", "B")
-    git(work, "push", "-q", str(origin), "main")
-    assert selfupdate.remote_head(str(clone)) == git(work, "rev-parse", "HEAD")
-    assert git(clone, "rev-parse", "HEAD") != git(work, "rev-parse", "HEAD")   # nothing was pulled
+    git(work, "push", "-q", str(github_mirror.origin), "main")
+    assert selfupdate.remote_head(REPO) == git(work, "rev-parse", "HEAD")
     with pytest.raises(RuntimeError):
-        selfupdate.remote_head(str(world.tmp / "elsewhere"))
-    git(clone, "remote", "set-url", "origin", str(world.tmp / "gone.git"))
-    with pytest.raises(RuntimeError):
-        selfupdate.remote_head(str(clone))
+        selfupdate.remote_head("example/gone")
+
+
+def test_the_check_never_uses_the_recorded_checkout(world, github_mirror, monkeypatch):
+    """Whoever recreates that path owns its git config, and git runs programs a config names."""
+    checkout, ran = world.tmp / "tmp-checkout", world.tmp / "ran"
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    git(checkout, "config", "remote.origin.url", "ssh://git@github.com/example/app")
+    git(checkout, "config", "core.sshCommand", f"touch {ran}; false")
+    (world.tmp / "COMMIT").write_text(f"{INSTALLED}\n{checkout}\n{REPO}\n")
+    os.chmod(world.tmp / "COMMIT", 0o644)
+    monkeypatch.setattr(selfupdate, "TRUSTED_UID", os.getuid())
+    monkeypatch.chdir(checkout)
+    head = git(github_mirror.work, "rev-parse", "HEAD")
+    world.gh.runs[head] = GREEN
+    r = selfupdate.check(selfupdate.Probe(), TOKEN, world.gh, lambda: 0.0, {})
+    assert not ran.exists() and r == selfupdate.Result("behind", INSTALLED, head)
 
 
 # ---------------------------------------------------------------- the check
@@ -172,7 +196,7 @@ def test_remote_head_reads_main_on_origin_without_fetching(world):
 def test_a_green_head_that_is_not_installed_is_behind(world):
     r = world.check()
     assert r == selfupdate.Result("behind", INSTALLED, HEAD)
-    assert world.probe.asked == [CHECKOUT]
+    assert world.probe.asked == [REPO]
     assert set(world.gh.tokens) == {TOKEN}
 
 
@@ -406,7 +430,7 @@ def test_the_check_runs_once_per_run_not_once_per_project(run):
     run.heads["other"] = INSTALLED
     poll.run_once({"sample": run.p, "other": run.p2}, {}, remote_head=lambda pr: run.heads[pr.id],
                   deploy=None, fetch=run.gh, now=lambda: run.t[0], self_probe=run.probe)
-    assert run.probe.asked == [CHECKOUT]
+    assert run.probe.asked == [REPO]
 
 
 def test_a_failing_check_leaves_the_apps_and_the_heartbeat_alone(run, caplog):
@@ -466,7 +490,7 @@ def test_the_check_installs_nothing(run, monkeypatch):
     calls = []
     monkeypatch.setattr(selfupdate.subprocess, "run", lambda cmd, **kw: (
         calls.append(cmd), types.SimpleNamespace(returncode=0, stdout=f"{HEAD}\trefs/heads/main\n"))[1])
-    assert selfupdate.remote_head(CHECKOUT) == HEAD
+    assert selfupdate.remote_head(REPO) == HEAD
     assert [c[c.index("ls-remote")] for c in calls] == ["ls-remote"]
     assert not {"pull", "fetch", "merge", "reset", "checkout", "clone"} & set(calls[0])
 

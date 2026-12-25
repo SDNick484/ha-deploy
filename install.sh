@@ -1,6 +1,8 @@
 #!/bin/sh
 # Install or upgrade ha-deploy on an Alpine host (OpenRC). Run as root from a checkout:
-#   cd /srv/ops/ha-deploy && sh install.sh
+#   git clone https://github.com/SDNick484/ha-deploy /usr/local/src/ha-deploy
+#   sh /usr/local/src/ha-deploy/install.sh
+# The checkout must belong to root: it refuses one that the deploy user, or anyone else, could change.
 # Safe to re-run: keeps /etc/ha-deploy/{ha-deploy.env,projects.conf}, state and logs.
 #
 # Layout:
@@ -35,7 +37,21 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 [ -f /etc/alpine-release ] || die "this installer is for Alpine"
 [ -f "$HERE/hadeploy/__init__.py" ] || die "run from an ha-deploy checkout"
 [ -x /sbin/rc-service ] || die "/sbin/rc-service not found"
-cd /   # every `su deploy` below must start somewhere deploy can enter (not /root)
+# What is here becomes the code doas runs as root. This cannot protect a run whose install.sh was
+# already changed; it is here so that such a checkout is never the one in use.
+untrusted() {
+	die "$1 can be changed by a user other than root, so root must not install from here. Use a checkout of root's own:
+    git clone https://github.com/SDNick484/ha-deploy /usr/local/src/ha-deploy && sh /usr/local/src/ha-deploy/install.sh"
+}
+bad=$(find "$HERE" \( ! -user root -o ! -type l \( -perm -0020 -o -perm -0002 \) \) | head -n 1)
+[ -z "$bad" ] || untrusted "$bad"
+up=$HERE
+while [ "$up" != / ]; do
+	up=$(dirname "$up")
+	# In a sticky directory, such as /tmp, only its owner can rename or remove what root made.
+	[ -n "$(find "$up" -maxdepth 0 -user root \( -perm -1000 -o ! -perm -0020 ! -perm -0002 \))" ] || untrusted "$up"
+done
+cd /   # what runs as deploy below must start somewhere deploy can enter (not /root)
 
 say "Packages"
 apk add --no-cache python3 py3-pip git doas sqlite openssh-client su-exec logrotate >/dev/null </dev/null
@@ -184,7 +200,13 @@ say "doas rules"
 "$PREFIX/bin/ha-deploy-root" sync-doas
 
 say "Checks (as deploy)"
-su -s /bin/sh deploy -c "cd / && HOME=/var/lib/ha-deploy $PREFIX/bin/ha-deploy check" || echo "    (fix the items above, then: rc-service ha-deploy restart)"
+# In a session of its own, with no way to this terminal: what runs as deploy could otherwise type into
+# root's shell, or read what root types next. The substitution keeps the exit status.
+if CHECKED=$(HOME=/var/lib/ha-deploy setsid su-exec deploy "$PREFIX/bin/ha-deploy" check </dev/null 2>&1); then
+	printf '%s\n' "$CHECKED"
+else
+	printf '%s\n' "$CHECKED" "    (fix the items above, then: rc-service ha-deploy restart)"
+fi
 
 rc-update add ha-deploy default >/dev/null 2>&1 || true
 if grep -q '^MQTT_PASSWORD=.' "$ETC/ha-deploy.env" && grep -q '^MQTT_HOST=.' "$ETC/ha-deploy.env"; then
