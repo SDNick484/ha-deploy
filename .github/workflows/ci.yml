@@ -21,7 +21,7 @@ jobs:
     steps:
       - name: Install git and mosquitto (the end-to-end tests skip without mosquitto)
         run: apk add --no-cache git mosquitto
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install test dependencies
         run: pip install --root-user-action=ignore pytest paho-mqtt==2.1.0
       - name: Run the tests
@@ -33,7 +33,7 @@ jobs:
     name: lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Lint the Python (rules and line length are in pyproject.toml)
         run: pipx run ruff==0.17.6 check .
       - name: Lint the shell
@@ -49,6 +49,6 @@ jobs:
     # Runs on the runner itself, not in a `container:`, because it starts its own container.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Drive adopt, deploy, and a rolled-back deploy in Alpine
         run: docker run --rm -v "$PWD":/src:ro alpine:3.24 sh /src/tests/container/run.sh

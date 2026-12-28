@@ -23,6 +23,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Changed
 
+- CI: every GitHub Action is pinned to the commit of its release, and Dependabot's weekly updates to them arrive as one grouped pull request.
 - A deploy that waits because GitHub does not answer, or rejects `GITHUB_TOKEN`, says so in `waiting` (`github_unreachable` or `token_rejected`), which `ha-deploy list` and the Home Assistant card show, and the poll log names the request limit.
 - In recipe mode, `npm ci`, `pip wheel`, and `test=` run as the project's own `deploy-build-<id>` user in a scratch copy of the commit, through the new root verb `build`, instead of as `deploy`, which holds the broker password, the GitHub token, and the deploy keys; a `test=` that needs `.git` or an untracked file of the checkout has to change, and `install.sh` writes the new doas rules.
 - The last lines a job printed are no longer published in the retained state, which every broker login can read; `PUBLISH_LOG=1` in the env file brings back the `log` attribute.
