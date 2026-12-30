@@ -14,6 +14,7 @@ ROOT_TMP = "/var/lib/ha-deploy-root"      # root-owned 0700: promote staging
 BACKUP_DIR = "/var/backups/ha-deploy"     # root-owned: pre-deploy DB snapshots
 DOAS_RULES = "/etc/doas.d/ha-deploy.conf"
 RC_SERVICE = "/sbin/rc-service"
+DOCKER = "/usr/bin/docker"                # run by the root helper only (see hadeploy/rootcompose.py)
 ROOT_HELPER = f"{PREFIX}/bin/ha-deploy-root"
 # Written by install.sh, as root: the commit this install came from (see hadeploy/selfupdate.py).
 COMMIT_FILE = f"{PREFIX}/COMMIT"

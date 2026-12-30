@@ -26,6 +26,12 @@
 #        comma separated, default /var/lib/<basename of dest>>  checks="<CI check>,<CI check>"
 #        (names may contain spaces). recipe=, files=, noship=, venv=, guard= and db_dir= are
 #        not allowed in release mode.
+#
+# mode=compose  report when a newer image is available for a Docker Compose installation. Nothing is
+#        pulled or restarted (see "Compose projects" in the README). Its keys, and no others:
+#        compose=<absolute path of the compose file>  health=<loopback URL>  services=<Compose
+#        service names, comma separated, default all>. The file, its directory, and a .env beside
+#        it must belong to root and not be writable by group or others.
 
 # ---------------------------------------------------------------- recipe mode (deploy from HA buttons)
 #notes       name="Notes"       recipe=copy  src=/srv/apps/notes       dest=/opt/notes       service=notes       db_dir=/var/lib/notes  health=http://127.0.0.1:8801/healthz  files="app.py templates static"  noship="dev_tool.py"
@@ -36,3 +42,6 @@
 
 # ---------------------------------------------------------------- release mode (every green merge to main)
 #sample      name="Sample"      mode=release repo=example/app  src=/srv/apps/app  dest=/opt/sample  service=sample  user=sample  health=http://127.0.0.1:8900/healthz  checks="test (3.12),test (3.13)"
+
+# ---------------------------------------------------------------- compose mode (report newer images only)
+#box         name="Box"         mode=compose compose=/opt/box/compose.yaml  health=http://127.0.0.1:8901/healthz

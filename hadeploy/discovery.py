@@ -9,6 +9,10 @@ and automations can rely on them: button.deploy_<oid>_<action>,
 sensor.deploy_<oid>_status|commit|last_run, binary_sensor.deploy_<oid>_update,
 and for release mode switch.deploy_<oid>_hold and sensor.deploy_<oid>_result.
 
+A compose project (mode=compose) gets two entities and no buttons: sensor.deploy_<oid>_status, the state of
+its containers, and update.deploy_<oid>, which shows when a newer image is available. That one has no command
+topic either.
+
 The device also has one `update` entity for ha-deploy itself, update.deploy_self: it shows when
 `main` has a green commit that is not installed, and it has no command topic, so Home Assistant
 offers no Install button (see hadeploy/selfupdate.py).
@@ -73,7 +77,43 @@ def hold_command_topic(base: str, pid: str) -> str:
     return f"{base}/{pid}/hold/set"
 
 
+def compose_components(p: Project, base: str, device_id: str = DEVICE_ID) -> dict[str, dict]:
+    """Both entities read the one retained state and have all of it as attributes. Home Assistant refuses an
+    update message with a null version or a key it does not know, so the template picks the three it takes,
+    and it cannot be told that a version is not known any more: while the state is unknown the update entity
+    is unavailable, which is never "up to date"."""
+    state_t = state_topic(base, p.id)
+    return {
+        f"{p.oid}_status": {
+            "p": "sensor", "name": f"{p.name} status", "icon": "mdi:docker",
+            "unique_id": f"{device_id}_{p.oid}_status",
+            "default_entity_id": f"sensor.deploy_{p.oid}_status",
+            "dev_cla": "enum", "ops": list(status.CONTAINER_STATUSES),
+            # "None" is the MQTT sensor's own marker for "no value" (could not be inspected) -> unknown
+            "stat_t": state_t, "val_tpl": "{{ value_json.status if value_json.status else 'None' }}",
+            "json_attr_t": state_t,
+        },
+        # not <oid>_update, which is a binary sensor's while a project is in another mode
+        f"{p.oid}_image_update": {
+            "p": "update", "name": f"{p.name} image", "icon": "mdi:docker",
+            "unique_id": f"{device_id}_{p.oid}_image_update",
+            "default_entity_id": f"update.deploy_{p.oid}",
+            "stat_t": state_t, "json_attr_t": state_t,
+            "val_tpl": "{% if value_json.installed_version and value_json.latest_version %}"
+                       "{{ {'installed_version': value_json.installed_version, "
+                       "'latest_version': value_json.latest_version, 'title': value_json.title} | to_json }}"
+                       "{% else %}{}{% endif %}",
+            "avty": [{"t": f"{base}/availability"},
+                     {"t": state_t, "val_tpl": "{{ 'online' if value_json.installed_version and "
+                                               "value_json.latest_version else 'offline' }}"}],
+            "avty_mode": "all",
+        },
+    }
+
+
 def components(p: Project, base: str, device_id: str = DEVICE_ID) -> dict[str, dict]:
+    if p.mode == "compose":
+        return compose_components(p, base, device_id)
     state_t = state_topic(base, p.id)
     out: dict[str, dict] = {}
     for a in ACTIONS:

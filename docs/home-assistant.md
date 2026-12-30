@@ -12,14 +12,15 @@ default; use your `BASE_TOPIC` if you changed it).
 | `rollback_failed` | the rollback did not end healthy; the app is held for a person | `high` |
 | `failed_before_switch` | a deploy failed before anything was switched (the build, usually); the old release never stopped | `normal` |
 | `stale_hold` | an app has been held for 3 days while its branch has a newer commit; repeated every 24 hours | `normal` |
+| `image_available` | a tag that a compose project uses points at a newer image; once for each image and digest | `normal` |
 | `stuck` | the deployer needs a person (GitHub unreachable for an hour, a rejected token, CI pending for 2 hours, a manifest outside its pins, a dirty checkout, a lock held for 30 minutes); repeated at most every 24 hours per reason | `normal` |
 
 The topic is `<base>/<id>/event`, or `<base>/deployer/event` when the problem is the deployer's
-own (no project). The payload is JSON with exactly these keys, and nothing else is ever added:
+own (no project). The payload is JSON with exactly these keys:
 
 | key | meaning |
 |---|---|
-| `kind` | one of the five kinds above |
+| `kind` | one of the six kinds above |
 | `project` | the project id, or `null` for the deployer |
 | `name` | the project's display name, or `ha-deploy` |
 | `sha7` | the first 7 characters of the commit concerned, or `null` |
@@ -29,6 +30,14 @@ own (no project). The payload is JSON with exactly these keys, and nothing else 
 | `log` | path of the job log on the deploy host, or `null` |
 | `priority` | `normal` or `high` (only `rollback_failed` is `high`) |
 | `at` | when the event was published, UTC, `2026-12-03T10:00:00Z` form |
+
+An `image_available` payload has three more, and no other kind has them:
+
+| key | meaning |
+|---|---|
+| `image` | the image reference as the compose file has it, for example `ghcr.io/example/app:latest` |
+| `installed` | the digest that runs, as `sha256:` and 12 digits |
+| `available` | the digest the tag points at now, in the same form |
 
 No config value, token, or health response body is ever in a payload.
 
@@ -41,7 +50,7 @@ tools, Actions, search for `notify.mobile_app`).
 
 ```yaml
 alias: Deploy events
-description: Tell my phone when a deploy was rolled back, a rollback failed, or the deployer is stuck.
+description: Tell my phone when a deploy was rolled back, a rollback failed, a newer image is there, or the deployer is stuck.
 mode: queued
 max: 10
 triggers:
@@ -51,7 +60,7 @@ conditions:
   - condition: template
     value_template: >-
       {{ trigger.payload_json is mapping and trigger.payload_json.kind in
-      ['rolled_back', 'rollback_failed', 'failed_before_switch', 'stale_hold', 'stuck'] }}
+      ['rolled_back', 'rollback_failed', 'failed_before_switch', 'stale_hold', 'stuck', 'image_available'] }}
 actions:
   - variables:
       e: "{{ trigger.payload_json }}"
@@ -60,11 +69,13 @@ actions:
         {% elif e.kind == 'rollback_failed' %}{{ e.name }}: ROLLBACK FAILED
         {% elif e.kind == 'failed_before_switch' %}{{ e.name }}: deploy failed, old release still running
         {% elif e.kind == 'stale_hold' %}{{ e.name }} has been held for days
+        {% elif e.kind == 'image_available' %}{{ e.name }}: a newer image is available
         {% else %}{{ e.name }} needs attention{% endif %}
       message: >-
         {% set parts = [] %}
         {% if e.sha7 %}{% set parts = parts + ['commit ' ~ e.sha7] %}{% endif %}
         {% if e.previous7 %}{% set parts = parts + ['still on ' ~ e.previous7] %}{% endif %}
+        {% if e.image %}{% set parts = parts + ['image ' ~ e.image] %}{% endif %}
         {% if e.step %}{% set parts = parts + ['failed at ' ~ e.step] %}{% endif %}
         {% if e.reason %}{% set parts = parts + ['reason: ' ~ e.reason] %}{% endif %}
         {{ parts | join(', ') if parts else 'see the deploy log' }}
@@ -94,7 +105,7 @@ actions:
 ```
 
 Any login on the broker can publish to this topic, so an alert is a hint to look, not proof: check
-`ha-deploy list` on the host before you act on one. The condition lets only the five known kinds
+`ha-deploy list` on the host before you act on one. The condition lets only the six known kinds
 through, and no field is ever the whole message, because the Home Assistant app treats some message
 texts, such as `clear_notification`, as commands.
 
@@ -148,6 +159,43 @@ After the listener restarts, or when Home Assistant restarts, both are republish
 
 Give the entities the `deploy` label like the buttons and add them to your dashboard. A hold
 reminder (`stale_hold`) comes through the automation above after 3 days, and every 24 hours after.
+
+# Home Assistant: compose projects
+
+A project in `mode=compose` (see the README, "Compose projects") has two entities and no buttons, no hold
+switch, and no command topic. Nothing in Home Assistant can pull an image or restart its containers.
+
+| entity | what it is |
+|---|---|
+| `update.deploy_<oid>` | on when the tag of an image points at a newer one. `installed_version` and `latest_version` are digests, `sha256:` and 12 digits; with several services, those of the first one that is behind. It has no Install button. It is unavailable while the images could not be compared, for example because the registry did not answer: the reason is in the status sensor's attributes. |
+| `sensor.deploy_<oid>_status` | the containers: `running`, `unhealthy`, or `stopped`; unknown when the project could not be inspected, and `error` then says why |
+
+Both have the whole retained state (`<base>/<id>/state`) as attributes: `image_state` (`behind`, `current`,
+`pinned`, or `unknown`), `health` (the HTTP status of the registry line's `health=`, or `no answer`) and
+`healthy`, `error`, and `services`, a list with the `name`, `image`, `state`, `reason`, `note`, `installed`,
+`local`, and `available` digest, `container` state, and container `health` of each service. A `note` on a
+version tag says that only a change of that tag is reported, not a newer version. A poll run republishes the
+state when something in it changed, and the listener does when it or Home Assistant starts.
+
+The new image also arrives as an `image_available` event through the automation above; paste it again if you
+added it before this kind existed. A card for one project:
+
+```yaml
+type: vertical-stack
+cards:
+  - type: entities
+    title: Sample
+    entities:
+      - entity: sensor.deploy_sample_status
+      - entity: update.deploy_sample
+  - type: markdown
+    content: >-
+      {% for s in state_attr('sensor.deploy_sample_status', 'services') or [] %}
+
+      **{{ s.name }}** {{ s.image }}: {{ s.state }}{{ ' (' ~ s.reason ~ ')' if s.reason else '' }}
+
+      {% endfor %}
+```
 
 # Home Assistant: a dashboard card
 

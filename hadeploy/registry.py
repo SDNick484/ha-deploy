@@ -19,6 +19,15 @@ the manifest is checked against; only the root-owned registry can widen them.
             spaces), branch, test, ssh_key
   Rejected: recipe, files, noship, venv, guard, db_dir (they belong to recipe mode)
 
+Compose mode (mode=compose) watches a Docker Compose installation and reports when a newer image is
+available for it (hadeploy/compose.py). Nothing is deployed, so it has no checkout and no destination.
+  Required: name, compose (absolute path of the compose file)
+  Optional: health (a loopback URL), services (comma separated Compose service names; default all)
+  Rejected: every other key
+The compose file decides what runs as root in the container engine, so it, its directory, and a .env
+beside it must belong to root and be writable by root only. `load` checks that (Project.refused says what
+is wrong, and only that project is affected), and the root helper checks it again on every call.
+
 The root helper reads this file too, so every path is checked against the
 fixed prefixes below; a registry line can never point root at /etc or /root.
 """
@@ -27,7 +36,8 @@ from __future__ import annotations
 import os
 import re
 import shlex
-from dataclasses import dataclass, field
+import stat
+from dataclasses import dataclass, field, replace
 
 from . import REGISTRY
 
@@ -36,12 +46,18 @@ SVC_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
 FILE_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]*\Z")  # top-level entries only
 BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}\Z")
 RECIPES = ("copy", "node", "wheel")
-MODES = ("recipe", "release")
+MODES = ("recipe", "release", "compose")
 KNOWN_KEYS = {"name", "src", "recipe", "service", "dest", "files", "health",
               "branch", "db_dir", "venv", "test", "ssh_key", "guard", "noship",
-              "mode", "repo", "user", "data", "checks"}
+              "mode", "repo", "user", "data", "checks", "compose", "services"}
 RELEASE_ONLY_KEYS = ("repo", "user", "data", "checks")
 RECIPE_ONLY_KEYS = ("recipe", "files", "noship", "venv", "guard", "db_dir")
+COMPOSE_KEYS = ("mode", "name", "compose", "health", "services")      # all that mode=compose takes
+COMPOSE_ONLY_KEYS = ("compose", "services")
+COMPOSE_FILE_RE = re.compile(r"^/[A-Za-z0-9._/-]+\.ya?ml\Z")
+COMPOSE_SERVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
+LOOPBACK_RE = re.compile(r"^https?://(?:127(?:\.[0-9]{1,3}){3}|localhost|\[::1\])(?::[0-9]{1,5})?(?:/[^\s]*)?\Z")
+ROOT_UID = 0                              # who a compose file must belong to
 REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+\Z")
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}\Z")
 RESERVED_USERS = ("root", "deploy", "deploy-build", "deploy-fetch")     # and deploy-build-*, see reserved_user
@@ -80,6 +96,9 @@ class Project:
     user: str | None = None                   # release mode: the service user the manifest must name
     data: tuple[str, ...] = ()                # release mode: data directories under /var/lib/
     checks: tuple[str, ...] = ()              # release mode: CI check names that must have passed
+    compose: str = ""                         # compose mode: the compose file (recipe, src, and dest mean nothing there)
+    compose_services: tuple[str, ...] = ()    # compose mode: the services to look at, () for every one
+    refused: str | None = None                # compose mode: why the compose file is not trusted (set by load)
 
     @property
     def oid(self) -> str:
@@ -108,6 +127,60 @@ def reserved_user(user: str) -> bool:
     return user in RESERVED_USERS or user.startswith("deploy-build-")
 
 
+def compose_problem(path: str, *, strict: bool = False) -> str | None:
+    """Why the compose file at `path` must not be used, or None. It, its directory, and a .env beside it
+    must belong to root and be writable by root only, and nobody else may be able to swap a directory above
+    them. With `strict` (the root helper), what cannot be looked at is refused; otherwise it is left to the
+    root helper, because the directory may be closed to `deploy`."""
+    directory = os.path.dirname(path)
+    above, d = [], directory
+    while d != "/":
+        d = os.path.dirname(d)
+        above.append(d)
+    for item in [*reversed(above), directory, path, os.path.join(directory, ".env")]:
+        try:
+            st = os.lstat(item)
+        except FileNotFoundError:
+            if item != path and os.path.dirname(item) == directory:
+                continue                        # there is no .env
+            return f"{item} does not exist"
+        except OSError as e:
+            return f"cannot look at {item}: {e.strerror or e}" if strict else None
+        folder = item in above or item == directory
+        if not (stat.S_ISDIR if folder else stat.S_ISREG)(st.st_mode):
+            return f"{item} is not a {'directory' if folder else 'regular file'} (a link is refused too)"
+        # In a sticky directory, such as /tmp, only its owner can rename or remove what root made.
+        writable = st.st_mode & 0o022 and not (item in above and st.st_mode & stat.S_ISVTX)
+        if st.st_uid not in (0, ROOT_UID) or writable:
+            return (f"{item} is owned by uid {st.st_uid} with mode {stat.S_IMODE(st.st_mode):04o}; it must belong "
+                    "to root and not be writable by its group or by others")
+    return None
+
+
+def _parse_compose(pid: str, kv: dict[str, str], lineno: int) -> Project:
+    where = f"line {lineno} ({pid})"
+    for k in kv:
+        if k not in COMPOSE_KEYS:
+            raise RegistryError(f"{where}: {k}= is not allowed with mode=compose")
+    for k in ("name", "compose"):
+        if not kv.get(k):
+            raise RegistryError(f"{where}: missing {k}=")
+    path = kv["compose"]
+    if not COMPOSE_FILE_RE.match(path) or os.path.normpath(path) != path:
+        raise RegistryError(f"{where}: compose must be the absolute, normalised path of a .yml or .yaml file")
+    health = kv.get("health") or None
+    if health and not LOOPBACK_RE.match(health):
+        raise RegistryError(f"{where}: health must be a loopback URL, such as http://127.0.0.1:8900/healthz")
+    services = tuple(kv["services"].split(",")) if "services" in kv else ()
+    for s in services:
+        if not COMPOSE_SERVICE_RE.match(s):
+            raise RegistryError(f"{where}: bad service name {s!r} in services=")
+    if len(set(services)) != len(services):
+        raise RegistryError(f"{where}: services= names a service twice")
+    return Project(id=pid, name=kv["name"], src="", recipe="compose", services=(), dest="", health=health,
+                   mode="compose", compose=path, compose_services=services)
+
+
 def parse_line(line: str, lineno: int) -> Project:
     try:
         tokens = shlex.split(line, comments=True)
@@ -130,6 +203,11 @@ def parse_line(line: str, lineno: int) -> Project:
     mode = kv.get("mode", "recipe")
     if mode not in MODES:
         raise RegistryError(f"line {lineno} ({pid}): mode must be one of {MODES}")
+    if mode == "compose":
+        return _parse_compose(pid, kv, lineno)
+    for k in COMPOSE_ONLY_KEYS:
+        if k in kv:
+            raise RegistryError(f"line {lineno} ({pid}): {k}= is only allowed with mode=compose")
     release = mode == "release"
     if release:
         required = ("name", "src", "service", "dest", "repo", "user", "health")
@@ -213,12 +291,17 @@ def parse(text: str) -> dict[str, Project]:
         p = parse_line(line, lineno)
         if p.id in projects:
             raise RegistryError(f"line {lineno}: duplicate project {p.id}")
-        if p.dest in dests:
-            raise RegistryError(f"line {lineno}: dest {p.dest} already used by {dests[p.dest]}")
-        projects[p.id], dests[p.dest] = p, p.id
+        place = p.compose or p.dest
+        if place in dests:
+            raise RegistryError(f"line {lineno}: {'compose' if p.compose else 'dest'} {place} already used by {dests[place]}")
+        projects[p.id], dests[place] = p, p.id
     return projects
 
 
 def load(path: str = REGISTRY) -> dict[str, Project]:
     with open(path, encoding="utf-8") as f:
-        return parse(f.read())
+        projects = parse(f.read())
+    for p in list(projects.values()):
+        if p.mode == "compose" and (why := compose_problem(p.compose)):
+            projects[p.id] = replace(p, refused=why)      # one unsafe file never stops the other projects
+    return projects

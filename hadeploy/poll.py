@@ -38,6 +38,11 @@ Problems a person has to look at become `stuck` events, repeated at most every 2
 reason, and a hold that has gone stale becomes a `stale_hold` event on the same footing: this
 module is the only place that decides an event has already been sent.
 
+Compose projects (mode=compose) come last in a run, after the heartbeat: what their containers run and
+whether the image's tag points at a newer one (hadeploy/compose.py). That is only reported, in the state
+file and as one `image_available` event per new digest. A failure in it is logged and shown in the project's
+own state, and touches neither the other projects nor the heartbeat.
+
 Once per run, after the projects, the poll also looks at ha-deploy itself (hadeploy/selfupdate.py):
 whether `main` has a green commit that is not installed. That is only reported (status/self.json and
 the update entity), never acted on, and a failure in it is logged and changes nothing else. `ha-deploy poll` hands the
@@ -47,6 +52,7 @@ GitHub API, the clock, the deploy itself) is passed in, so no test reaches the n
 """
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import json
 import logging
@@ -57,7 +63,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Callable
 
-from . import github, holds, jobs, release, selfupdate, status
+from . import compose, github, holds, imageref, jobs, release, selfupdate, status
 from . import manifest as mf
 from .registry import Project
 
@@ -79,7 +85,7 @@ DECISIONS = ("skip_current", "skip_bad", "skip_held", "consider")
 @dataclass(frozen=True)
 class Event:
     kind: str                # deployed | rolled_back | rollback_failed | failed_before_switch |
-                             # held | stale_hold | stuck (and, in --dry-run only,
+                             # held | stale_hold | stuck | image_available (and, in --dry-run only,
                              # candidate | would_deploy)
     project: str | None
     fields: dict
@@ -153,6 +159,13 @@ def _save_json(path: str, data: dict) -> None:
 
 def _poll_json() -> str:
     return os.path.join(jobs.STATE_DIR, "poll.json")
+
+
+def compose_cache() -> tuple[dict, dict]:
+    """(what the image registries answered in earlier runs, a copy to tell whether it changed)."""
+    data = _load_json(_poll_json()).get("compose")
+    data = data if isinstance(data, dict) else {}
+    return data, copy.deepcopy(data)
 
 
 def _lock_path() -> str:
@@ -285,14 +298,16 @@ def run_deploy(p: Project, sha: str) -> release.Outcome:
 def run_once(projects, env: dict, *, remote_head: Callable[[Project], str],
              deploy: Callable[[Project, str], release.Outcome], fetch: github.Fetch,
              now: Callable[[], float], checkout: Checkout | None = None,
-             dry_run: bool = False, self_probe: selfupdate.Probe | None = None) -> list[Event]:
+             dry_run: bool = False, self_probe: selfupdate.Probe | None = None,
+             compose_probe: compose.Probe | None = None) -> list[Event]:
     """One poll run over `projects` (a registry dict or an iterable of Projects).
 
     `remote_head(p)` is the branch head on the remote, `deploy(p, sha)` runs the deploy and
     returns its Outcome (or raises jobs.Busy or jobs.StepFailed), `fetch` is the GitHub fetch,
     `now()` is the epoch time, `checkout` the git reads. With dry_run nothing is written or
     deployed: the events say what would happen. `self_probe` reads what ha-deploy itself has
-    installed and what its remote head is; without one the self update check is skipped."""
+    installed and what its remote head is; without one the self update check is skipped. `compose_probe`
+    reads what the compose projects run and what the registries have; without one they are skipped."""
     run = _Run(env, remote_head, deploy, fetch, now, checkout or Checkout(), dry_run)
     lock = _RunLock()
     if not dry_run and not lock.acquire(now()):
@@ -322,6 +337,8 @@ def run_once(projects, env: dict, *, remote_head: Callable[[Project], str],
                 status.registry_summary(projects)
             except (OSError, ValueError) as e:
                 log.error("could not write the registry summary: %r", e)
+        if compose_probe is not None:
+            run.compose_projects([p for p in projects if p.mode == "compose"], compose_probe)
     finally:
         if not dry_run:
             lock.release()
@@ -675,6 +692,56 @@ class _Run:
             log.info("self update: %s", result.state)
         except Exception as e:  # noqa: BLE001 - never stops the run
             log.error("self update check failed: %r", e)
+
+    def compose_projects(self, projects: list[Project], probe: compose.Probe) -> None:
+        """Look at every compose project once per run. Whatever goes wrong is logged and stays with the
+        project: the heartbeat is already written."""
+        if not projects:
+            return
+        cache, before = compose_cache()
+        up = compose.Upstream(cache, self.now, probe.fetch)
+        used: set[str] | None = set()
+        for p in projects:
+            try:
+                section = compose.look(p, up, probe)
+                if section["error"]:
+                    log.warning("%s: cannot inspect the compose project: %s", p.id, section["error"])
+                    used = None                  # its images are not known, so nothing is forgotten
+                else:
+                    log.info("%s: containers %s, images %s", p.id, section["status"], section["image_state"])
+                if used is not None:
+                    used |= {r.key for s in section["services"] if (r := imageref.parse(s["image"]))}
+                if not self.dry:
+                    status.write(p, compose={**section, "checked_at": _iso(self.now())})
+                self.new_images(p, section)
+            except Exception as e:  # noqa: BLE001 - one project's failure never stops the others
+                log.error("%s: compose check failed: %r", p.id, e)
+                used = None
+        if used is not None:
+            up.forget_others(used)
+        if cache != before and not self.dry:
+            try:
+                data = _load_json(_poll_json())
+                data["compose"] = cache
+                _save_json(_poll_json(), data)
+            except OSError as e:
+                log.error("cannot keep what the image registries answered: %r", e)
+
+    def new_images(self, p: Project, section: dict) -> None:
+        """One image_available event for each image and digest, remembered in the project's state.json."""
+        told = jobs.StateStore(p).load().get("image_told")
+        told = dict(told) if isinstance(told, dict) else {}
+        before = dict(told)
+        for s in section["services"]:
+            if s["state"] == "behind" and told.get(s["image"]) != s["available"]:
+                told[s["image"]] = s["available"]
+                self.events.append(Event("image_available", p.id, {
+                    "service": s["name"], "image": s["image"], "installed": compose.short(s["installed"]),
+                    "available": compose.short(s["available"])}))
+        if not section["error"]:
+            told = {k: v for k, v in told.items() if k in {s["image"] for s in section["services"]}}
+        if told != before:
+            self.keep(p, image_told=told)
 
     def remind(self, p: Project, hold: dict, sha: str, t: float) -> None:
         if _age(hold["at"], t) >= HOLD_REMIND_AFTER and self.due(f"{p.id}:stale_hold"):

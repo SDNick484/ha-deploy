@@ -11,9 +11,13 @@
   ha-deploy doctor                        read-only health report of the deployer: crond, the poll's cron
                                           line, heartbeat, event outbox, build lock, logrotate, GITHUB_TOKEN
                                           (asks GitHub whether it is accepted, and the requests left),
-                                          and each release-mode app; OK, WARN, or FAIL per line, exit 1
+                                          each release-mode app, and each compose project as the last
+                                          poll run found it; OK, WARN, or FAIL per line, exit 1
                                           when any FAIL
   ha-deploy run <id> <action>             run an action locally (same locks as the listener)
+  ha-deploy status <id>                   the same as `run <id> status`; for a compose project: its
+                                          containers, and what each image's tag points at now in the
+                                          registry (reads only, and records nothing)
   ha-deploy baseline <id> [--sha SHA]     record what is installed in /opt today
                                           (default: work it out from /opt and the git history)
   ha-deploy adopt <id> [--sha SHA]        bring an installed release-mode app under the deployer:
@@ -35,7 +39,8 @@
                                           skipping held and known-bad ones, then publish failures and
                                           problems over MQTT; --dry-run only reports. It also records
                                           whether ha-deploy itself is behind a green main (notify only:
-                                          the update entity and status/self.json; it never installs)
+                                          the update entity and status/self.json; it never installs), and
+                                          whether a compose project's images have a newer one (report only)
   ha-deploy pub <id> <action> [--age S] [--retain] [--raw JSON]
                                           publish a test command (to see what the listener rejects)
 """
@@ -96,6 +101,9 @@ def _wheel_commit(p: registry.Project) -> str | None:
 
 
 def cmd_baseline(p: registry.Project, sha: str | None) -> int:
+    if p.mode == "compose":
+        print(f"{p.id} is a compose project; it has no commit to record", file=sys.stderr)
+        return 2
     if sha:
         sha = jobs.git(p, "rev-parse", "--verify", f"{sha}^{{commit}}")
         how = "given"
@@ -143,7 +151,12 @@ def lint_registry(projects) -> tuple[int, list[str]]:
 def cmd_check(projects, env) -> int:
     missing = [k for k in ("MQTT_HOST", "MQTT_USER", "MQTT_PASSWORD") if not env.get(k)]
     print(f"registry OK: {len(projects)} projects ({', '.join(projects)})")
+    refused = [p for p in projects.values() if p.refused]
+    for p in refused:
+        print(f"{p.id}: refused: {p.refused}")
     for p in projects.values():
+        if p.mode == "compose":
+            continue
         if not os.path.isdir(os.path.join(p.src, ".git")):
             print(f"  WARNING {p.id}: no checkout at {p.src}")
         if not os.path.isdir(p.dest):
@@ -170,12 +183,18 @@ def cmd_check(projects, env) -> int:
         print("  WARNING env: PUBLISH_LOG must be 1 to publish job output; any other value leaves it off")
     r = subprocess.run(["doas", "-n", "true"], capture_output=True)
     print("doas: deploy has no blanket root (good)" if r.returncode else "doas: WARNING deploy can run anything as root!")
-    return 1 if missing or bad_id or tls_errors else 0
+    return 1 if missing or bad_id or tls_errors or refused else 0
 
 
 def _list_row(p: registry.Project) -> dict:
     """One project as the `list` table and `list --json` show it; release mode reads only the status
-    and hold files, recipe mode also the checkout."""
+    and hold files, compose mode the status file, recipe mode also the checkout."""
+    if p.mode == "compose":
+        from . import compose, status
+        c = compose.snapshot(p)
+        return {"id": p.id, "mode": "compose", "recipe": p.recipe,
+                **{k: c[k] for k in ("status", "image_state", "installed_version", "latest_version", "health", "error")},
+                "checked_at": (status.read(p)["compose"] or {}).get("checked_at"), "services": c["services"]}
     if p.mode == "release":
         from . import status
         st = status.read(p)
@@ -201,7 +220,8 @@ def cmd_list(projects, as_json: bool = False) -> int:
         return 0
     recipe = [r for r in rows if r["mode"] == "recipe"]
     release = [r for r in rows if r["mode"] == "release"]
-    if recipe or not release:
+    composed = [r for r in rows if r["mode"] == "compose"]
+    if recipe or not (release or composed):
         print(f"{'project':18} {'recipe':6} {'checkout':8} {'deployed':8} {'origin':8} behind dirty")
     for r in recipe:
         print(f"{r['id']:18} {r['recipe']:6} {str(r['checkout'])[:7]:8} "
@@ -214,6 +234,34 @@ def cmd_list(projects, as_json: bool = False) -> int:
         for r in release:
             print(f"{r['id']:18} {str(r['running'])[:7]:8} {str(r['target'])[:7]:8} "
                   f"{str(r['waiting'] or '-'):19} {'yes' if r['held'] else 'no':5} {r['bad']:<3} {r['result'] or '-'}")
+    if composed:
+        if recipe or release:
+            print()
+        print(f"{'project':18} {'status':9} {'image':8} {'installed':19} available")
+        for r in composed:
+            print(f"{r['id']:18} {r['status'] or '-':9} {r['image_state']:8} {r['installed_version'] or '-':19} "
+                  f"{r['latest_version'] or '-'}" + (f"  !! {r['error']}" if r["error"] else ""))
+    return 0
+
+
+def cmd_compose_status(p: registry.Project) -> int:
+    """A compose project as it is now. The registries are asked only what the poll does not know from the last
+    hour, and nothing is written: the state file and what Home Assistant shows stay the poll's."""
+    from . import compose, poll
+    probe = compose.Probe()
+    c = compose.look(p, compose.Upstream(poll.compose_cache()[0], time.time, probe.fetch), probe)
+    health = f", {p.health} -> {c['health']}" if p.health else ""
+    if c["error"]:
+        print(f"{p.id}: cannot be inspected: {c['error']}{health}")
+        return 1
+    print(f"{p.id}: containers {c['status']}, images {c['image_state']}{health}")
+    for s in c["services"]:
+        print(f"  {s['name']}: {s['image'] or 'no image:'} is {s['state']}, container "
+              f"{s['container'] or 'missing'}{', ' + s['health'] if s['health'] else ''}")
+        for label, value in (("installed", s["installed"]), ("available", s["available"]),
+                             ("reason", s["reason"]), ("note", s["note"])):
+            if value:
+                print(f"    {label:9} {value}")
     return 0
 
 
@@ -351,7 +399,7 @@ def cmd_poll(projects, dry_run: bool) -> int:
     The events and any changed state go to the broker afterwards, after the outbox of events an
     earlier run could not deliver (even when this run has nothing new to say). The broker being away
     changes nothing about the run: undelivered events are queued and the heartbeat gets `mqtt`."""
-    from . import github, notify, poll, selfupdate
+    from . import compose, github, notify, poll, selfupdate
     from .listener import load_env
     try:
         env = load_env(ENV_FILE)
@@ -361,7 +409,7 @@ def cmd_poll(projects, dry_run: bool) -> int:
     self_before = None if dry_run else selfupdate.state()
     events = poll.run_once(projects, env, remote_head=poll.git_remote_head,
                            deploy=poll.run_deploy, fetch=github.http_fetch, now=time.time,
-                           dry_run=dry_run, self_probe=selfupdate.Probe())
+                           dry_run=dry_run, self_probe=selfupdate.Probe(), compose_probe=compose.Probe())
     for e in events:
         print(f"{e.kind} {e.project or '-'} {json.dumps(e.fields, sort_keys=True)}")
     if before is not None:
@@ -666,6 +714,24 @@ def _doctor_project(p: registry.Project) -> tuple[str, str]:
     return "OK", f"adopted, {p.dest}/current matches running {running[:7]}{held}"
 
 
+def _doctor_compose(p: registry.Project, now: float) -> tuple[str, str]:
+    """What the last poll run found. A newer image, or one that cannot be compared, is news about the
+    project and not a fault of the deployer, so it is only mentioned."""
+    from . import notify, status
+    if p.refused:
+        return "FAIL", f"refused: {p.refused}"
+    c = status.read(p)["compose"]
+    if c is None:
+        return "WARN", "not looked at yet (the next poll run does it)"
+    age = now - (notify._epoch(c["checked_at"]) or 0)
+    if c["error"]:
+        return "FAIL", f"could not be inspected {_age(age)} ago: {c['error']}"
+    text = f"containers {c['status']}, images {c['image_state']}, looked at {_age(age)} ago"
+    if c["healthy"] is False:
+        return "WARN", f"{text}; {p.health} -> {c['health']}"
+    return ("OK" if c["status"] == "running" and age <= HEARTBEAT_MAX_AGE else "WARN"), text
+
+
 def doctor_results(projects, env, now: float, load_error: str | None = None) -> list[tuple[str, str, str]]:
     """Every doctor check as (level, name, detail), in the order they are printed. `projects` and
     `env` are None when they could not be loaded (that is the `config` line's FAIL)."""
@@ -694,6 +760,8 @@ def doctor_results(projects, env, now: float, load_error: str | None = None) -> 
         for p in projects.values():
             if p.mode == "release":
                 run(f"project {p.id}", _doctor_project, p)
+            elif p.mode == "compose":
+                run(f"project {p.id}", _doctor_compose, p, now)
     return out
 
 
@@ -734,6 +802,8 @@ def main(argv: list[str] | None = None) -> int:
     r = sub.add_parser("run")
     r.add_argument("project")
     r.add_argument("action", choices=ACTIONS)
+    st = sub.add_parser("status")
+    st.add_argument("project")
     b = sub.add_parser("baseline")
     b.add_argument("project")
     b.add_argument("--sha")
@@ -790,9 +860,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"unknown project {a.project!r}; known: {', '.join(projects)}", file=sys.stderr)
         return 2
     p = projects[a.project]
-    if a.cmd == "run":
+    if a.cmd in ("run", "status"):
+        action = a.action if a.cmd == "run" else "status"
+        if p.mode == "compose":
+            if action == "status":
+                return cmd_compose_status(p)
+            print(f"{p.id} is a compose project, which is only reported on; the one action is status", file=sys.stderr)
+            return 2
         try:
-            final = jobs.Job(p, a.action, f"cli-{uuid.uuid4().hex[:8]}",
+            final = jobs.Job(p, action, f"cli-{uuid.uuid4().hex[:8]}",
                              lambda _p, _s: None).execute()
         except jobs.Busy as e:
             print(f"busy: {e}", file=sys.stderr)

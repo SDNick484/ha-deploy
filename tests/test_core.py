@@ -35,8 +35,9 @@ def test_shipped_example_has_no_live_project_and_every_example_line_parses():
     assert registry.parse(text) == {}
     examples = [l[1:] for l in text.splitlines() if re.match(r"#[a-z0-9-]+ +name=", l)]
     parsed = registry.parse("\n".join(examples))
-    assert {p.recipe for p in parsed.values() if p.mode != "release"} == {"copy", "node", "wheel"}
+    assert {p.recipe for p in parsed.values() if p.mode == "recipe"} == {"copy", "node", "wheel"}
     assert [p.id for p in parsed.values() if p.mode == "release"] == ["sample"]
+    assert [(p.id, p.compose) for p in parsed.values() if p.mode == "compose"] == [("box", "/opt/box/compose.yaml")]
     assert parsed["private-app"].ssh_key == "/etc/ha-deploy/keys/private-app"
 
 
