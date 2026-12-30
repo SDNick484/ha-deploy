@@ -7,12 +7,15 @@
                        QoS 1, never retained: an event is a moment, not a state
     retained state     <base>/<id>/state         the same topic the listener publishes, rebuilt from
                        the state file so the Home Assistant sensors never lag behind a poll deploy
-    retained hold      <base>/<id>/hold/state    ON or OFF, for release-mode projects: what the Home
+    discovery          the listener's payload, again whenever the state of a compose project is: the
+                       Install button in it names the update that waits (compose.offer)
+    retained hold      <base>/<id>/hold/state    ON or OFF, for release-mode and compose projects: what the Home
                        Assistant hold switch shows. Republished with the state, and by
                        `ha-deploy hold` and `release` through publish_state
 
 Kinds that reach a phone are `rolled_back`, `rollback_failed`, `failed_before_switch`, `stale_hold`,
-`stuck`, and `image_available` (a compose project's tag points at a newer image). A successful deploy
+`stuck`, and `image_available` (a compose project's tag points at a newer image). The first three are also
+what an upgrade of a compose project ends in, whoever started it. A successful deploy
 stays silent, and `held` is told once through the hold switch.
 
 De-duplication belongs to the poll, not here: `poll.run_once` only returns a `stuck` or
@@ -46,7 +49,7 @@ import time
 
 from . import REGISTRY, discovery, holds, imageref, jobs, mqttclient, selfupdate, status
 from .poll import Event
-from .registry import Project
+from .registry import HOLD_MODES, Project
 
 log = logging.getLogger("hadeploy.notify")
 
@@ -86,7 +89,8 @@ def payload(e: Event, name: str | None = None, at: str | None = None) -> dict:
     """The MQTT payload of a published event. Raises ValueError for a kind that is not published.
 
     `name` is the project's display name (the id when not given). `reason` is the stuck reason for
-    `stuck` and the hold's own one-line reason for `stale_hold`; it is None for the rest.
+    `stuck`, the hold's own one-line reason for `stale_hold`, and what failed for an upgrade of a compose
+    project; it is None for the rest.
     `image_available` also has the image reference and the two short digests."""
     if e.kind not in KINDS:
         raise ValueError(f"event kind {e.kind!r} is not published")
@@ -146,12 +150,26 @@ def hold_payload(p: Project) -> str:
 
 
 def retained_messages(env: dict, p: Project) -> list[tuple[str, str, bool]]:
-    """What the retained topics of `p` should say now: its state and, in release mode, its hold."""
+    """What the retained topics of `p` should say now: its state and, unless in recipe mode, its hold."""
     base = base_topic(env)
     out = [(discovery.state_topic(base, p.id), state_payload(env, p), True)]
-    if p.mode == "release":
+    if p.mode in HOLD_MODES:
         out.append((discovery.hold_state_topic(base, p.id), hold_payload(p), True))
     return out
+
+
+def discovery_message(env: dict, projects: dict[str, Project]) -> tuple[str, str, bool]:
+    """The listener's discovery payload as it should be now. What the listener remembers of its own (the
+    components to remove, STATE_DIR/discovery.json) is only read."""
+    device_id, device_name = discovery.identity(env)
+    try:
+        with open(os.path.join(jobs.STATE_DIR, "discovery.json"), encoding="utf-8") as f:
+            previous = json.load(f)
+    except (OSError, ValueError):
+        previous = {}
+    body = discovery.device_payload(projects, base_topic(env), previous, device_id=device_id, device_name=device_name)
+    return (discovery.config_topic(env.get("DISCOVERY_PREFIX", "homeassistant"), device_id),
+            json.dumps(body, separators=(",", ":")), True)
 
 
 def self_state_message(base: str) -> tuple[str, str, bool]:
@@ -170,7 +188,7 @@ def _facts(p: Project) -> dict:
 
 def states(projects) -> dict[str, dict]:
     """The state file of every release-mode and compose project, to compare with `changed_since` after a run."""
-    return {p.id: _facts(p) for p in projects.values() if p.mode in ("release", "compose")}
+    return {p.id: _facts(p) for p in projects.values() if p.mode in HOLD_MODES}
 
 
 def changed_since(before: dict[str, dict], projects) -> list[str]:
@@ -392,6 +410,8 @@ def _publish(env, out, ids, client_factory, projects, heartbeat, now, self_state
     for pid in ids:
         if pid in projects:
             messages.extend(retained_messages(env, projects[pid]))
+    if any(pid in projects and projects[pid].mode == "compose" for pid in ids):
+        messages.append(discovery_message(env, projects))
     if self_state:
         messages.append(self_state_message(base))
     done = _send_each(env, messages, client_factory)

@@ -72,6 +72,7 @@ def test_a_compose_line():
     assert p.health == "http://127.0.0.1:8900/healthz" and p.refused is None
     assert (p.src, p.dest, p.services, p.runs_code) == ("", "", (), False)      # nothing for rc-service or git
     assert registry.parse_line(LINE, 1).compose_services == ()
+    assert [registry.parse_line(LINE + a, 1).auto for a in ("", " auto=no", " auto=yes")] == [False, False, True]
 
 
 @pytest.mark.parametrize("key", ["src=/srv/apps/x", "recipe=copy", "service=x", "dest=/opt/x", "files=a", "branch=main",
@@ -88,7 +89,7 @@ def test_the_test_above_covers_every_key():
 
 
 @pytest.mark.parametrize("line", [RELEASE, RECIPE])
-@pytest.mark.parametrize("key", ["compose=/opt/x/compose.yaml", "services=app"])
+@pytest.mark.parametrize("key", ["compose=/opt/x/compose.yaml", "services=app", "auto=yes"])
 def test_the_other_modes_refuse_the_compose_keys(line, key):
     with pytest.raises(registry.RegistryError, match="only allowed with mode=compose"):
         registry.parse_line(f"{line} {key}", 1)
@@ -108,6 +109,8 @@ def test_the_other_modes_refuse_the_compose_keys(line, key):
     (LINE + " services=app,,db", "bad service name"),
     (LINE + " services=--all", "bad service name"),
     (LINE + " services=app,app", "twice"),
+    (LINE + " auto=true", "auto must be yes or no"),
+    (LINE + " auto=", "auto must be yes or no"),
 ])
 def test_bad_compose_lines(bad, why):
     with pytest.raises(registry.RegistryError, match=why):
@@ -249,6 +252,10 @@ def root(files, tmp_path, monkeypatch):
                    image("app-new", f"ghcr.io/example/app@{d('new')}", tags=[GHCR]),
                    image("web", f"nginx@{d('w')}", f"mirror.example.com/nginx@{d('other')}", tags=[HUB], Variant="v8",
                          Architecture="arm64")]}
+    monkeypatch.setattr(rootcompose, "COMPOSE_DIR", str(tmp_path / "compose-state"))
+    for c in w.world["containers"]:
+        c["Config"]["Labels"].update({"com.docker.compose.project.config_files": str(files),
+                                      "com.docker.compose.project.working_dir": str(files.parent)})
 
     def run(pid="sample"):
         (here / "world.json").write_text(json.dumps(w.world))
@@ -261,11 +268,11 @@ def root(files, tmp_path, monkeypatch):
 def test_inspect_prints_the_document_and_nothing_else(root, capfd):
     assert root.run() == 0
     out, err = capfd.readouterr()
-    assert json.loads(out) == {"schema": 1, "id": "sample", "services": [
-        {"name": "app", "image": GHCR, "container": {"state": "running", "health": "healthy"},
+    assert json.loads(out) == {"schema": 1, "id": "sample", "blocked": None, "upgrade": None, "services": [
+        {"name": "app", "image": GHCR, "edited": None, "container": {"state": "running", "health": "healthy", "restarts": 0},
          "installed": {"id": d("app-old"), "digests": [d("old")], "manifest": None, "platform": "linux/amd64"},
          "local": {"id": d("app-new"), "digests": [d("new")], "manifest": None, "platform": "linux/amd64"}},
-        {"name": "web", "image": HUB, "container": {"state": "running", "health": None},
+        {"name": "web", "image": HUB, "edited": None, "container": {"state": "running", "health": None, "restarts": 0},
          "installed": {"id": d("web"), "digests": [d("w")], "manifest": None, "platform": "linux/arm64/v8"},
          "local": {"id": d("web"), "digests": [d("w")], "manifest": None, "platform": "linux/arm64/v8"}}]}
     assert "hunter2" not in out and err == ""
@@ -295,9 +302,9 @@ def test_services_without_container_image_or_build(root, capfd):
     root.world["config"]["services"]["built"] = {"build": {"context": "."}}
     root.run()
     app, built, web = json.loads(capfd.readouterr().out)["services"]
-    assert app["container"] == {"state": "exited", "health": None}
+    assert app["container"] == {"state": "exited", "health": None, "restarts": 0}
     assert app["installed"] == {"id": d("gone"), "digests": [], "manifest": None, "platform": None}
-    assert built == {"name": "built", "image": None, "container": None, "installed": None, "local": None}
+    assert built == {"name": "built", "image": None, "edited": None, "container": None, "installed": None, "local": None}
     assert web["container"] is None and web["installed"] is None and web["local"]["id"] == d("web")
 
 
@@ -381,7 +388,8 @@ def test_main_dispatches_the_verb_with_one_id_only(root, monkeypatch, capfd):
 def test_doas_rules_for_a_compose_project_are_exact():
     text = rootctl.doas_rules({"sample": registry.parse_line(LINE + " services=app", 1)})
     assert [ln for ln in text.splitlines() if ln.startswith("permit")] == [
-        "permit nopass deploy as root cmd /opt/ha-deploy/bin/ha-deploy-root args compose-inspect sample"]
+        f"permit nopass deploy as root cmd /opt/ha-deploy/bin/ha-deploy-root args {verb} sample"
+        for verb in ("compose-inspect", "compose-upgrade", "compose-rollback", "compose-confirm")]
 
 
 # ---------------------------------------------------------------- a fake registry server
@@ -716,7 +724,7 @@ def test_a_damaged_cache_is_asked_over(server, ask, cache):
 def entry(state="current", container_="running", health=None, **kw):
     out = {"name": "app", "image": GHCR, "state": state, "reason": None, "note": None, "installed": d("old"),
            "local": d("old"), "available": d("new") if state == "behind" else d("old"), "container": container_,
-           "health": health}
+           "health": health, "edited": False}
     return {**out, **kw}
 
 
@@ -751,14 +759,14 @@ class Probe(compose.Probe):
     """The root helper and the health URL are fakes; the registries are the fake server."""
 
     def __init__(self):
-        self.services, self.code, self.looked = {}, 200, []
+        self.services, self.code, self.looked, self.blocked, self.upgrade = {}, 200, [], None, None
 
     def inspect(self, p):
         self.looked.append(p.id)
         got = self.services[p.id]
         if isinstance(got, Exception):
             raise got
-        return got
+        return {"services": got, "blocked": self.blocked, "upgrade": self.upgrade}
 
     def health(self, url):
         return self.code
@@ -799,9 +807,10 @@ def test_a_poll_run_records_the_project(world):
     data = json.loads((world.tmp / "status" / "sample.json").read_text())
     assert data["compose"] == {
         "schema": 1, "status": "running", "image_state": "current", "error": None, "health": 200, "healthy": True,
+        "blocked": None, "unfinished": None,
         "services": [{"name": "app", "image": GHCR, "state": "current", "reason": None, "note": None,
                       "installed": world.old, "local": world.old, "available": world.old, "container": "running",
-                      "health": "healthy"}],
+                      "health": "healthy", "edited": None}],
         "checked_at": "2026-12-03T10:00:00Z"}
     assert data["schema"] == 1 and data["running"] is None and data["result"] is None
     assert json.loads((world.tmp / "status" / "heartbeat.json").read_text())["ok"] is True
@@ -902,6 +911,8 @@ def test_the_compose_section_is_checked_before_it_is_written(world):
     status.write(world.p, compose=None)
     for change in ({"schema": 2}, {"checked_at": "now"}, {"image_state": "great"}, {"status": "ok"}, {"error": "a\nb"},
                    {"health": "x"}, {"healthy": 1}, {"services": None}, {"extra": 1}, {"services": [{}]},
+                   {"blocked": "a\nb"}, {"blocked": "x" * 601}, {"unfinished": "pull"},
+                   {"services": [{**good["services"][0], "edited": "no"}]},
                    {"services": [{**good["services"][0], "installed": "latest"}]},
                    {"services": [{**good["services"][0], "password": "x"}]}):
         with pytest.raises(ValueError):
@@ -934,22 +945,26 @@ def test_inspect_calls_the_verb_through_doas(tmp_path, monkeypatch):
     doas.write_text(f'#!/bin/sh\necho "$*" > {tmp_path}/argv\necho \'{{"services": [{{"name": "app"}}]}}\'\n')
     doas.chmod(0o755)
     monkeypatch.setattr(jobs, "DOAS", str(doas))
-    assert compose.inspect(registry.parse_line(LINE, 1)) == [{"name": "app"}]
+    assert compose.inspect(registry.parse_line(LINE, 1)) == {
+        "services": [{"name": "app"}], "blocked": None, "upgrade": None}
     assert (tmp_path / "argv").read_text() == "-n /opt/ha-deploy/bin/ha-deploy-root compose-inspect sample\n"
 
 
 # ---------------------------------------------------------------- Home Assistant
 
-def test_discovery_has_two_entities_and_no_command(world):
+def test_discovery(world):
     cmps = discovery.components(world.p, "homelab/deploy", "dev")
     assert {k: (v["p"], v["default_entity_id"]) for k, v in cmps.items()} == {
         "sample_status": ("sensor", "sensor.deploy_sample_status"),
-        "sample_image_update": ("update", "update.deploy_sample")}
-    assert not any("cmd_t" in v or "command_topic" in v or "payload_install" in v for v in cmps.values())
+        "sample_image_update": ("update", "update.deploy_sample"),
+        "sample_hold": ("switch", "switch.deploy_sample_hold"),
+        "sample_result": ("sensor", "sensor.deploy_sample_result")}
+    assert {k: v["cmd_t"] for k, v in cmps.items() if "cmd_t" in v} == {
+        "sample_image_update": "homelab/deploy/sample/set", "sample_hold": "homelab/deploy/sample/hold/set"}
+    assert all(v["retain"] is False for v in cmps.values() if "cmd_t" in v)
     assert cmps["sample_status"]["ops"] == ["running", "unhealthy", "stopped"]
-    assert {v["stat_t"] for v in cmps.values()} == {v["json_attr_t"] for v in cmps.values()} == {
-        "homelab/deploy/sample/state"}
-    assert len({v["unique_id"] for v in cmps.values()}) == 2
+    assert {v["stat_t"] for v in cmps.values()} == {"homelab/deploy/sample/state", "homelab/deploy/sample/hold/state"}
+    assert len({v["unique_id"] for v in cmps.values()}) == 4
 
 
 def test_a_project_that_becomes_a_compose_project_loses_the_other_entities(world):
@@ -968,7 +983,9 @@ def test_the_retained_state_comes_from_the_state_file(world):
     assert (s["mode"], s["title"], s["status"], s["image_state"], s["health"]) == ("compose", "Sample", "running", "behind", 200)
     assert (s["installed_version"], s["latest_version"]) == (world.old[:19], world.new[:19])
     assert s["services"][0]["available"] == world.new and not {"checked_at", "state"} & set(s)     # HA drops `state`
-    assert [m[0] for m in notify.retained_messages({}, world.p)] == ["homelab/deploy/sample/state"]
+    assert (s["auto"], s["in_progress"], s["result"], s["hold"], s["job"]) == (False, False, None, None, None)
+    assert [m[0] for m in notify.retained_messages({}, world.p)] == [
+        "homelab/deploy/sample/state", "homelab/deploy/sample/hold/state"]
 
 
 def test_only_a_change_is_republished(world):
@@ -990,7 +1007,7 @@ class Broker:
         self.up, self.sent = up, []
 
     def publish(self, topic, body, qos, retain):
-        self.sent.append((topic, json.loads(body), retain))
+        self.sent.append((topic, json.loads(body) if body[0] == "{" else body, retain))
         return types.SimpleNamespace(wait_for_publish=lambda _t: None, is_published=lambda: self.up)
 
     def disconnect(self):
@@ -1019,12 +1036,14 @@ def test_the_image_keys_are_only_in_the_image_event():
     assert not notify._entry_ok({"topic": "b/sample/event", "payload": {**other, "image": "y"}})
 
 
-def test_no_command_is_accepted_over_mqtt(world):
-    for action in ("deploy", "status"):
-        body = json.dumps({"action": action, "request_id": "x", "ts": time.time()}).encode()
-        r = validate("homelab/deploy/sample/set", body, False, world.projects, time.time())
-        assert isinstance(r, Rejection) and "takes no commands" in r.reason and r.project == "sample"
-    assert isinstance(validate_hold("homelab/deploy/sample/hold/set", b"ON", False, world.projects), Rejection)
+def test_only_upgrade_is_accepted_over_mqtt(world):
+    def ask(action, **kw):
+        body = {"action": action, "request_id": "x", "ts": time.time(), **kw}
+        return validate("homelab/deploy/sample/set", json.dumps(body).encode(), False, world.projects, time.time())
+    for action in ("deploy", "status", "rollback", "restart", "pull", "compose-upgrade"):
+        assert isinstance(ask(action), Rejection) and "unknown action" in ask(action).reason
+    assert ask("upgrade").action == "upgrade" and "stale" in ask("upgrade", ts=time.time() - 60).reason
+    assert validate_hold("homelab/deploy/sample/hold/set", b"ON", False, world.projects).on is True
 
 
 def test_the_listener_publishes_a_compose_project(world, monkeypatch):
@@ -1034,7 +1053,7 @@ def test_the_listener_publishes_a_compose_project(world, monkeypatch):
     world.run()
     lst.publish_everything()
     assert broker.sent[0][0] == "homelab/deploy/sample/state" and broker.sent[0][1]["image_state"] == "current"
-    assert not any("hold" in topic for topic, *_ in broker.sent)
+    assert broker.sent[1] == ("homelab/deploy/sample/hold/state", "OFF", True)
 
 
 # ---------------------------------------------------------------- the command line
@@ -1081,7 +1100,7 @@ def test_status_is_run_status_for_the_other_modes(command, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("argv", [["run", "sample", "deploy"], ["run", "sample", "restart"], ["baseline", "sample"],
-                                  ["adopt", "sample"], ["hold", "sample"], ["release", "sample"], ["reset", "sample"]])
+                                  ["adopt", "sample"], ["reset", "sample"]])
 def test_every_other_command_refuses_a_compose_project(command, argv, capsys):
     assert cli.main(argv) == 2 and not (command.tmp / "log").exists()
 

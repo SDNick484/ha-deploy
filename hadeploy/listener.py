@@ -9,7 +9,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from . import ENV_FILE, REGISTRY, STATE_DIR, VERSION, discovery, holds, jobs, mqttclient, notify, poll, registry, status
+from . import ENV_FILE, REGISTRY, STATE_DIR, VERSION, compose, discovery, holds, jobs, mqttclient, notify, poll, registry, status
 from .validate import Command, HoldCommand, Rejection, is_hold_topic, validate, validate_hold
 
 log = logging.getLogger("ha-deploy")
@@ -98,7 +98,7 @@ class Listener:
                 self.hold(held)
             return
         result = validate(msg.topic, msg.payload, bool(msg.retain), self.projects, time.time(),
-                          self.base, self.max_age)
+                          self.base, self.max_age, compose.offer)
         if isinstance(result, Rejection):
             self.reject(result, msg)
             return
@@ -132,7 +132,7 @@ class Listener:
             self.publish_state(p, jobs.snapshot(p))
 
     def publish_hold(self, p) -> None:
-        if p.mode == "release":
+        if p.mode in registry.HOLD_MODES:
             self.client.publish(discovery.hold_state_topic(self.base, p.id), notify.hold_payload(p),
                                 qos=1, retain=True)
 
@@ -215,8 +215,10 @@ class Listener:
 
     def _run(self, p, cmd: Command) -> None:
         try:
-            jobs.Job(p, cmd.action, cmd.request_id, self.publish_state,
-                     judge=lambda p: poll.judge(p, self.env)).execute()
+            job = jobs.Job(p, cmd.action, cmd.request_id, self.publish_state, judge=lambda p: poll.judge(p, self.env))
+            job.execute()
+            if p.mode == "compose":     # its events, and an Install button for the update that waits now
+                poll.tell(self.env, p, job, self.projects)
         except jobs.Busy as e:   # a job started outside the listener (ha-deploy run)
             self._publish_busy(p, Rejection(f"busy: {e}", p.id, cmd.request_id))
         except Exception:  # noqa: BLE001

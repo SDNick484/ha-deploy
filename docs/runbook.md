@@ -1,6 +1,7 @@
 # Release-mode runbook
 
-What to do when a release-mode app is stuck, one section per situation. Every example uses the
+What to do when a release-mode app is stuck, one section per situation. The last two sections are about
+[compose projects](#a-compose-upgrade-that-rolled-back). Every example uses the
 project id `sample` (destination `/opt/sample`, service `sample`); use your own. Commands that start
 with `ha-deploy` run as the `deploy` user: `su -s /bin/sh deploy -c 'ha-deploy ...'`. Commands that
 need root say so. The state file is `/var/lib/ha-deploy-status/sample.json`, readable by anyone;
@@ -169,3 +170,82 @@ No `deployed` event, no `stuck` event, and a new commit is not going out. A heal
 **Commands**
 - `ha-deploy poll` runs one real poll at a terminal and prints its events, which shows whether the
   cause is gone.
+
+## A compose upgrade that rolled back
+
+A new image of a compose project was not healthy, and the one before runs again. Nothing is broken now.
+The examples use the project `sample` with `/opt/sample/compose.yaml` and its service `app`; everything that
+starts with `docker`, and everything in `/var/lib/ha-deploy-compose`, needs root.
+
+**What the state shows**
+- `result` is `rolled_back`, `failed_step` is `recreate` or `verify`, and a `rolled_back` event says in `reason`
+  which service failed and how. The service's `note` says that this image failed here before.
+- The poll does not try that image again. It does when the tag points at another one.
+
+**What to check**
+- `ha-deploy status sample`: what runs, and what waits.
+- Why it failed, as root: `less /var/lib/ha-deploy-compose/sample/last.log`. It ends with the last 200 lines
+  that the failed container printed, which is gone by now. It can hold secrets.
+
+**Commands**
+- What runs, by image and by the files it was created from:
+  `docker ps -a --filter label=com.docker.compose.project=sample --format '{{.Names}} {{.Status}}'`, then
+  `docker inspect -f '{{.Config.Image}} {{index .Config.Labels "com.docker.compose.project.config_files"}}' <name>`.
+  After a rollback the image is `repository@sha256:...` and the files are the compose file and
+  `/var/lib/ha-deploy-compose/sample/override.yaml`.
+- To try the same image again, for example after a fix in the compose file: `ha-deploy run sample upgrade`, or Install.
+  The upgrade recreates the service from the compose file as it is then, with every edit in it.
+- To wait for the next image, do nothing.
+- **Do not run a plain `docker compose up -d`** in `/opt/sample` while the override is there: it pulls the tag again
+  and starts the image that failed. To apply an edit without it, use both files:
+  `docker compose -f /opt/sample/compose.yaml -f /var/lib/ha-deploy-compose/sample/override.yaml up -d --pull never`.
+
+`failed_before_switch` is less than this: the pull failed or the upgrade was refused, and no container was touched.
+The event's `reason` says why. For a container that was created from more than one compose file, merge
+the files into the registered one and run `docker compose -f /opt/sample/compose.yaml up -d` once by hand. For a
+full disk, look at `docker system df` and decide yourself what may go: ha-deploy removes only what it pulled or
+replaced.
+
+## A compose rollback that failed
+
+The new image was not healthy, and the one before is not healthy either, or could not be started. The project
+is held, and nothing touches it until you have looked. When it carries your remote access, do this at the console
+or over another way in.
+
+**What the state shows**
+- `result` is `rollback_failed`, `hold` has `by` `cli` and both reasons, and a `rollback_failed` event of priority
+  `high` went out. `unfinished` is `rollback` when the previous image could not even be started; it is null when that one
+  runs and is not healthy.
+- `ha-deploy doctor` has a FAIL line for the project.
+
+**What to check, as root**
+1. What runs: `docker ps -a --filter label=com.docker.compose.project=sample`, and
+   `docker logs --tail 100 <name>` for what it says.
+2. What docker answered: `less /var/lib/ha-deploy-compose/sample/last.log`.
+3. Which images there are to go back to: `cat /var/lib/ha-deploy-compose/sample/state.json`. While something is
+   `unfinished`, `last` has for each service the image that ran before the upgrade (`previous`, as
+   `repository@sha256:...`); otherwise it is about the upgrade before that one. `kept` lists the tags that hold such
+   images on this host. `docker image ls --digests` shows the same images.
+
+**Putting a digest back by hand, as root**
+1. Write the image you want into the override, which keeps the compose file as it is
+   (`vim /var/lib/ha-deploy-compose/sample/override.yaml`):
+
+   ```yaml
+   services:
+     app:
+       image: ghcr.io/example/app@sha256:<64 hex>
+   ```
+2. `docker compose -f /opt/sample/compose.yaml -f /var/lib/ha-deploy-compose/sample/override.yaml up -d --no-deps --pull never app`.
+   Without `--pull never` it is downloaded when it is not on this host.
+3. When that image does not work either, the cause is not the image: look at the compose file, the disk (`df -h`),
+   and the data the container uses, which the newer image may have changed. An upgrade does not back up data.
+4. When all is well: `ha-deploy run sample upgrade` finishes what is `unfinished`. It looks at what runs, and closes
+   the matter when that is healthy. When nothing is `unfinished`, it installs whatever the tag points at, so leave it out.
+5. `ha-deploy release sample` lifts the hold. With `auto=yes` the poll goes on from there; the image that failed stays
+   on the list of failed ones until the tag moves.
+
+When `state.json` itself is damaged, every verb refuses with its path. Put the containers right as above, then
+move the file away (`mv /var/lib/ha-deploy-compose/sample/state.json /root/`): the next upgrade starts a new one. The
+tags in it are not known any more then; `docker image ls | grep ha-deploy-sample` finds them, and
+`docker image rm <repository:tag>` removes one.
