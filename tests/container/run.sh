@@ -389,4 +389,94 @@ loose=$(find /opt/web /opt/pkg ! -type l \( ! -user root -o -perm -0020 -o -perm
 [ -z "$loose" ] || fail "not root's, or writable by others: $loose"
 ok "npm, the tests, and the wheel's backend ran as the project's build user, and both apps were deployed"
 
+step "10. compose mode: deploy sees what runs through one read-only verb, and the poll reports a newer image"
+# The real `docker compose` reads the file here (it needs no engine for that). There is no engine in this
+# container, so what it would say about containers and images is canned, in the engine's own JSON.
+apk add --no-cache docker-cli docker-cli-compose >/dev/null
+mv /usr/bin/docker /usr/bin/docker.real
+dig() { printf 'sha256:%s' "$(printf '%s' "$1" | sha256sum | cut -d' ' -f1)"; }
+cat >/usr/bin/docker <<EOF
+#!/bin/sh
+echo "\$*" >>/tmp/docker-calls
+case "\$1 \$2" in
+	"compose -f") exec /usr/bin/docker.real "\$@" ;;
+	"ps -a") printf '%064d\n' 1 ;;
+	"inspect --type") printf '[{"Id": "%064d", "Image": "$(dig old-image)", "State": {"Status": "running", "Health": {"Status": "healthy"}}, "Config": {"Env": ["PASSWORD=hunter2"], "Labels": {"com.docker.compose.service": "app"}}}]\n' 1 ;;
+	"image inspect") [ "\$3" = "$(dig old-image)" ] || exit 1
+		echo '[{"Id": "$(dig old-image)", "RepoDigests": ["ghcr.io/example/app@$(dig old)"], "Os": "linux", "Architecture": "amd64"}]' ;;
+	*) exit 9 ;;
+esac
+EOF
+chmod 0755 /usr/bin/docker
+mkdir -p /opt/box
+cat >/opt/box/compose.yaml <<'EOF'
+services:
+  app:
+    image: ${APP_IMAGE}:latest
+    network_mode: host
+    environment:
+      PASSWORD: hunter2
+  other:
+    image: registry.example.com/other:1.2.3
+  off:
+    image: ghcr.io/example/off:latest
+    profiles: [never]
+EOF
+echo 'APP_IMAGE=ghcr.io/example/app' >/opt/box/.env
+echo 'box name="Box" mode=compose compose=/opt/box/compose.yaml services=app' >>/etc/ha-deploy/projects.conf
+/opt/ha-deploy/bin/ha-deploy-root sync-doas >/dev/null
+[ "$(grep -c ' box$' /etc/doas.d/ha-deploy.conf)" = 1 ] || fail "doas rules for box: $(grep ' box$' /etc/doas.d/ha-deploy.conf)"
+VERB="doas -n /opt/ha-deploy/bin/ha-deploy-root compose-inspect box"
+as_deploy "$VERB" >/tmp/box.json || fail "deploy cannot run compose-inspect"
+python3 - /tmp/box.json "$(dig old)" <<'EOF' || { cat /tmp/box.json; fail "compose-inspect printed something else"; }
+import json, sys
+doc = json.load(open(sys.argv[1]))
+app, = doc["services"]
+assert set(app) == {"name", "image", "container", "installed", "local"}
+assert app["image"] == "ghcr.io/example/app:latest", "interpolated from .env"
+assert app["container"] == {"state": "running", "health": "healthy"} and app["installed"]["digests"] == [sys.argv[2]]
+EOF
+if grep -q hunter2 /tmp/box.json; then fail "compose-inspect printed a secret of the compose file"; fi
+if as_deploy "$VERB extra" 2>/dev/null; then fail "doas let deploy add an argument to compose-inspect"; fi
+if as_deploy "doas -n /usr/bin/docker ps" 2>/dev/null; then fail "deploy can run docker as root"; fi
+if id -nG deploy | grep -qw docker; then fail "deploy is in the docker group"; fi
+ok "deploy reads the project through the verb, without the file's secrets, and gets nothing else"
+# The registry's answer is in the cache already, so the poll stays off the network.
+su-exec deploy python3 - "$(dig new)" "$(dig new-manifest)" "$(dig new-image)" <<'EOF'
+import json, sys, time
+path = "/var/lib/ha-deploy/poll.json"
+try:
+    data = json.load(open(path))
+except OSError:
+    data = {}
+digest, manifest, config = sys.argv[1:]
+data["compose"] = {"hosts": {}, "images": {"ghcr.io/example/app:latest": {
+    "at": time.time(), "digest": digest, "problem": None,
+    "platforms": {"linux/amd64": {"manifest": manifest, "config": config, "problem": None}}}}}
+json.dump(data, open(path, "w"))
+EOF
+as_deploy "ha-deploy poll" >/tmp/poll.out 2>/tmp/poll.err || { cat /tmp/poll.err; fail "poll exited non-zero"; }
+[ "$(cut -d' ' -f1,2 /tmp/poll.out)" = "image_available box" ] || { cat /tmp/poll.out /tmp/poll.err; fail "poll events for a newer image"; }
+box() { python3 -c 'import json, sys; print(eval(sys.argv[1], {"c": json.load(open("/var/lib/ha-deploy-status/box.json"))["compose"]}))' "$1"; }
+[ "$(box '(c["status"], c["image_state"], c["error"], c["services"][0]["available"])')" = "('running', 'behind', None, '$(dig new)')" ] ||
+	fail "box.json is: $(cat /var/lib/ha-deploy-status/box.json)"
+as_deploy "ha-deploy poll" >/tmp/poll.out 2>/dev/null || fail "the second poll exited non-zero"
+[ ! -s /tmp/poll.out ] || { cat /tmp/poll.out; fail "the same image was reported twice"; }
+as_deploy "ha-deploy status box" >/tmp/box.out 2>&1 || { cat /tmp/box.out; fail "ha-deploy status box failed"; }
+grep -q "containers running, images behind" /tmp/box.out || { cat /tmp/box.out; fail "ha-deploy status box said something else"; }
+if grep -Ev '^(compose -f /opt/box/compose.yaml config --format json|ps -a -q |inspect --type container |image inspect )' /tmp/docker-calls; then
+	fail "docker was asked for more than it takes to read"
+fi
+ok "one image_available event, the state file, and status agree; docker was only read"
+chmod g+w /opt/box/compose.yaml
+if as_deploy "$VERB" >/tmp/box.out 2>&1; then fail "compose-inspect used a file its group can write"; fi
+grep -q "/opt/box/compose.yaml is owned by uid 0 with mode 0664" /tmp/box.out || { cat /tmp/box.out; fail "refused for another reason"; }
+as_deploy "ha-deploy poll" >/dev/null 2>&1 || fail "poll exited non-zero for a refused compose file"
+box 'c["error"]' | grep -q "mode 0664" || fail "box.json does not say why: $(box 'c["error"]')"
+[ "$(health_commit)" = "$B" ] || fail "the refused project changed another one"
+as_deploy "ha-deploy list" >/tmp/box.out 2>&1 || { cat /tmp/box.out; fail "one refused project broke the others"; }
+chmod g-w /opt/box/compose.yaml
+as_deploy "$VERB" >/dev/null || fail "the repaired file is still refused"
+ok "a compose file its group can write is refused with its path and mode, and only that project is affected"
+
 printf '\nALL OK\n'

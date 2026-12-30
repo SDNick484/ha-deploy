@@ -675,6 +675,9 @@ def healthy(url: str, code: int) -> bool:
 
 def snapshot(p: Project) -> dict:
     """State to publish at listener start-up, before any job has run."""
+    if p.mode == "compose":
+        from . import compose
+        return compose.snapshot(p)
     persisted = StateStore(p).load()
     last = persisted.get("last") or {}
     info = git_info(p)

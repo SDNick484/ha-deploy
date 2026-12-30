@@ -12,10 +12,12 @@
                        `ha-deploy hold` and `release` through publish_state
 
 Kinds that reach a phone are `rolled_back`, `rollback_failed`, `failed_before_switch`, `stale_hold`,
-and `stuck`. A successful deploy stays silent, and `held` is told once through the hold switch.
+`stuck`, and `image_available` (a compose project's tag points at a newer image). A successful deploy
+stays silent, and `held` is told once through the hold switch.
 
 De-duplication belongs to the poll, not here: `poll.run_once` only returns a `stuck` or
-`stale_hold` event once per 24 hours per project and reason (STATE_DIR/poll.json). This module
+`stale_hold` event once per 24 hours per project and reason (STATE_DIR/poll.json), and an
+`image_available` event once per image and digest (the project's state.json). This module
 publishes every event it is given, so there is exactly one record that can say "already sent".
 
 The broker being away must never fail a poll or a deploy, and must not lose an event either. Every
@@ -29,9 +31,9 @@ empty, and with `heartbeat=True`, the heartbeat carries `mqtt` in its problems s
 An idle run with an empty outbox never connects. Retained state is not queued: it is rebuilt from the
 state file the next time anything republishes it.
 
-A payload carries only the keys in PAYLOAD_KEYS, each checked: no config value, no token, and no
-health response body can reach the broker through an event, because the free-text `detail` the
-poll keeps for its own log is not one of them.
+A payload carries only the keys in PAYLOAD_KEYS (and IMAGE_KEYS for `image_available`), each checked:
+no config value, no token, and no health response body can reach the broker through an event, because the
+free-text `detail` the poll keeps for its own log is not one of them.
 """
 from __future__ import annotations
 
@@ -42,15 +44,16 @@ import os
 import threading
 import time
 
-from . import REGISTRY, discovery, holds, jobs, mqttclient, selfupdate, status
+from . import REGISTRY, discovery, holds, imageref, jobs, mqttclient, selfupdate, status
 from .poll import Event
 from .registry import Project
 
 log = logging.getLogger("hadeploy.notify")
 
-KINDS = ("rolled_back", "rollback_failed", "failed_before_switch", "stale_hold", "stuck")
+KINDS = ("rolled_back", "rollback_failed", "failed_before_switch", "stale_hold", "stuck", "image_available")
 HIGH_PRIORITY = ("rollback_failed",)
 PAYLOAD_KEYS = ("kind", "project", "name", "sha7", "previous7", "step", "reason", "log", "priority", "at")
+IMAGE_KEYS = ("image", "installed", "available")        # only in an image_available payload
 CONNECT_WAIT = 5.0          # seconds to wait for the broker to accept the connection
 SEND_BUDGET = 15.0          # seconds for all the publishes of one call
 OUTBOX_MAX = 50             # undelivered events kept; the oldest are dropped past this
@@ -75,17 +78,22 @@ def _text(v, limit: int = 200) -> str | None:
     return " ".join(str(v).split())[:limit] or None
 
 
+def _keys(kind: str) -> tuple[str, ...]:
+    return PAYLOAD_KEYS + IMAGE_KEYS if kind == "image_available" else PAYLOAD_KEYS
+
+
 def payload(e: Event, name: str | None = None, at: str | None = None) -> dict:
     """The MQTT payload of a published event. Raises ValueError for a kind that is not published.
 
     `name` is the project's display name (the id when not given). `reason` is the stuck reason for
-    `stuck` and the hold's own one-line reason for `stale_hold`; it is None for the rest."""
+    `stuck` and the hold's own one-line reason for `stale_hold`; it is None for the rest.
+    `image_available` also has the image reference and the two short digests."""
     if e.kind not in KINDS:
         raise ValueError(f"event kind {e.kind!r} is not published")
     f = e.fields
     step = f.get("step")
     log_path = f.get("log")
-    return {
+    out = {
         "kind": e.kind,
         "project": e.project,
         "name": _text(name or e.project or "ha-deploy", 100),
@@ -97,6 +105,9 @@ def payload(e: Event, name: str | None = None, at: str | None = None) -> dict:
         "priority": "high" if e.kind in HIGH_PRIORITY else "normal",
         "at": at or status.utcnow(),
     }
+    if e.kind == "image_available":
+        out.update({k: _text(f.get(k), imageref.MAX_REF) for k in IMAGE_KEYS})
+    return out
 
 
 def topic(base: str, e: Event) -> str:
@@ -148,14 +159,23 @@ def self_state_message(base: str) -> tuple[str, str, bool]:
     return discovery.self_state_topic(base), json.dumps(selfupdate.state(), separators=(",", ":")), True
 
 
+def _facts(p: Project) -> dict:
+    """The state file of `p` without the time of the last look at a compose project, which is not published:
+    a run that found nothing new must not count as a change."""
+    st = status.read(p)
+    if st.get("compose"):
+        st["compose"].pop("checked_at")
+    return st
+
+
 def states(projects) -> dict[str, dict]:
-    """The state file of every release-mode project, to compare with `changed_since` after a run."""
-    return {p.id: status.read(p) for p in projects.values() if p.mode == "release"}
+    """The state file of every release-mode and compose project, to compare with `changed_since` after a run."""
+    return {p.id: _facts(p) for p in projects.values() if p.mode in ("release", "compose")}
 
 
 def changed_since(before: dict[str, dict], projects) -> list[str]:
-    """Ids of the release-mode projects whose state file is not what `before` recorded."""
-    return [pid for pid, old in before.items() if pid in projects and status.read(projects[pid]) != old]
+    """Ids of the projects whose state file is not what `before` recorded."""
+    return [pid for pid, old in before.items() if pid in projects and _facts(projects[pid]) != old]
 
 
 # ---------------------------------------------------------------- the broker
@@ -235,8 +255,8 @@ def _entry_ok(entry) -> bool:
     pl = entry["payload"]
     return (isinstance(entry["topic"], str) and entry["topic"].endswith("/event")
             and "\n" not in entry["topic"] and len(entry["topic"]) <= 300
-            and isinstance(pl, dict) and set(pl) == set(PAYLOAD_KEYS)
-            and pl["kind"] in KINDS and _epoch(pl["at"]) is not None)
+            and isinstance(pl, dict) and pl.get("kind") in KINDS and set(pl) == set(_keys(pl["kind"]))
+            and _epoch(pl["at"]) is not None)
 
 
 def _label(entry: dict) -> str:

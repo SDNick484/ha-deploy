@@ -51,6 +51,8 @@ def validate(topic: str, payload: bytes, retain: bool, projects, now: float,
         return Rejection("retained message (commands must never be retained)", known)
     if known is None:
         return Rejection(f"unknown project {pid!r}")
+    if projects[pid].mode == "compose":
+        return Rejection(f"{pid!r} is a compose project, which is only reported on and takes no commands", known)
     if len(payload) > MAX_PAYLOAD:
         return Rejection(f"payload too large ({len(payload)} bytes)", known)
     try:

@@ -2,7 +2,7 @@
 # Root helper for ha-deploy. Reached only through doas with exact-argument rules:
 #   permit nopass deploy as root cmd /opt/ha-deploy/bin/ha-deploy-root args promote <id>
 # (or, for a release-mode project, one rule per release verb: build, apply-system, snapshot,
-# restore, activate, migrate)
+# restore, activate, migrate; for a compose project, one rule for compose-inspect)
 # System Python in isolated mode, code from the root-owned /opt/ha-deploy/lib only.
 import sys
 

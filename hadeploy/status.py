@@ -12,12 +12,29 @@ STATUS_DIR/<id>.json is read by Workbench and logwatch, so its schema is a contr
 `result` is null until the project is adopted. `waiting` is null or {"reason", "since"};
 `hold` is null or {"reason", "by", "at", "pr"}. `bad` keeps the last 20 SHAs.
 
+A compose project (mode=compose, see hadeploy/compose.py) has the same file with one more field, `compose`,
+null until the first poll run has looked at it. `running`, `target`, and the other release fields stay empty.
+
+    "compose": {"schema": 1, "checked_at": "2026-12-03T10:00:00Z",
+      "status": "running | unhealthy | stopped", "image_state": "behind | current | pinned | unknown",
+      "error": null, "health": 200, "healthy": true,
+      "services": [{"name": "app", "image": "ghcr.io/example/app:latest", "state": "behind",
+        "reason": null, "note": null, "installed": "sha256:<64 hex>", "local": "sha256:<64 hex>",
+        "available": "sha256:<64 hex>", "container": "running", "health": "healthy"}]}
+
+`error` says in one line why the project could not be inspected; `status` is then null and `services` empty.
+`image_state` sums up the state of the services' images. `health` is what the registry line's health=
+answered: null without one, an HTTP status, or "no answer"; and `healthy` whether that counts as up. Of a
+service, `reason` says why its state is unknown, `note` what the state does not cover, `installed` is the
+digest the running image was pulled by, `local` the one the reference points at on this host, and `available`
+the one it points at in the registry. A digest, `image`, `container`, and `health` are null when there is none.
+
 STATUS_DIR/registry.json summarises the registry so a reader can tell which projects are still
 in recipe mode without reading /etc/ha-deploy/projects.conf:
 
-    {"schema": 1, "projects": [{"id": "sample", "name": "Sample", "mode": "recipe | release",
-      "recipe": "copy | node | wheel | release", "repo": "owner/name or null",
-      "src": "/srv/apps/app", "adopted": "true | false (release mode), null (recipe mode)"}]}
+    {"schema": 1, "projects": [{"id": "sample", "name": "Sample", "mode": "recipe | release | compose",
+      "recipe": "copy | node | wheel | release | compose", "repo": "owner/name or null",
+      "src": "/srv/apps/app or null", "adopted": "true | false (release mode), null (the others)"}]}
 
 It never carries health URLs, destinations, keys, or services.
 
@@ -46,9 +63,15 @@ import re
 import threading
 
 from . import STATE_DIR, STATUS_DIR
+from .imageref import DIGEST_RE
 from .registry import Project
 
 SCHEMA = 1
+COMPOSE_SCHEMA = 1
+IMAGE_STATES = ("behind", "current", "pinned", "unknown")
+CONTAINER_STATUSES = ("running", "unhealthy", "stopped")
+COMPOSE_FIELDS = ("schema", "checked_at", "status", "image_state", "error", "health", "healthy", "services")
+SERVICE_FIELDS = ("name", "image", "state", "reason", "note", "installed", "local", "available", "container", "health")
 KEEP_BAD = 20
 RESULTS = ("deployed", "rolled_back", "rollback_failed", "failed_before_switch", "current", "adopted")
 WAIT_REASONS = ("ci_pending", "ci_missing", "ci_failed", "needs_registry_edit", "github_unreachable", "token_rejected")
@@ -65,11 +88,16 @@ def utcnow() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _fields(p: Project) -> tuple[str, ...]:
+    return (*FIELDS, "compose") if p.mode == "compose" else FIELDS
+
+
 def _defaults(p: Project) -> dict:
-    return {"schema": SCHEMA, "id": p.id, "repo": p.repo, "running": None, "previous": None,
+    out = {"schema": SCHEMA, "id": p.id, "repo": p.repo, "running": None, "previous": None,
             "target": None, "result": None, "result_at": None, "failed_sha": None,
             "failed_step": None, "bad": [], "waiting": None, "hold": None,
             "system_changed": [], "commits": 0, "log": None}
+    return {**out, "compose": None} if p.mode == "compose" else out
 
 
 def _path(p: Project) -> str:
@@ -86,6 +114,24 @@ def _time(v) -> bool:
 
 def _line(v, limit: int = 200) -> bool:
     return isinstance(v, str) and 0 < len(v) <= limit and "\n" not in v and "\r" not in v
+
+
+def _compose(v) -> bool:
+    def null_or(x, ok) -> bool:
+        return x is None or ok(x)
+
+    def service(s) -> bool:
+        return (isinstance(s, dict) and set(s) == set(SERVICE_FIELDS) and _line(s["name"], 100)
+                and s["state"] in IMAGE_STATES and null_or(s["image"], lambda x: _line(x, 512))
+                and all(null_or(s[k], _line) for k in ("reason", "note", "container", "health"))
+                and all(null_or(s[k], lambda x: isinstance(x, str) and bool(DIGEST_RE.match(x)))
+                        for k in ("installed", "local", "available")))
+    return (isinstance(v, dict) and set(v) == set(COMPOSE_FIELDS) and v["schema"] == COMPOSE_SCHEMA
+            and _time(v["checked_at"]) and v["image_state"] in IMAGE_STATES
+            and null_or(v["status"], lambda x: x in CONTAINER_STATUSES) and null_or(v["error"], _line)
+            and (v["health"] in (None, "no answer") or type(v["health"]) is int)
+            and null_or(v["healthy"], lambda x: type(x) is bool)
+            and isinstance(v["services"], list) and all(service(s) for s in v["services"]))
 
 
 def _check(field: str, v) -> None:
@@ -106,6 +152,7 @@ def _check(field: str, v) -> None:
         "system_changed": lambda: isinstance(v, list) and all(s in SYSTEM_PARTS for s in v),
         "commits": lambda: type(v) is int and v >= 0,
         "log": lambda: v is None or (_line(v, 4096) and v.startswith("/")),
+        "compose": lambda: v is None or _compose(v),
     }[field]()
     if not ok:
         raise ValueError(f"state file field {field} has an invalid value")
@@ -120,7 +167,7 @@ def read(p: Project) -> dict:
     except (OSError, ValueError):
         return out
     if isinstance(data, dict):
-        for k in FIELDS:
+        for k in _fields(p):
             if k in data:
                 try:
                     _check(k, data[k])
@@ -167,7 +214,7 @@ def _write_json(path: str, data: dict) -> None:
 def write(p: Project, **fields) -> dict:
     """Merge `fields` into the project's state file and return the whole state."""
     for k, v in fields.items():
-        if k not in FIELDS:
+        if k not in _fields(p):
             raise TypeError(f"unknown state file field {k!r}")
         _check(k, v)
     if "bad" in fields:
@@ -197,7 +244,7 @@ def registry_summary(projects) -> dict:
             raise ValueError(f"project {p.id}: name must be one short line")
         release = p.mode == "release"
         entries.append({"id": p.id, "name": p.name, "mode": p.mode, "recipe": p.recipe,
-                        "repo": p.repo if release else None, "src": p.src,
+                        "repo": p.repo if release else None, "src": p.src or None,
                         "adopted": (read(p)["result"] is not None) if release else None})
     out = {"schema": SCHEMA, "projects": entries}
     _write_json(os.path.join(STATUS_DIR, "registry.json"), out)
