@@ -14,7 +14,11 @@
                                           each release-mode app, and each compose project as the last
                                           poll run found it; OK, WARN, or FAIL per line, exit 1
                                           when any FAIL
-  ha-deploy run <id> <action>             run an action locally (same locks as the listener)
+  ha-deploy run <id> <action>             run an action locally (same locks as the listener); for a compose
+                                          project: `upgrade` pulls newer images, recreates what changed, and
+                                          puts the previous images back when that is not healthy (it also
+                                          finishes one that was cut off, and is not stopped by a hold), and
+                                          `rollback` puts the images before the last upgrade back
   ha-deploy status <id>                   the same as `run <id> status`; for a compose project: its
                                           containers, and what each image's tag points at now in the
                                           registry (reads only, and records nothing)
@@ -27,7 +31,8 @@
                                           validate a repo's deploy/app.toml; with --project also check it
                                           against that release-mode project's registry pins (exit 0 only
                                           when valid and inside the pins; problems on stderr)
-  ha-deploy hold <id> [--reason TEXT]     stop automatic deploys of a release-mode app until released
+  ha-deploy hold <id> [--reason TEXT]     stop automatic deploys of a release-mode app, or upgrades of a
+                                          compose project, until released
   ha-deploy release <id>                  clear that hold
   ha-deploy reset <id> [--yes]            release mode: forget the running release in the state file
                                           (running, target, and waiting become null; previous, bad, result,
@@ -40,7 +45,8 @@
                                           problems over MQTT; --dry-run only reports. It also records
                                           whether ha-deploy itself is behind a green main (notify only:
                                           the update entity and status/self.json; it never installs), and
-                                          whether a compose project's images have a newer one (report only)
+                                          whether a compose project's images have a newer one, and with
+                                          auto=yes installs it once it was there for an hour
   ha-deploy pub <id> <action> [--age S] [--retain] [--raw JSON]
                                           publish a test command (to see what the listener rejects)
 """
@@ -58,7 +64,7 @@ import sys
 import time
 import uuid
 
-from . import ACTIONS, ENV_FILE, REGISTRY, discovery, guard, holds, jobs, manifest, mqttclient, registry
+from . import ACTIONS, COMPOSE_ACTIONS, ENV_FILE, REGISTRY, discovery, guard, holds, jobs, manifest, mqttclient, registry
 from . import DEPLOY_USER
 
 
@@ -247,7 +253,7 @@ def cmd_list(projects, as_json: bool = False) -> int:
 def cmd_compose_status(p: registry.Project) -> int:
     """A compose project as it is now. The registries are asked only what the poll does not know from the last
     hour, and nothing is written: the state file and what Home Assistant shows stay the poll's."""
-    from . import compose, poll
+    from . import compose, poll, status
     probe = compose.Probe()
     c = compose.look(p, compose.Upstream(poll.compose_cache()[0], time.time, probe.fetch), probe)
     health = f", {p.health} -> {c['health']}" if p.health else ""
@@ -259,10 +265,40 @@ def cmd_compose_status(p: registry.Project) -> int:
         print(f"  {s['name']}: {s['image'] or 'no image:'} is {s['state']}, container "
               f"{s['container'] or 'missing'}{', ' + s['health'] if s['health'] else ''}")
         for label, value in (("installed", s["installed"]), ("available", s["available"]),
-                             ("reason", s["reason"]), ("note", s["note"])):
+                             ("reason", s["reason"]), ("note", s["note"]),
+                             ("edited", s["edited"] and "the compose file changed since; an upgrade applies that")):
             if value:
                 print(f"    {label:9} {value}")
+    if c["blocked"]:
+        print(f"  an upgrade would be refused: {c['blocked']}")
+    if c["unfinished"]:
+        print(f"  the last {c['unfinished']} was not finished; the next poll run goes on with it, "
+              f"or `ha-deploy run {p.id} upgrade` now")
+    st = status.read(p)
+    if st["result"]:
+        print(f"  last upgrade: {st['result']} at {st['result_at']}, {st['log']}")
+    if st["hold"]:
+        print(f"  held since {st['hold']['at']}: {st['hold']['reason']}")
     return 0
+
+
+def cmd_compose_run(p: registry.Project, action: str, projects) -> int:
+    """An upgrade or a rollback, printed as it goes, and then told to Home Assistant."""
+    from . import poll
+    from .listener import load_env
+    job = jobs.Job(p, action, f"cli-{uuid.uuid4().hex[:8]}", lambda _p, _s: None)
+    job.echo = True
+    try:
+        final = job.execute()
+    except jobs.Busy as e:
+        print(f"busy: {e}", file=sys.stderr)
+        return 3
+    print(f"log: {job.logfile}")
+    try:
+        poll.tell(load_env(ENV_FILE), p, job, projects)
+    except OSError:
+        pass                        # no MQTT settings on this machine: nobody to tell
+    return 0 if final["job"]["status"] == "succeeded" else 1
 
 
 def cmd_pub(env, pid, action, age, retain, raw) -> int:
@@ -328,8 +364,8 @@ def _tell_home_assistant(p: registry.Project) -> None:
 
 
 def cmd_hold(p: registry.Project, reason: str) -> int:
-    if p.mode != "release":
-        print(f"{p.id} is not a release-mode project; holds only apply to those", file=sys.stderr)
+    if p.mode not in registry.HOLD_MODES:
+        print(f"{p.id} is not a release-mode or compose project; holds only apply to those", file=sys.stderr)
         return 2
     try:
         h = holds.set(p, reason, "cli")
@@ -342,8 +378,8 @@ def cmd_hold(p: registry.Project, reason: str) -> int:
 
 
 def cmd_release(p: registry.Project) -> int:
-    if p.mode != "release":
-        print(f"{p.id} is not a release-mode project; holds only apply to those", file=sys.stderr)
+    if p.mode not in registry.HOLD_MODES:
+        print(f"{p.id} is not a release-mode or compose project; holds only apply to those", file=sys.stderr)
         return 2
     print(f"{p.id}: hold cleared" if holds.clear(p) else f"{p.id}: no hold to clear")
     _tell_home_assistant(p)
@@ -409,7 +445,8 @@ def cmd_poll(projects, dry_run: bool) -> int:
     self_before = None if dry_run else selfupdate.state()
     events = poll.run_once(projects, env, remote_head=poll.git_remote_head,
                            deploy=poll.run_deploy, fetch=github.http_fetch, now=time.time,
-                           dry_run=dry_run, self_probe=selfupdate.Probe(), compose_probe=compose.Probe())
+                           dry_run=dry_run, self_probe=selfupdate.Probe(), compose_probe=compose.Probe(),
+                           upgrader=poll.run_upgrade)
     for e in events:
         print(f"{e.kind} {e.project or '-'} {json.dumps(e.fields, sort_keys=True)}")
     if before is not None:
@@ -726,7 +763,14 @@ def _doctor_compose(p: registry.Project, now: float) -> tuple[str, str]:
     age = now - (notify._epoch(c["checked_at"]) or 0)
     if c["error"]:
         return "FAIL", f"could not be inspected {_age(age)} ago: {c['error']}"
-    text = f"containers {c['status']}, images {c['image_state']}, looked at {_age(age)} ago"
+    held = " (held)" if holds.get(p) else ""
+    text = f"containers {c['status']}, images {c['image_state']}, looked at {_age(age)} ago{held}"
+    if status.read(p)["result"] == "rollback_failed":
+        return "FAIL", f"{text}; the last rollback failed, see docs/runbook.md"
+    if c["unfinished"]:
+        return "WARN", f"{text}; the last {c['unfinished']} was not finished"
+    if c["blocked"]:
+        return "WARN", f"{text}; an upgrade would be refused: {c['blocked']}"
     if c["healthy"] is False:
         return "WARN", f"{text}; {p.health} -> {c['health']}"
     return ("OK" if c["status"] == "running" and age <= HEARTBEAT_MAX_AGE else "WARN"), text
@@ -801,7 +845,7 @@ def main(argv: list[str] | None = None) -> int:
     ls.add_argument("--json", action="store_true")
     r = sub.add_parser("run")
     r.add_argument("project")
-    r.add_argument("action", choices=ACTIONS)
+    r.add_argument("action", choices=list(dict.fromkeys(ACTIONS + COMPOSE_ACTIONS)))
     st = sub.add_parser("status")
     st.add_argument("project")
     b = sub.add_parser("baseline")
@@ -862,11 +906,12 @@ def main(argv: list[str] | None = None) -> int:
     p = projects[a.project]
     if a.cmd in ("run", "status"):
         action = a.action if a.cmd == "run" else "status"
-        if p.mode == "compose":
-            if action == "status":
-                return cmd_compose_status(p)
-            print(f"{p.id} is a compose project, which is only reported on; the one action is status", file=sys.stderr)
+        allowed = COMPOSE_ACTIONS if p.mode == "compose" else ACTIONS
+        if action not in allowed:
+            print(f"{p.id} is a {p.mode} project; its actions are {', '.join(allowed)}", file=sys.stderr)
             return 2
+        if p.mode == "compose":
+            return cmd_compose_status(p) if action == "status" else cmd_compose_run(p, action, projects)
         try:
             final = jobs.Job(p, action, f"cli-{uuid.uuid4().hex[:8]}",
                              lambda _p, _s: None).execute()

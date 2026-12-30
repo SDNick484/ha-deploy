@@ -9,9 +9,9 @@ and automations can rely on them: button.deploy_<oid>_<action>,
 sensor.deploy_<oid>_status|commit|last_run, binary_sensor.deploy_<oid>_update,
 and for release mode switch.deploy_<oid>_hold and sensor.deploy_<oid>_result.
 
-A compose project (mode=compose) gets two entities and no buttons: sensor.deploy_<oid>_status, the state of
-its containers, and update.deploy_<oid>, which shows when a newer image is available. That one has no command
-topic either.
+A compose project (mode=compose) gets no buttons: sensor.deploy_<oid>_status is the state of its containers,
+and update.deploy_<oid> shows when a newer image is available and can install it. It has the hold switch and the
+result sensor as well.
 
 The device also has one `update` entity for ha-deploy itself, update.deploy_self: it shows when
 `main` has a green commit that is not installed, and it has no command topic, so Home Assistant
@@ -23,9 +23,10 @@ makes Home Assistant create a second set. DEVICE_NAME is only the device's displ
 """
 from __future__ import annotations
 
+import json
 import re
 
-from . import ACTIONS, VERSION, status
+from . import ACTIONS, VERSION, compose, status
 from .registry import Project
 
 ICONS = {"status": "mdi:information-outline", "pull": "mdi:source-pull", "build": "mdi:hammer-wrench",
@@ -81,7 +82,8 @@ def compose_components(p: Project, base: str, device_id: str = DEVICE_ID) -> dic
     """Both entities read the one retained state and have all of it as attributes. Home Assistant refuses an
     update message with a null version or a key it does not know, so the template picks the three it takes,
     and it cannot be told that a version is not known any more: while the state is unknown the update entity
-    is unavailable, which is never "up to date"."""
+    is unavailable, which is never "up to date". The Install button sends `pl_inst` as it is here, so it names
+    the update that waits (compose.offer), and this payload is published again whenever that changes."""
     state_t = state_topic(base, p.id)
     return {
         f"{p.oid}_status": {
@@ -101,12 +103,39 @@ def compose_components(p: Project, base: str, device_id: str = DEVICE_ID) -> dic
             "stat_t": state_t, "json_attr_t": state_t,
             "val_tpl": "{% if value_json.installed_version and value_json.latest_version %}"
                        "{{ {'installed_version': value_json.installed_version, "
-                       "'latest_version': value_json.latest_version, 'title': value_json.title} | to_json }}"
+                       "'latest_version': value_json.latest_version, 'title': value_json.title, "
+                       "'in_progress': value_json.in_progress} | to_json }}"
                        "{% else %}{}{% endif %}",
             "avty": [{"t": f"{base}/availability"},
                      {"t": state_t, "val_tpl": "{{ 'online' if value_json.installed_version and "
                                                "value_json.latest_version else 'offline' }}"}],
             "avty_mode": "all",
+            "cmd_t": f"{base}/{p.id}/set", "qos": 1, "retain": False,
+            "pl_inst": json.dumps({"action": "upgrade", "request_id": "ha-install", "offer": compose.offer(p) or "none"}),
+        },
+        **hold_and_result(p, base, device_id),
+    }
+
+
+def hold_and_result(p: Project, base: str, device_id: str = DEVICE_ID) -> dict[str, dict]:
+    state_t = state_topic(base, p.id)
+    return {
+        f"{p.oid}_hold": {
+            "p": "switch", "name": f"{p.name} hold", "icon": "mdi:pause-octagon-outline",
+            "unique_id": f"{device_id}_{p.oid}_hold",
+            "default_entity_id": f"switch.deploy_{p.oid}_hold",
+            "cmd_t": hold_command_topic(base, p.id), "pl_on": "ON", "pl_off": "OFF",
+            "stat_t": hold_state_topic(base, p.id), "stat_on": "ON", "stat_off": "OFF",
+            "qos": 1, "retain": False,
+        },
+        f"{p.oid}_result": {
+            "p": "sensor", "name": f"{p.name} result", "icon": "mdi:clipboard-check-outline",
+            "unique_id": f"{device_id}_{p.oid}_result",
+            "default_entity_id": f"sensor.deploy_{p.oid}_result",
+            "dev_cla": "enum", "ops": list(status.RESULTS),
+            "stat_t": state_t, "json_attr_t": state_t,
+            # "None" is the MQTT sensor's own marker for "no value" (not adopted yet) -> unknown
+            "val_tpl": "{{ value_json.result if value_json.result else 'None' }}",
         },
     }
 
@@ -161,23 +190,7 @@ def components(p: Project, base: str, device_id: str = DEVICE_ID) -> dict[str, d
             "{{ 'ON' if (value_json.remote_sha and value_json.deployed_sha "
             "and value_json.remote_sha != value_json.deployed_sha "
             "and (value_json.target or value_json.result != 'current')) else 'OFF' }}")
-        out[f"{p.oid}_hold"] = {
-            "p": "switch", "name": f"{p.name} hold", "icon": "mdi:pause-octagon-outline",
-            "unique_id": f"{device_id}_{p.oid}_hold",
-            "default_entity_id": f"switch.deploy_{p.oid}_hold",
-            "cmd_t": hold_command_topic(base, p.id), "pl_on": "ON", "pl_off": "OFF",
-            "stat_t": hold_state_topic(base, p.id), "stat_on": "ON", "stat_off": "OFF",
-            "qos": 1, "retain": False,
-        }
-        out[f"{p.oid}_result"] = {
-            "p": "sensor", "name": f"{p.name} result", "icon": "mdi:clipboard-check-outline",
-            "unique_id": f"{device_id}_{p.oid}_result",
-            "default_entity_id": f"sensor.deploy_{p.oid}_result",
-            "dev_cla": "enum", "ops": list(status.RESULTS),
-            "stat_t": state_t, "json_attr_t": state_t,
-            # "None" is the MQTT sensor's own marker for "no value" (not adopted yet) -> unknown
-            "val_tpl": "{{ value_json.result if value_json.result else 'None' }}",
-        }
+        out.update(hold_and_result(p, base, device_id))
     return out
 
 

@@ -4,16 +4,17 @@ A successful deploy is silent. These events are what reach a phone, through one 
 Home Assistant that listens on `homelab/deploy/+/event` (the base topic `homelab/deploy` is the
 default; use your `BASE_TOPIC` if you changed it).
 
-`ha-deploy poll` publishes an event for each of these, never retained, at QoS 1:
+`ha-deploy poll` publishes an event for each of these, never retained, at QoS 1. An upgrade of a compose project
+sends the first three as well, whoever started it:
 
 | `kind` | when | `priority` |
 |---|---|---|
 | `rolled_back` | a deploy failed after the switch and the old release is running again | `normal` |
 | `rollback_failed` | the rollback did not end healthy; the app is held for a person | `high` |
 | `failed_before_switch` | a deploy failed before anything was switched (the build, usually); the old release never stopped | `normal` |
-| `stale_hold` | an app has been held for 3 days while its branch has a newer commit; repeated every 24 hours | `normal` |
+| `stale_hold` | an app has been held for 3 days while its branch has a newer commit, or a compose project while a newer image waits; repeated every 24 hours | `normal` |
 | `image_available` | a tag that a compose project uses points at a newer image; once for each image and digest | `normal` |
-| `stuck` | the deployer needs a person (GitHub unreachable for an hour, a rejected token, CI pending for 2 hours, a manifest outside its pins, a dirty checkout, a lock held for 30 minutes); repeated at most every 24 hours per reason | `normal` |
+| `stuck` | the deployer needs a person (GitHub unreachable for an hour, a rejected token, CI pending for 2 hours, a manifest outside its pins, a dirty checkout, a lock held for 30 minutes, an `auto=yes` upgrade that is refused); repeated at most every 24 hours per reason | `normal` |
 
 The topic is `<base>/<id>/event`, or `<base>/deployer/event` when the problem is the deployer's
 own (no project). The payload is JSON with exactly these keys:
@@ -25,8 +26,8 @@ own (no project). The payload is JSON with exactly these keys:
 | `name` | the project's display name, or `ha-deploy` |
 | `sha7` | the first 7 characters of the commit concerned, or `null` |
 | `previous7` | the first 7 characters of the release that was running before, or `null` |
-| `step` | the step that failed (`build`, `verify`, ...), or `null` |
-| `reason` | for `stuck`, a short name such as `github_unreachable`; for `stale_hold`, the hold's own reason; else `null` |
+| `step` | the step that failed (`build`, `verify`, ...; `pull`, `recreate`, or `verify` for a compose project), or `null` |
+| `reason` | for `stuck`, a short name such as `github_unreachable`; for `stale_hold`, the hold's own reason; for an upgrade of a compose project, the service and what was wrong with it; else `null` |
 | `log` | path of the job log on the deploy host, or `null` |
 | `priority` | `normal` or `high` (only `rollback_failed` is `high`) |
 | `at` | when the event was published, UTC, `2026-12-03T10:00:00Z` form |
@@ -131,8 +132,8 @@ empty the heartbeat file has `mqtt` in its `problems`.
 
 # Home Assistant: the hold switch and the result sensor
 
-Each release-mode project shows up in the ha-deploy device with two extra entities (the
-registry line decides: a project in `mode=release` gets them, the others do not):
+Each release-mode and each compose project shows up in the ha-deploy device with these two entities (the
+registry line decides: a project in recipe mode does not get them):
 
 | entity | what it is |
 |---|---|
@@ -162,19 +163,28 @@ reminder (`stale_hold`) comes through the automation above after 3 days, and eve
 
 # Home Assistant: compose projects
 
-A project in `mode=compose` (see the README, "Compose projects") has two entities and no buttons, no hold
-switch, and no command topic. Nothing in Home Assistant can pull an image or restart its containers.
+A project in `mode=compose` (see the README, "Compose projects") has these two entities, the hold switch and the
+result sensor above, and no buttons. Rollback is not offered here: it is `ha-deploy run <id> rollback` on the host.
 
 | entity | what it is |
 |---|---|
-| `update.deploy_<oid>` | on when the tag of an image points at a newer one. `installed_version` and `latest_version` are digests, `sha256:` and 12 digits; with several services, those of the first one that is behind. It has no Install button. It is unavailable while the images could not be compared, for example because the registry did not answer: the reason is in the status sensor's attributes. |
+| `update.deploy_<oid>` | on when the tag of an image points at a newer one. `installed_version` and `latest_version` are digests, `sha256:` and 12 digits; with several services, those of the first one that is behind. **Install** pulls the newer images of the project, recreates what changed, and puts the previous images back when that is not healthy; the entity shows it as in progress meanwhile. A held project refuses it. It is unavailable while the images could not be compared, for example because the registry did not answer: the reason is in the status sensor's attributes. |
 | `sensor.deploy_<oid>_status` | the containers: `running`, `unhealthy`, or `stopped`; unknown when the project could not be inspected, and `error` then says why |
 
-Both have the whole retained state (`<base>/<id>/state`) as attributes: `image_state` (`behind`, `current`,
+**Install runs whatever the tag points at**, with everything the compose file grants (README, "Trust model").
+Home Assistant sends a fixed text for it, `{"action": "upgrade", "request_id": "ha-install", "offer": "..."}`,
+on `<base>/<id>/set`. The `offer` names the update that waits, so a late or repeated message does nothing. When
+the listener refuses one, `rejected` in the attributes says why; press it again once the entity was updated. In an
+automation, use the action `update.install` with this entity.
+
+All of them but the switch have the whole retained state (`<base>/<id>/state`) as attributes: `image_state` (`behind`, `current`,
 `pinned`, or `unknown`), `health` (the HTTP status of the registry line's `health=`, or `no answer`) and
 `healthy`, `error`, and `services`, a list with the `name`, `image`, `state`, `reason`, `note`, `installed`,
-`local`, and `available` digest, `container` state, and container `health` of each service. A `note` on a
-version tag says that only a change of that tag is reported, not a newer version. A poll run republishes the
+`local`, and `available` digest, `container` state, and container `health` of each service, and whether the
+compose file was `edited` for it since. A `note` on a version tag says that only a change of that tag is reported,
+not a newer version, and on any image that it failed here before. About upgrades there are `auto`, `blocked` (why
+one would be refused), `unfinished`, `in_progress`, `result`, `result_at`, `failed_step`, `hold`, and `job` (the last
+job: `action`, `status`, `request_id`, `started`, `finished`, `error`, and `logfile`). A poll run republishes the
 state when something in it changed, and the listener does when it or Home Assistant starts.
 
 The new image also arrives as an `image_available` event through the automation above; paste it again if you
@@ -188,6 +198,8 @@ cards:
     entities:
       - entity: sensor.deploy_sample_status
       - entity: update.deploy_sample
+      - entity: sensor.deploy_sample_result
+      - entity: switch.deploy_sample_hold
   - type: markdown
     content: >-
       {% for s in state_attr('sensor.deploy_sample_status', 'services') or [] %}

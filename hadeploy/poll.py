@@ -39,9 +39,11 @@ reason, and a hold that has gone stale becomes a `stale_hold` event on the same 
 module is the only place that decides an event has already been sent.
 
 Compose projects (mode=compose) come last in a run, after the heartbeat: what their containers run and
-whether the image's tag points at a newer one (hadeploy/compose.py). That is only reported, in the state
-file and as one `image_available` event per new digest. A failure in it is logged and shown in the project's
-own state, and touches neither the other projects nor the heartbeat.
+whether the image's tag points at a newer one (hadeploy/compose.py). That is reported in the state file and as
+one `image_available` event per new digest. A failure in it is logged and shown in the project's own state, and
+does not touch the other projects. With auto=yes on its registry line, a newer image is also installed
+(hadeploy/upgrade.py) once it was there for AUTO_AFTER, unless the project is held, does not run well as it is, or
+that image failed here before. An upgrade that something cut off is finished whatever auto= says.
 
 Once per run, after the projects, the poll also looks at ha-deploy itself (hadeploy/selfupdate.py):
 whether `main` has a green commit that is not installed. That is only reported (status/self.json and
@@ -63,7 +65,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Callable
 
-from . import compose, github, holds, imageref, jobs, release, selfupdate, status
+from . import compose, github, holds, jobs, release, selfupdate, status, upgrade
 from . import manifest as mf
 from .registry import Project
 
@@ -75,6 +77,7 @@ LOCK_STALE_AFTER = 30 * 60           # another run holding the lock this long: s
 WALK_LIMIT = 1000                    # commits looked at to find the candidate; past it, use the head
 SAME_CODE_LIMIT = 5                  # commits after the candidate asked about when its own CI is not green
 STUCK_EVERY = 24 * 3600              # a stuck reason repeats at most this often
+AUTO_AFTER = 3600                    # auto=yes: a new image has to be there this long, in two runs
 HOLD_REMIND_AFTER = 3 * 24 * 3600    # a hold while behind: remind after 3 days
 SHA_RE = release.SHA_RE
 TIME_FMT = "%Y-%m-%dT%H:%M:%SZ"
@@ -86,7 +89,7 @@ DECISIONS = ("skip_current", "skip_bad", "skip_held", "consider")
 class Event:
     kind: str                # deployed | rolled_back | rollback_failed | failed_before_switch |
                              # held | stale_hold | stuck | image_available (and, in --dry-run only,
-                             # candidate | would_deploy)
+                             # candidate | would_deploy | would_upgrade)
     project: str | None
     fields: dict
 
@@ -166,6 +169,13 @@ def compose_cache() -> tuple[dict, dict]:
     data = _load_json(_poll_json()).get("compose")
     data = data if isinstance(data, dict) else {}
     return data, copy.deepcopy(data)
+
+
+def keep_compose_cache(cache: dict, before: dict) -> None:
+    if cache != before:
+        data = _load_json(_poll_json())
+        data["compose"] = cache
+        _save_json(_poll_json(), data)
 
 
 def _lock_path() -> str:
@@ -293,13 +303,53 @@ def run_deploy(p: Project, sha: str) -> release.Outcome:
         plock.release()
 
 
+def run_upgrade(p: Project) -> upgrade.Result:
+    """upgrade.upgrade as a poll-started job, on the same terms as run_deploy. The state file's `last` job is
+    recorded as it is for any other."""
+    plock = jobs.FileLock(os.path.join(jobs.project_dir(p), "lock"))
+    if not plock.acquire():
+        raise jobs.Busy(f"{p.id} already has a job running")
+    job = None
+    try:
+        job = jobs.Job(p, "upgrade", f"poll-{uuid.uuid4().hex[:8]}", lambda _p, _s: None)
+        try:
+            result = upgrade.upgrade(job)
+            ok = result.outcome in ("deployed", "current")
+            job.status, job.error = "succeeded" if ok else "failed", None if ok else result.reason
+            return result
+        except Exception as e:
+            job.status, job.error = "failed", jobs.printable(str(e))
+            raise
+        finally:
+            job.store.update(last=job.record())
+    finally:
+        if job is not None:
+            job._log.close()
+        plock.release()
+
+
+def upgrade_event(p: Project, r: upgrade.Result) -> Event:
+    """What a finished upgrade or rollback has to say, whoever started it."""
+    return Event(r.outcome, p.id, {"step": r.step, "reason": r.reason, "log": status.read(p)["log"]})
+
+
+def tell(env: dict, p: Project, job: jobs.Job, projects: dict[str, Project]) -> None:
+    """Publish what a compose project's job ended in, for a job that no poll run started. A rollback that somebody
+    asked for and that worked is not news."""
+    from . import notify
+    r = job.result
+    news = r is not None and r.outcome != "current" and (r.outcome, r.step) != ("rolled_back", "manual")
+    notify.publish(env, [upgrade_event(p, r)] if news else [], projects=projects, republish=[p.id])
+
+
 # ---------------------------------------------------------------- one run
 
 def run_once(projects, env: dict, *, remote_head: Callable[[Project], str],
              deploy: Callable[[Project, str], release.Outcome], fetch: github.Fetch,
              now: Callable[[], float], checkout: Checkout | None = None,
              dry_run: bool = False, self_probe: selfupdate.Probe | None = None,
-             compose_probe: compose.Probe | None = None) -> list[Event]:
+             compose_probe: compose.Probe | None = None,
+             upgrader: Callable[[Project], upgrade.Result] | None = None) -> list[Event]:
     """One poll run over `projects` (a registry dict or an iterable of Projects).
 
     `remote_head(p)` is the branch head on the remote, `deploy(p, sha)` runs the deploy and
@@ -307,7 +357,8 @@ def run_once(projects, env: dict, *, remote_head: Callable[[Project], str],
     `now()` is the epoch time, `checkout` the git reads. With dry_run nothing is written or
     deployed: the events say what would happen. `self_probe` reads what ha-deploy itself has
     installed and what its remote head is; without one the self update check is skipped. `compose_probe`
-    reads what the compose projects run and what the registries have; without one they are skipped."""
+    reads what the compose projects run and what the registries have; without one they are skipped. `upgrader(p)`
+    upgrades one, or finishes what was cut off; without one they are only looked at."""
     run = _Run(env, remote_head, deploy, fetch, now, checkout or Checkout(), dry_run)
     lock = _RunLock()
     if not dry_run and not lock.acquire(now()):
@@ -338,7 +389,13 @@ def run_once(projects, env: dict, *, remote_head: Callable[[Project], str],
             except (OSError, ValueError) as e:
                 log.error("could not write the registry summary: %r", e)
         if compose_probe is not None:
-            run.compose_projects([p for p in projects if p.mode == "compose"], compose_probe)
+            known = set(run.problems)
+            run.compose_projects([p for p in projects if p.mode == "compose"], compose_probe, upgrader)
+            if run.problems != known and not dry_run:
+                try:
+                    status.heartbeat(False, sorted(run.problems))
+                except OSError as e:
+                    log.error("could not write the heartbeat: %r", e)
     finally:
         if not dry_run:
             lock.release()
@@ -693,9 +750,9 @@ class _Run:
         except Exception as e:  # noqa: BLE001 - never stops the run
             log.error("self update check failed: %r", e)
 
-    def compose_projects(self, projects: list[Project], probe: compose.Probe) -> None:
-        """Look at every compose project once per run. Whatever goes wrong is logged and stays with the
-        project: the heartbeat is already written."""
+    def compose_projects(self, projects: list[Project], probe: compose.Probe, upgrader) -> None:
+        """Look at every compose project once per run, and upgrade the ones that are due. Whatever goes wrong is
+        logged and stays with the project."""
         if not projects:
             return
         cache, before = compose_cache()
@@ -710,20 +767,20 @@ class _Run:
                 else:
                     log.info("%s: containers %s, images %s", p.id, section["status"], section["image_state"])
                 if used is not None:
-                    used |= {r.key for s in section["services"] if (r := imageref.parse(s["image"]))}
+                    used |= upgrade.images(section)
                 if not self.dry:
                     status.write(p, compose={**section, "checked_at": _iso(self.now())})
                 self.new_images(p, section)
+                if self.upgrade_due(p, section, lambda p=p: compose.look(p, up, probe), up) and upgrader:
+                    self.start_upgrade(p, upgrader)
             except Exception as e:  # noqa: BLE001 - one project's failure never stops the others
                 log.error("%s: compose check failed: %r", p.id, e)
                 used = None
         if used is not None:
             up.forget_others(used)
-        if cache != before and not self.dry:
+        if not self.dry:
             try:
-                data = _load_json(_poll_json())
-                data["compose"] = cache
-                _save_json(_poll_json(), data)
+                keep_compose_cache(cache, before)
             except OSError as e:
                 log.error("cannot keep what the image registries answered: %r", e)
 
@@ -743,7 +800,83 @@ class _Run:
         if told != before:
             self.keep(p, image_told=told)
 
-    def remind(self, p: Project, hold: dict, sha: str, t: float) -> None:
+    def upgrade_due(self, p: Project, section: dict, look: Callable[[], dict], up: compose.Upstream) -> bool:
+        """Whether this run upgrades `p` now. Also remembers when each waiting image was first seen, and
+        forgets a failed digest once the tag points at another one."""
+        t = self.now()
+        behind = {s["image"]: s["available"] for s in section["services"] if s["state"] == "behind"}
+        ps = jobs.StateStore(p).load()
+        if not section["error"]:
+            old = ps.get("image_seen") if isinstance(ps.get("image_seen"), dict) else {}
+            seen = {}
+            for image, digest in behind.items():
+                e = old.get(image)
+                same = isinstance(e, dict) and e.get("digest") == digest and _epoch(e.get("at")) is not None
+                seen[image] = e if same else {"digest": digest, "at": _iso(t)}
+            tags = {s["image"]: s["available"] for s in section["services"] if s["available"]}
+            bad = {i: d for i, d in upgrade.bad_digests(p).items() if i not in tags or tags[i] in d}
+            self.keep(p, image_seen=seen or None, image_bad=bad or None)
+        if section["unfinished"]:
+            if status.read(p)["result"] == "rollback_failed":
+                self.no(p, "its last rollback failed; waiting for somebody to look")
+                self.problems.add(f"{p.id}:rollback_failed")
+                return False
+            log.warning("%s: the last %s was cut off; finishing it", p.id, section["unfinished"])
+            return True
+        if section["error"] or not behind:
+            return False
+        if hold := holds.get(p):
+            self.remind(p, hold, None, t)
+            self.no(p, f"a newer image is available, but the project is held ({hold['reason']})")
+            return False
+        if not p.auto:
+            return False
+        if failed := [i for i, d in behind.items() if d in bad.get(i, [])]:
+            self.no(p, f"the newer image of {failed[0]} failed here before; not retried")
+            return False
+        if section["blocked"]:
+            self.stuck(p, "upgrade_refused", section["blocked"])
+            return False
+        for s in section["services"]:
+            if s["state"] == "behind" and s["edited"]:
+                self.stuck(p, "compose_edited", f"the compose file changed for {s['name']} since its container was created, "
+                           "and an upgrade would apply that; apply it by hand, or press Install")
+                return False
+            if s["state"] == "behind" and (s["container"] != "running" or s["health"] in ("unhealthy", "starting")):
+                self.no(p, f"{s['name']} does not run well as it is, so an upgrade could not be judged")
+                return False
+        if section["healthy"] is False:
+            self.no(p, "its health URL does not answer as it should, so an upgrade could not be judged")
+            return False
+        if any(_age(e["at"], t) < AUTO_AFTER for e in seen.values()):
+            self.no(p, f"a newer image is available; it is installed once it was there for {AUTO_AFTER // 60} minutes")
+            return False
+        up.expire(upgrade.images(section))              # what the registry said may be an hour old
+        again = {s["image"]: s["available"] for s in look()["services"] if s["state"] == "behind"}
+        if again != behind:
+            self.no(p, "the tag has just moved again, or the registry gave no answer; waiting")
+            return False
+        return True
+
+    def start_upgrade(self, p: Project, upgrader: Callable[[Project], upgrade.Result]) -> None:
+        if self.dry:
+            self.events.append(Event("would_upgrade", p.id, {}))
+            return
+        try:
+            result = upgrader(p)
+        except jobs.Busy:
+            log.info("%s: a job is already running; will try again", p.id)
+            return
+        except jobs.StepFailed as e:
+            self.stuck(p, "upgrade_refused", str(e))
+            return
+        log.info("%s: upgrade ended %s", p.id, result.outcome)
+        if result.outcome == "rollback_failed":
+            self.problems.add(f"{p.id}:rollback_failed")
+        if result.outcome != "current":
+            self.events.append(upgrade_event(p, result))
+
+    def remind(self, p: Project, hold: dict, sha: str | None, t: float) -> None:
         if _age(hold["at"], t) >= HOLD_REMIND_AFTER and self.due(f"{p.id}:stale_hold"):
             self.events.append(Event("stale_hold", p.id, {
                 "since": hold["at"], "reason": hold["reason"], "by": hold["by"], "sha": sha}))

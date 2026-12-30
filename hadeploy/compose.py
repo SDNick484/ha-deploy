@@ -1,10 +1,10 @@
-"""Compose projects (mode=compose): what they run, and whether a newer image is available. Report only.
+"""Compose projects (mode=compose): what they run, and whether a newer image is available. It only reads.
 
 Some services on the host are containers that Docker Compose runs from released images. An image on a
 floating tag stays at what was pulled on the day it was installed, and nothing says so. For each such project
 the poll asks the root helper what runs (`compose-inspect`, hadeploy/rootcompose.py), asks the image's
 registry what the tag points at now, and reports the difference. Nothing here pulls an image, restarts a
-container, or writes a compose file.
+container, or writes a compose file: that is hadeploy/upgrade.py.
 
 Which digests are compared
     The registry answers a HEAD on the tag with a digest: of the image index (a list of platforms) for most
@@ -71,6 +71,8 @@ LIMITED_MAX = 86400
 INDEX_TYPES = ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json")
 MANIFEST_TYPES = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json")
 MACHINES = {"x86_64": "amd64", "aarch64": "arm64", "armv7l": "arm/v7", "armv6l": "arm/v6", "i686": "386"}
+BLOCKED_MAX = 600               # characters; it names files
+BAD_NOTE = "this image failed here before, so it is only tried again by Install or `ha-deploy run`"
 VERSION_NOTE = "version tag: only a change of this tag is reported, not a newer version"
 
 
@@ -177,6 +179,12 @@ class Upstream:
         """Drop the answers about images that no project uses any more."""
         for key in set(self.images) - keys:
             del self.images[key]
+
+    def expire(self, keys: set[str]) -> None:
+        """Ask about these images again, however fresh the answers are."""
+        for key in keys & set(self.images):
+            if isinstance(self.images[key], dict):
+                self.images[key]["at"] = 0
 
     # -- waiting
     def answered(self, host: str) -> None:
@@ -310,8 +318,8 @@ def host() -> str:
 
 # ---------------------------------------------------------------- what runs
 
-def inspect(p: Project) -> list[dict]:
-    """The services of `p` as the root helper describes them (hadeploy/rootcompose.py)."""
+def inspect(p: Project) -> dict:
+    """What the root helper says about `p`: its `services`, `blocked`, and `upgrade` (hadeploy/rootcompose.py)."""
     try:
         r = subprocess.run([jobs.DOAS, "-n", ROOT_HELPER, "compose-inspect", p.id], stdin=subprocess.DEVNULL,
                            capture_output=True, timeout=INSPECT_TIMEOUT)
@@ -324,16 +332,17 @@ def inspect(p: Project) -> list[dict]:
         if said:
             raise ComposeError(_line(said[-1].removeprefix("ha-deploy-root: ")))
         raise ComposeError("doas does not allow compose-inspect for this project; run rc-service ha-deploy reload")
-    services = _json(r.stdout[:MAX_INSPECT]).get("services")
+    doc = _json(r.stdout[:MAX_INSPECT])
+    services = doc.get("services")
     if not isinstance(services, list) or not services or not all(isinstance(s, dict) for s in services):
         raise ComposeError("the root helper gave no usable answer")
-    return services
+    return {"services": services, "blocked": doc.get("blocked"), "upgrade": doc.get("upgrade")}
 
 
 class Probe:
     """What a look at a project reads outside this process. Tests pass a fake with the same methods."""
 
-    def inspect(self, p: Project) -> list[dict]:
+    def inspect(self, p: Project) -> dict:
         return inspect(p)
 
     def health(self, url: str) -> int | None:
@@ -380,7 +389,8 @@ def judge(svc: dict, up: Upstream) -> dict:
     return {"name": svc.get("name"), "image": svc.get("image"), "state": state, "reason": reason,
             "note": VERSION_NOTE if ref and not ref.digest and ref.version_tag else None,
             "installed": shown, "local": _shown(svc.get("local"), available),
-            "available": available, "container": container.get("state"), "health": container.get("health")}
+            "available": available, "container": container.get("state"), "health": container.get("health"),
+            "edited": svc.get("edited")}
 
 
 def _compare(ref: Ref, available: str, installed: dict | None, up: Upstream) -> tuple[str, str | None]:
@@ -417,7 +427,7 @@ def look(p: Project, up: Upstream, probe) -> dict:
     """The `compose` section of the state file for `p` as things are now, without `checked_at`. A project
     that cannot be inspected gets `error` and no services. The caller still wraps it."""
     out = {"schema": status.COMPOSE_SCHEMA, "status": None, "image_state": "unknown", "error": None,
-           "health": None, "healthy": None, "services": []}
+           "health": None, "healthy": None, "blocked": None, "unfinished": None, "services": []}
     if p.health:
         code = probe.health(p.health)
         out["health"] = code if code is not None else "no answer"
@@ -425,11 +435,18 @@ def look(p: Project, up: Upstream, probe) -> dict:
     try:
         if p.refused:
             raise ComposeError(_line(p.refused))
-        out["services"] = [judge(s, up) for s in probe.inspect(p)]
+        doc = probe.inspect(p)
+        out["services"] = [judge(s, up) for s in doc["services"]]
     except ComposeError as e:
         out["error"] = str(e)
         return out
     out["status"], out["image_state"] = project_status(out["services"]), project_state(out["services"])
+    out["blocked"] = _line(doc["blocked"], BLOCKED_MAX) if doc.get("blocked") else None
+    out["unfinished"] = (doc.get("upgrade") or {}).get("open")
+    bad = jobs.StateStore(p).load().get("image_bad")
+    for s in out["services"]:
+        if s["available"] and s["available"] in (_dict(bad).get(s["image"]) or []):
+            s["note"] = BAD_NOTE
     return out
 
 
@@ -456,9 +473,33 @@ def versions(section: dict) -> tuple[str | None, str | None]:
 def snapshot(p: Project) -> dict:
     """The retained state of `p`, from the state file (no network, no container engine). Home Assistant drops
     an attribute with the name `state`, so there is none at this level."""
-    c = status.read(p)["compose"] or {"status": None, "image_state": "unknown", "error": None, "health": None,
-                                      "healthy": None, "services": []}
+    st = status.read(p)
+    c = st["compose"] or {"status": None, "image_state": "unknown", "error": None, "health": None, "healthy": None,
+                          "blocked": None, "unfinished": None, "services": []}
     installed, latest = versions(c)
+    last = jobs.StateStore(p).load().get("last")
     return {"mode": "compose", "title": p.name, "status": c["status"], "image_state": c["image_state"],
             "installed_version": installed, "latest_version": latest, "health": c["health"],
-            "healthy": c["healthy"], "error": c["error"], "services": c["services"], "rejected": None}
+            "healthy": c["healthy"], "error": c["error"], "blocked": c["blocked"], "unfinished": c["unfinished"],
+            "services": c["services"], "auto": p.auto, "in_progress": False, "result": st["result"],
+            "result_at": st["result_at"], "failed_step": st["failed_step"], "hold": st["hold"],
+            "job": job_facts(last) if isinstance(last, dict) else None, "rejected": None}
+
+
+JOB_FACTS = ("action", "status", "request_id", "started", "finished", "error", "logfile")
+
+
+def job_facts(record: dict) -> dict:
+    """What is published of a job. `status` at the top level is the containers', so a job has its own place."""
+    return {k: record.get(k) for k in JOB_FACTS}
+
+
+def offer(p: Project) -> str | None:
+    """Names the update that Home Assistant's Install button is for, or None when there is none. Home Assistant
+    sends a fixed text for that button and cannot put the time in it, so the command carries this instead: it
+    changes with the images that are available and with every upgrade, and is good for one."""
+    st = status.read(p)
+    waiting = [[s["image"], s["available"]] for s in (st["compose"] or {"services": []})["services"] if s["state"] == "behind"]
+    if not waiting:
+        return None
+    return hashlib.sha256(json.dumps([p.id, sorted(waiting), st["result_at"]]).encode()).hexdigest()[:32]

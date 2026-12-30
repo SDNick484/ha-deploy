@@ -12,6 +12,7 @@ STATE_DIR = "/var/lib/ha-deploy"          # deploy-owned: state, artifacts, lock
 LOG_DIR = "/var/log/ha-deploy"            # deploy-owned: per-job logs
 ROOT_TMP = "/var/lib/ha-deploy-root"      # root-owned 0700: promote staging
 BACKUP_DIR = "/var/backups/ha-deploy"     # root-owned: pre-deploy DB snapshots
+COMPOSE_DIR = "/var/lib/ha-deploy-compose" # root-owned 0700: what compose-upgrade did, and the way back
 DOAS_RULES = "/etc/doas.d/ha-deploy.conf"
 RC_SERVICE = "/sbin/rc-service"
 DOCKER = "/usr/bin/docker"                # run by the root helper only (see hadeploy/rootcompose.py)
@@ -30,3 +31,4 @@ SU_EXEC = "/sbin/su-exec"
 APK = "/sbin/apk"
 
 ACTIONS = ("status", "pull", "build", "restart", "deploy", "rollback")
+COMPOSE_ACTIONS = ("status", "upgrade", "rollback")      # of a compose project; over MQTT only upgrade

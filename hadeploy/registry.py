@@ -47,13 +47,14 @@ FILE_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]*\Z")  # top-level entries on
 BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}\Z")
 RECIPES = ("copy", "node", "wheel")
 MODES = ("recipe", "release", "compose")
+HOLD_MODES = ("release", "compose")       # the ones the poll may change something in by itself
 KNOWN_KEYS = {"name", "src", "recipe", "service", "dest", "files", "health",
               "branch", "db_dir", "venv", "test", "ssh_key", "guard", "noship",
-              "mode", "repo", "user", "data", "checks", "compose", "services"}
+              "mode", "repo", "user", "data", "checks", "compose", "services", "auto"}
 RELEASE_ONLY_KEYS = ("repo", "user", "data", "checks")
 RECIPE_ONLY_KEYS = ("recipe", "files", "noship", "venv", "guard", "db_dir")
-COMPOSE_KEYS = ("mode", "name", "compose", "health", "services")      # all that mode=compose takes
-COMPOSE_ONLY_KEYS = ("compose", "services")
+COMPOSE_KEYS = ("mode", "name", "compose", "health", "services", "auto")      # all that mode=compose takes
+COMPOSE_ONLY_KEYS = ("compose", "services", "auto")
 COMPOSE_FILE_RE = re.compile(r"^/[A-Za-z0-9._/-]+\.ya?ml\Z")
 COMPOSE_SERVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
 LOOPBACK_RE = re.compile(r"^https?://(?:127(?:\.[0-9]{1,3}){3}|localhost|\[::1\])(?::[0-9]{1,5})?(?:/[^\s]*)?\Z")
@@ -98,6 +99,7 @@ class Project:
     checks: tuple[str, ...] = ()              # release mode: CI check names that must have passed
     compose: str = ""                         # compose mode: the compose file (recipe, src, and dest mean nothing there)
     compose_services: tuple[str, ...] = ()    # compose mode: the services to look at, () for every one
+    auto: bool = False                        # compose mode: the poll installs a newer image by itself
     refused: str | None = None                # compose mode: why the compose file is not trusted (set by load)
 
     @property
@@ -177,8 +179,10 @@ def _parse_compose(pid: str, kv: dict[str, str], lineno: int) -> Project:
             raise RegistryError(f"{where}: bad service name {s!r} in services=")
     if len(set(services)) != len(services):
         raise RegistryError(f"{where}: services= names a service twice")
+    if kv.get("auto", "no") not in ("yes", "no"):
+        raise RegistryError(f"{where}: auto must be yes or no")
     return Project(id=pid, name=kv["name"], src="", recipe="compose", services=(), dest="", health=health,
-                   mode="compose", compose=path, compose_services=services)
+                   mode="compose", compose=path, compose_services=services, auto=kv.get("auto") == "yes")
 
 
 def parse_line(line: str, lineno: int) -> Project:

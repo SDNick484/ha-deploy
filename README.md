@@ -76,7 +76,8 @@ stop other MQTT clients from publishing to `homelab/deploy/+/set`. See
 `conf/mosquitto/README.md`. The listener's own checks are what bound the impact: over MQTT, a
 release-mode deploy takes only a commit the poll itself would deploy, and the hold switch lifts only a
 hold that it set. `ha-deploy run` and `ha-deploy release` on the host are not limited. A broker login can
-still restart an app, roll it back to the previous release, and hold it. A recipe-mode project has no
+still restart an app, roll it back to the previous release, and hold it, and install the image that waits
+for a compose project, or hold one that has `auto=yes`. A recipe-mode project has no
 holds, no bad list, and no CI check, so a deploy over MQTT takes the head of its branch there.
 A least-privilege ACL for when that changes ships as `conf/mosquitto/accesscontrollist.example`
 (plus `acl.conf.example`): copy each to the name without `.example` (gitignored), edit the
@@ -86,17 +87,18 @@ users, then install it as described there.
 
 | topic | retained | who publishes |
 |---|---|---|
-| `homelab/deploy/<id>/set` | never | HA (buttons) |
+| `homelab/deploy/<id>/set` | never | HA (buttons, and Install of a compose project) |
 | `homelab/deploy/<id>/state` | yes | listener, poll |
 | `homelab/deploy/self/state` | yes | listener, poll (the update entity for ha-deploy itself) |
 | `homelab/deploy/availability` | yes (LWT `offline`) | listener |
-| `homeassistant/device/<DEVICE_ID>/config` | yes | listener (discovery) |
+| `homeassistant/device/<DEVICE_ID>/config` | yes | listener (discovery), and poll when a compose project changed |
 
 Command payload: `{"action": "deploy", "request_id": "ha-…", "ts": 1794…}`. Dropped and
 logged: retained messages, `ts` older than 30 s (or >5 s in the future), unknown project or
 action, malformed JSON, the action that ended on this project less than 60 s ago, and a project's
 21st command within an hour. The last two do not count `status`, and do not apply to `ha-deploy run`
-on the host.
+on the host. A compose project takes only `upgrade`, and there `offer` may stand in for `ts` (see
+[Compose projects](#who-starts-an-upgrade)).
 
 The state never carries what a job printed, because every login of the broker can read the message and
 it is retained: `log` is an empty list, and `logfile` names the job log on the host. `PUBLISH_LOG=1` in
@@ -112,9 +114,10 @@ there, and can quote git's own message.
 not what is deployed; for a release-mode project it is off when the poll found that only
 `ignore_paths` changed).
 
-A compose project has none of these but two of its own, and no buttons: `sensor.deploy_<oid>_status`, the
-state of its containers, and `update.deploy_<oid>`, which shows when a newer image is available (see
-[Compose projects](#compose-projects)).
+A compose project has none of these and no buttons: `sensor.deploy_<oid>_status` is the state of its
+containers, and `update.deploy_<oid>` shows when a newer image is available and installs it (see
+[Compose projects](#compose-projects)). It also has the hold switch and the result sensor of a release-mode
+project.
 
 One more entity belongs to the device, not to a project: `update.deploy_self`, which shows when
 ha-deploy itself is behind a green `main` (see [Knowing when ha-deploy is behind](#knowing-when-ha-deploy-is-behind)).
@@ -129,12 +132,12 @@ ha-deploy itself is behind a green `main` (see [Knowing when ha-deploy is behind
 | `/etc/ha-deploy/projects.conf` | root 0644 | registry |
 | `/etc/ha-deploy/ha-deploy.env` | root:deploy 0640 | MQTT settings (broker, login, `MQTT_TLS`, `MQTT_CA`, `PUBLISH_LOG`) |
 | `/etc/ha-deploy/keys/` | deploy 0600 | read-only GitHub deploy keys (private repos) |
-| `/etc/doas.d/ha-deploy.conf` | root 0400 | generated: per project either `promote <id>`, with `build <id>` when the project has something to run (recipe mode), or the six release verbs below (release mode), plus `rc-service <svc> restart` and `status`; or only `compose-inspect <id>` (compose mode) |
+| `/etc/doas.d/ha-deploy.conf` | root 0400 | generated: per project either `promote <id>`, with `build <id>` when the project has something to run (recipe mode), or the six release verbs below (release mode), plus `rc-service <svc> restart` and `status`; or `compose-inspect`, `compose-upgrade`, `compose-rollback`, and `compose-confirm <id>` (compose mode) |
 | `/etc/init.d/ha-deploy` | root | OpenRC service |
-| `/var/lib/ha-deploy/<id>/state.json` | deploy | deployed SHA, previous SHA, last job; release mode: the names of the last 5 snapshots, and what the poll remembers about the head it saw last (`target_seen`, `held_notified`, `ignored_head`, `candidate`); compose mode: which new image digests were already reported (`image_told`) |
+| `/var/lib/ha-deploy/<id>/state.json` | deploy | deployed SHA, previous SHA, last job; release mode: the names of the last 5 snapshots, and what the poll remembers about the head it saw last (`target_seen`, `held_notified`, `ignored_head`, `candidate`); compose mode: which new image digests were already reported (`image_told`), when each was first seen (`image_seen`), and which failed here (`image_bad`) |
 | `/var/lib/ha-deploy/<id>/state.json.damaged` | deploy | the last `state.json` that was empty, cut short, or not a JSON object; kept when it is found so the deployed SHA can be recovered by hand (a newer one replaces it) |
 | `/var/lib/ha-deploy/<id>/state.lock`, `/var/lib/ha-deploy/<id>/status.lock` | deploy 0600 | locks held while `state.json` and the public state file are changed |
-| `/var/lib/ha-deploy/<id>/hold.json` | deploy | release mode: the deploy hold, when there is one |
+| `/var/lib/ha-deploy/<id>/hold.json` | deploy | release and compose mode: the hold, when there is one |
 | `/var/lib/ha-deploy/poll.json` | deploy | when each `stuck` and `stale_hold` event was last sent, and what the image registries answered in the last hour (`compose`) |
 | `/var/lib/ha-deploy/outbox.json` | deploy | events the broker did not acknowledge, resent by the next poll run |
 | `/etc/crontabs/deploy` | root 0600 | the poll's cron line; created once by `install.sh`, never overwritten |
@@ -148,6 +151,7 @@ ha-deploy itself is behind a green `main` (see [Knowing when ha-deploy is behind
 | `/opt/<name>/current` | root | release mode: link to `releases/<sha>`, switched atomically |
 | `/var/backups/ha-deploy/<id>/` | root 0700 | pre-deploy snapshots (the last 5, and the first of each day for 7 days): SQLite files in recipe mode, whole data directories in release mode |
 | `/var/backups/ha-deploy/<id>/init.d/` | root 0700 | release mode: the init scripts `adopt` replaced, kept for a hand recovery |
+| `/var/lib/ha-deploy-compose/<id>/` | root 0700 | compose mode: `state.json` (what the last upgrade replaced, the images kept for a way back, and the ones pulled here), `override.yaml` (after a rollback: the images that were put back, by digest), `last.log` (what the docker commands of the last upgrade and the containers it replaced printed; can hold secrets), and `lock`; made by the first upgrade |
 | the file a registry line's `compose=` names, its directory, and a `.env` in it | root, not writable by group or others | compose mode: yours; ha-deploy reads it as root and never writes it |
 | `/var/log/ha-deploy/listener.log`, `/var/log/ha-deploy/<id>/` | deploy | listener and per-job logs; per project, the newest 200 job logs and the newest 20 of `status`, for at most 90 days |
 
@@ -183,11 +187,31 @@ Release mode adds six verbs. `deploy` names the commit in `artifacts/<id>/reques
 
 `ha-deploy-root <verb> <id> <anything else>` exits 2; an unknown or recipe-mode id exits 1.
 
-A compose project has one verb, `compose-inspect`, which only reads. `deploy` is not in the `docker` group
-and cannot reach the Docker socket, because either is as good as root. The verb takes a registered id, checks
-who can write the compose file, runs four fixed read-only `docker` commands without a shell and within a
-minute, and prints image references, digests, and container states. Nothing else from the compose file or the
-engine leaves it, not even in an error, because both can hold secrets.
+A compose project has four verbs. `deploy` is not in the `docker` group and cannot reach the Docker socket,
+because either is as good as root. Each verb takes a registered id and nothing else, checks who can write the
+compose file before anything runs, and runs fixed `docker` commands without a shell, each with a time limit
+that kills it. Nothing `deploy` can write decides what they do: that is the registry line, the compose file, and
+root's own record in `/var/lib/ha-deploy-compose/<id>/`. What the compose file, the engine, or a container says
+beyond names, digests, and states can hold secrets, so it goes to a log only root can read and not into an
+error.
+
+| verb | what it does |
+|---|---|
+| `compose-inspect` | Only reads, within a minute. Prints image references, digests, and container states, why an upgrade would be refused, and whether one was left unfinished. |
+| `compose-upgrade` | Refuses what [An upgrade](#an-upgrade) lists. Keeps a hold of the images that run, pulls the images of the registered services within 15 minutes and only with enough free disk space, and recreates the services whose image changed. Prints a JSON line per service. |
+| `compose-rollback` | Recreates what the last upgrade changed from the images that ran before it, by digest. Called twice, it goes back one more upgrade when there is one on record, and never further than what is still on record. |
+| `compose-confirm` | Closes an upgrade that is healthy, and removes images that ha-deploy pulled or replaced and that are not needed any more: one by one, never by force, and never with a `prune`. |
+
+So whoever takes over `deploy` can pull the newest image of a registered project and switch between it and the
+one before, which it may do anyway, and cannot choose another image, project, file, or option.
+
+What an upgrade trusts is another matter. **The image behind a floating tag is its publisher's code, and it runs
+with whatever the compose file grants it**: the host's network, its files, or, with a mounted Docker socket, root
+on this host. Pressing Install runs whatever the tag points at then. With `auto=yes` a push to that tag reaches
+this host without anybody looking, an hour later. Signatures are not verified; that the image is healthy is all
+that is checked, and a malicious one would be. Leave `auto=no` for a project with host networking, a mounted
+Docker socket, or privileges, unless its publisher is as trusted as root here. An upgrade never changes the
+compose file, so an image cannot grant itself more than the file does.
 
 ## Release mode: deploy, rollback, and adopt
 
@@ -347,7 +371,9 @@ After a run, `ha-deploy poll` connects to the broker once and publishes an event
 at QoS 1, on `<base>/<id>/event` (or `<base>/deployer/event` when the problem is the deployer's own)
 for `rolled_back`, `rollback_failed` (priority `high`), `failed_before_switch`, `stale_hold`,
 `stuck`, and `image_available` (a compose project's tag points at a newer image; sent once for each image
-and digest). A successful deploy stays silent. It also republishes the retained
+and digest). An upgrade of a compose project ends in the same `rolled_back`, `rollback_failed`, and
+`failed_before_switch`, with what failed in `reason`; those also go out when the Install button or `ha-deploy
+run` started it. A successful deploy stays silent. It also republishes the retained
 `<base>/<id>/state` of every project it sent an event for, and of every project whose state file
 changed during the run, so the Home Assistant sensors do not lag behind a deploy the poll made.
 `docs/home-assistant.md` has the payload keys and the example automation that sends them to a phone.
@@ -382,8 +408,8 @@ To pause all polling, comment the line out of `/etc/crontabs/deploy` (`vim /etc/
 
 ### Holds
 
-`ha-deploy hold <id> --reason TEXT` stops automatic deploys of one app (a reason is one line of
-at most 200 characters); `ha-deploy release <id>` lifts it. A hold is `/var/lib/ha-deploy/<id>/hold.json`,
+`ha-deploy hold <id> --reason TEXT` stops automatic deploys of one release-mode app, or upgrades of one
+compose project (a reason is one line of at most 200 characters); `ha-deploy release <id>` lifts it. A hold is `/var/lib/ha-deploy/<id>/hold.json`,
 mirrored into the state file's `hold` as `{reason, by, at, pr}` with `by` one of `cli`, `ha`, or
 `label`. A hold is only ever lifted by `release`, or by the Home Assistant switch when `by` is `ha`:
 removing a label or merging a newer commit does not lift it. A hold file that cannot be read still
@@ -394,9 +420,14 @@ of a broken app). A hold that has lasted 3 days while the branch has a newer com
 recorded, so the state file shows what is waiting. Holds stop the Home Assistant deploy button too, but
 not `ha-deploy run <id> deploy` by hand.
 
+A held compose project is still looked at and its newer images are still reported, but neither `auto=yes` nor
+the Install button installs them; `ha-deploy run <id> upgrade` does. An upgrade that was cut off is finished
+in spite of a hold, because it left the project in between. A rollback that failed holds the project. The
+`stale_hold` event comes after 3 days with a newer image waiting.
+
 #### The hold switch in Home Assistant
 
-Each release-mode project gets two more entities in discovery: `switch.deploy_<oid>_hold` and
+Each release-mode and each compose project gets these two entities in discovery: `switch.deploy_<oid>_hold` and
 `sensor.deploy_<oid>_result` (the state file's `result`, with the whole state as attributes). The
 switch sends `ON` or `OFF` to `<base>/<id>/hold/set` and shows the retained `<base>/<id>/hold/state`.
 The listener sets a hold with `by` `ha` and the reason `Home Assistant switch`, clears that hold on
@@ -405,7 +436,7 @@ change. `ON` on a project that is already held leaves that hold alone, so a labe
 survive. `OFF` does not lift a hold that `ha-deploy hold`, a label, or a failed rollback set, because
 any broker login can send it: the switch goes back to on, the state's `rejected` says why, and
 `ha-deploy release <id>` on the host lifts it. Commands are dropped when retained, when the payload is anything but exactly `ON` or `OFF`,
-and for a project that is unknown or not in release mode. The topic has no `ts`, so repeating a
+and for a project that is unknown or in recipe mode. The topic has no `ts`, so repeating a
 command is harmless rather than rejected: setting a hold twice, or clearing a missing one, changes
 nothing. `ha-deploy hold` and `release`, and a hold the poll sets, publish the same retained state
 (through the same code the events use), so the switch follows no matter who changed the hold. If the
@@ -418,8 +449,9 @@ entities `deploy` like the others.
 
 Some services on a host are containers that Docker Compose runs from released images. An image on a floating
 tag such as `latest` stays at what was pulled on the day it was installed. A compose project tells Home
-Assistant when the tag points at a newer image. It reports only: nothing pulls an image, restarts a
-container, or writes a compose file, and there is no Install button.
+Assistant when the tag points at a newer image. Installing it is an Install button, a command, or, with
+`auto=yes`, the poll. When the new image is not healthy, the one that ran before is put back, without anybody
+having to reach the host. The compose file is never written.
 
 The registry line (`/etc/ha-deploy/projects.conf`):
 
@@ -432,7 +464,8 @@ sample name="Sample" mode=compose compose=/opt/sample/compose.yaml health=http:/
 | `compose=` | required: the absolute path of the compose file (`.yml` or `.yaml`); one project per file |
 | `name=` | required: the display name |
 | `health=` | optional: a URL on the loopback, asked on every poll run |
-| `services=` | optional: comma separated Compose service names; default every service in the file. Leave out what is meant to exit, and images from a registry that is not supported |
+| `services=` | optional: comma separated Compose service names; default every service in the file. Leave out what is meant to exit, and images from a registry that is not supported. An upgrade touches only these |
+| `auto=` | optional: `yes` lets the poll install a newer image by itself; default `no` (see [Trust model](#trust-model) before you set it) |
 
 Every key of the other two modes is refused.
 
@@ -440,8 +473,10 @@ Every key of the other two modes is refused.
 its directory, and a `.env` in that directory must belong to root and not be writable by group or others, no
 directory above them may be writable by anyone else, and none of them may be a link. That is checked when the
 registry loads and again on every read. A file that fails is refused with its path and mode, in `ha-deploy
-check`, `ha-deploy doctor`, and the project's `error`; the other projects carry on. `ha-deploy` cannot see
-which files yours pulls in with `include:` or `extends:`: keep those root's own as well.
+check`, `ha-deploy doctor`, and the project's `error`; the other projects carry on. A file that uses `include:`
+or `extends:` is reported on but not upgraded, because who can write the files it pulls in is not checked.
+Files that it only names, such as an `env_file:` or a mounted configuration, are not checked either: keep those
+root's own.
 
 Once per poll run, after everything else, ha-deploy asks the root verb `compose-inspect` what runs. The verb
 reads the file through `docker compose config`, so its `.env`, interpolation, and profiles apply. Then it asks
@@ -471,20 +506,24 @@ an MQTT update entity cannot forget a version it was told. `sensor.deploy_<oid>_
 `unhealthy` (a health check fails, or a container keeps restarting), or `stopped` (a container is not running,
 or missing), and unknown when the project could not be inspected. Both have as attributes the result of
 `health=` (`health` and `healthy`), `image_state`, `error`, and `services`: for each its image, state,
-installed, local, and available digest, container state, and container health.
+installed, local, and available digest, container state, and container health. `sensor.deploy_<oid>_result` is
+how the last upgrade ended, and `switch.deploy_<oid>_hold` holds the project.
 
-The same is in the `compose` section of `/var/lib/ha-deploy-status/<id>.json`; the release-mode fields around
-it stay empty:
+The same is in the `compose` section of `/var/lib/ha-deploy-status/<id>.json`. Of the fields around it,
+`result`, `result_at`, `failed_step`, `log`, and `hold` are about the last upgrade, and the others stay empty:
 
 ```json
 {"schema": 1, "checked_at": "2026-12-03T10:00:00Z", "status": "running", "image_state": "behind",
- "error": null, "health": 200, "healthy": true,
+ "error": null, "health": 200, "healthy": true, "blocked": null, "unfinished": null,
  "services": [{"name": "app", "image": "ghcr.io/example/app:latest", "state": "behind",
    "reason": null, "note": null, "installed": "sha256:<64 hex>", "local": "sha256:<64 hex>",
-   "available": "sha256:<64 hex>", "container": "running", "health": "healthy"}]}
+   "available": "sha256:<64 hex>", "container": "running", "health": "healthy", "edited": false}]}
 ```
 
 `local` is what the tag points at on the host: it differs from `installed` after a pull without a recreate.
+`blocked` says why an upgrade would be refused, `unfinished` is `upgrade` or `rollback` while one was begun and
+not finished, and `edited` is true when the compose file changed for the service since its container was
+created (null when Compose cannot tell).
 To see a project as it is now, run `ha-deploy status <id>`.
 
 To add one, as root:
@@ -493,7 +532,67 @@ To add one, as root:
    `chown root:root` and `chmod go-w` them.
 2. `vim /etc/ha-deploy/projects.conf`, add the line, then `rc-service ha-deploy reload`, which writes the doas
    rule and publishes the entities. A project whose file is refused is named there.
-3. `su -s /bin/sh deploy -c 'ha-deploy status sample'`. The next poll run fills in Home Assistant.
+3. `su -s /bin/sh deploy -c 'ha-deploy status sample'`. The next poll run fills in Home Assistant. When it says
+   that an upgrade would be refused, it also says what to do about that.
+
+### An upgrade
+
+`ha-deploy run <id> upgrade`, the Install button, and the poll all do the same:
+
+1. **Check.** Refused, before anything is pulled, when
+   - the compose file is not root's alone, or uses `include:` or `extends:`;
+   - a container was created from other compose files than the registered one, for example with a
+     `compose.override.yaml` that `docker compose up` loads by itself. Recreating it from the one file would
+     quietly drop the rest, such as a memory limit. Merge the files, then run
+     `docker compose -f <file> up -d` once by hand;
+   - a service shares the network, PID, or IPC namespace of another one (`network_mode: service:<name>`),
+     which it would lose;
+   - the image that runs has no digest from its registry, so it could not be put back.
+
+   A service that is built on this host, pinned to a digest, or not running is left alone.
+2. **Pull.** The image that runs first gets a second tag, `ha-deploy-<id>-<12 digits of its digest>`, so that
+   nothing removes it. The pull starts only when the engine's disk has twice the size of the installed image
+   plus 512 MiB free: the size of the new one is not known beforehand, and while it is unpacked its compressed
+   layers are there as well. It is stopped when less than 256 MiB are left, or after 15 minutes.
+3. **Recreate** the services whose image changed, and no others: `docker compose up -d --no-deps <service>`,
+   **from the compose file as it is on disk. An edit that was made and never applied takes effect now**; the log
+   names the service, and `edited` shows it beforehand.
+4. **Verify.** Every recreated container must be `healthy`, or, without a health check, run for 30 seconds
+   without a restart; for all of them there are 5 minutes. Then `health=` must answer, within a minute.
+5. **Roll back** when one is not: the images that ran before are put back by digest and verified in the same
+   way. That needs no network. `result` is then `rolled_back`, or `rollback_failed` when they are not healthy
+   either; the project is then held (see `docs/runbook.md`).
+
+| `result` | |
+|---|---|
+| `deployed` | the new images run and are healthy |
+| `current` | the pull brought nothing new |
+| `failed_before_switch` | the check or the pull failed; nothing was recreated |
+| `rolled_back`, `rollback_failed` | as above; `failed_step` is `recreate`, `verify`, or `manual` (somebody asked for it) |
+
+An image that failed in any of these ways is remembered by its digest. The poll leaves it alone until the tag
+points at another one; Install and `ha-deploy run` try it again. The image before the last successful upgrade
+stays on disk until the next successful one, for `ha-deploy run <id> rollback`. ha-deploy removes only images that
+it pulled or replaced.
+
+A rollback leaves the containers pinned by `/var/lib/ha-deploy-compose/<id>/override.yaml`, and the next successful
+upgrade removes it. Until then a plain `docker compose up -d` brings back whatever the tag points at.
+
+An upgrade that was cut off, by a reboot for example, is finished by the next poll run: healthy as it is, or rolled
+back. Only one job runs on the host at a time, so there is no pull during a build.
+
+### Who starts an upgrade
+
+- **You**, with `ha-deploy run <id> upgrade` on the host. A hold does not stop it.
+- **The Install button** of `update.deploy_<oid>`. Home Assistant sends a fixed text for it and cannot add the time, so
+  there is no `ts` to check. Instead the text carries an `offer`, which names the images that are waiting and is
+  published again whenever they change. The listener accepts it only while exactly those are waiting, and once:
+  every upgrade changes it. Everything else is as for any command (never retained, registered id, the limits
+  under [Topics](#topics)). A command with a `ts` works as well. `rollback` is not accepted over MQTT.
+- **The poll**, with `auto=yes`: once two runs at least an hour apart saw the same new image, and the registry,
+  asked again, still says so. It does not start when the project is held, one of its new images failed here before,
+  the compose file was edited since (a `stuck` event, `compose_edited`), an upgrade would be refused (`upgrade_refused`),
+  or the project is not healthy as it is, because then nothing could be said about the new image.
 
 ## Device identity
 
@@ -670,13 +769,14 @@ ha-deploy check | list                 # check also lints files= against each ch
 ha-deploy list --json                  # every mode; release mode adds running, target, waiting, hold, bad
 ha-deploy doctor                       # is the deployer healthy? OK/WARN/FAIL per line, exit 1 on a FAIL (asks GitHub about the token)
 ha-deploy run <id> <action>            # same locks as the listener
+ha-deploy run <id> upgrade | rollback  # compose mode: install newer images, or put the ones before back
 ha-deploy status <id>                  # run <id> status; for a compose project, its containers and images as they are now
 ha-deploy baseline <id> [--sha SHA]
 ha-deploy adopt <id> [--sha SHA]       # release mode, once per app (see above)
-ha-deploy hold <id> [--reason TEXT]    # release mode: stop automatic deploys of one app
+ha-deploy hold <id> [--reason TEXT]    # release mode: stop automatic deploys of one app; compose mode: stop upgrades
 ha-deploy release <id>                 # ... and lift that
 ha-deploy reset <id> [--yes]           # release mode: clear running, target, and waiting so adopt is accepted
-ha-deploy poll [--dry-run]             # one poll run; cron does this every 5 minutes (also notes whether ha-deploy is behind main, and newer images of compose projects)
+ha-deploy poll [--dry-run]             # one poll run; cron does this every 5 minutes (also notes whether ha-deploy is behind main, and newer images of compose projects, which auto=yes installs)
 ha-deploy pub <id> <action> [--age S] [--retain] [--raw JSON]   # test publishes
 ```
 
@@ -697,6 +797,7 @@ shellcheck -s sh --exclude=SC2034 openrc/ha-deploy.initd   # openrc-run sets the
 `docker run --rm -v "$PWD":/src:ro alpine:3.24 sh /src/tests/container/run.sh` is the release-mode
 rehearsal (the CI check `container`): it runs `install.sh` in a throwaway Alpine container, adopts
 a sample app, deploys a good commit, then deploys one that exits at start and checks that it was
-rolled back with its data restored. It also inspects a compose project, with the real `docker compose` reading
-the file and canned answers in place of a container engine. It prints `ALL OK` last. OpenRC is not PID 1 there, so
+rolled back with its data restored. It also upgrades a compose project, and rolls it back from an image that is
+not healthy, with the real `docker compose` reading the files and `tests/container/engine.py` in place of a container
+engine, which cannot run there. It prints `ALL OK` last. OpenRC is not PID 1 there, so
 `tests/container/rc-service` stands in for `/sbin/rc-service`, inside that container only.

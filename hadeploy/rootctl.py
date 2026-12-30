@@ -9,6 +9,9 @@ Commands:
                    the release-mode verbs, in hadeploy/rootrel.py (release mode)
     compose-inspect <id>
                    print what a compose project runs, as JSON; reads only (hadeploy/rootcompose.py)
+    compose-upgrade <id>, compose-rollback <id>, compose-confirm <id>
+                   pull a compose project's images and recreate what changed, put the previous
+                   images back, and close an upgrade that is healthy (hadeploy/rootcompose.py)
     sync-doas      regenerate /etc/doas.d/ha-deploy.conf from the registry
                    (run by hand / by install.sh; deploy is NOT allowed to call it)
 
@@ -41,7 +44,7 @@ from . import wheel
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 RELEASE_VERBS = ("build", "apply-system", "snapshot", "restore", "activate", "migrate")
-COMPOSE_VERBS = ("compose-inspect",)
+COMPOSE_VERBS = ("compose-inspect", "compose-upgrade", "compose-rollback", "compose-confirm")
 KEEP_BACKUPS = 5
 KEEP_DAYS = 7
 MAX_ARTIFACT = 1024 * 1024 * 1024  # 1 GiB
@@ -305,8 +308,8 @@ def main(argv: list[str]) -> int:
             if argv[0] == "build" and (p := rootrel._load_projects().get(argv[1])) and p.mode == "recipe":
                 return recipebuild.build(argv[1])
             return getattr(rootrel, argv[0].replace("-", "_"))(argv[1])
-        if len(argv) == 2 and argv[0] == "compose-inspect" and reg.ID_RE.match(argv[1]):
-            return rootcompose.inspect(argv[1])
+        if len(argv) == 2 and argv[0] in COMPOSE_VERBS and reg.ID_RE.match(argv[1]):
+            return getattr(rootcompose, argv[0].removeprefix("compose-"))(argv[1])
         if argv == ["sync-doas"]:
             if os.environ.get("DOAS_USER"):
                 print("sync-doas may only be run by root directly", file=sys.stderr)

@@ -13,14 +13,15 @@ STATUS_DIR/<id>.json is read by Workbench and logwatch, so its schema is a contr
 `hold` is null or {"reason", "by", "at", "pr"}. `bad` keeps the last 20 SHAs.
 
 A compose project (mode=compose, see hadeploy/compose.py) has the same file with one more field, `compose`,
-null until the first poll run has looked at it. `running`, `target`, and the other release fields stay empty.
+null until the first poll run has looked at it. `running`, `target`, and the other release fields stay empty;
+`result`, `result_at`, `failed_step`, `hold`, and `log` are of its last upgrade (hadeploy/upgrade.py).
 
     "compose": {"schema": 1, "checked_at": "2026-12-03T10:00:00Z",
       "status": "running | unhealthy | stopped", "image_state": "behind | current | pinned | unknown",
-      "error": null, "health": 200, "healthy": true,
+      "error": null, "health": 200, "healthy": true, "blocked": null, "unfinished": null,
       "services": [{"name": "app", "image": "ghcr.io/example/app:latest", "state": "behind",
         "reason": null, "note": null, "installed": "sha256:<64 hex>", "local": "sha256:<64 hex>",
-        "available": "sha256:<64 hex>", "container": "running", "health": "healthy"}]}
+        "available": "sha256:<64 hex>", "container": "running", "health": "healthy", "edited": false}]}
 
 `error` says in one line why the project could not be inspected; `status` is then null and `services` empty.
 `image_state` sums up the state of the services' images. `health` is what the registry line's health=
@@ -28,6 +29,9 @@ answered: null without one, an HTTP status, or "no answer"; and `healthy` whethe
 service, `reason` says why its state is unknown, `note` what the state does not cover, `installed` is the
 digest the running image was pulled by, `local` the one the reference points at on this host, and `available`
 the one it points at in the registry. A digest, `image`, `container`, and `health` are null when there is none.
+`edited` is true when the compose file changed for the service since its container was created, which the next
+upgrade then applies (null when that is not known). `blocked` says in one line why an upgrade would be refused,
+and `unfinished` is `upgrade` or `rollback` while one was begun and not finished.
 
 STATUS_DIR/registry.json summarises the registry so a reader can tell which projects are still
 in recipe mode without reading /etc/ha-deploy/projects.conf:
@@ -70,8 +74,11 @@ SCHEMA = 1
 COMPOSE_SCHEMA = 1
 IMAGE_STATES = ("behind", "current", "pinned", "unknown")
 CONTAINER_STATUSES = ("running", "unhealthy", "stopped")
-COMPOSE_FIELDS = ("schema", "checked_at", "status", "image_state", "error", "health", "healthy", "services")
-SERVICE_FIELDS = ("name", "image", "state", "reason", "note", "installed", "local", "available", "container", "health")
+COMPOSE_FIELDS = ("schema", "checked_at", "status", "image_state", "error", "health", "healthy", "blocked", "unfinished",
+                  "services")
+SERVICE_FIELDS = ("name", "image", "state", "reason", "note", "installed", "local", "available", "container", "health",
+                  "edited")
+UNFINISHED = ("upgrade", "rollback")
 KEEP_BAD = 20
 RESULTS = ("deployed", "rolled_back", "rollback_failed", "failed_before_switch", "current", "adopted")
 WAIT_REASONS = ("ci_pending", "ci_missing", "ci_failed", "needs_registry_edit", "github_unreachable", "token_rejected")
@@ -125,12 +132,14 @@ def _compose(v) -> bool:
                 and s["state"] in IMAGE_STATES and null_or(s["image"], lambda x: _line(x, 512))
                 and all(null_or(s[k], _line) for k in ("reason", "note", "container", "health"))
                 and all(null_or(s[k], lambda x: isinstance(x, str) and bool(DIGEST_RE.match(x)))
-                        for k in ("installed", "local", "available")))
+                        for k in ("installed", "local", "available"))
+                and null_or(s["edited"], lambda x: type(x) is bool))
     return (isinstance(v, dict) and set(v) == set(COMPOSE_FIELDS) and v["schema"] == COMPOSE_SCHEMA
             and _time(v["checked_at"]) and v["image_state"] in IMAGE_STATES
             and null_or(v["status"], lambda x: x in CONTAINER_STATUSES) and null_or(v["error"], _line)
             and (v["health"] in (None, "no answer") or type(v["health"]) is int)
             and null_or(v["healthy"], lambda x: type(x) is bool)
+            and null_or(v["blocked"], lambda x: _line(x, 600)) and null_or(v["unfinished"], lambda x: x in UNFINISHED)
             and isinstance(v["services"], list) and all(service(s) for s in v["services"]))
 
 

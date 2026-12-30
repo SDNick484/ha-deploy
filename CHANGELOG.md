@@ -12,7 +12,8 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Added
 
-- A registry line with `mode=compose` watches a Docker Compose installation: `update.deploy_<oid>`, `sensor.deploy_<oid>_status`, an `image_available` event, `ha-deploy status <id>`, and `doctor` show what its containers run and whether an image's tag points at a newer image on Docker Hub or GHCR, and nothing is ever pulled or restarted (#47).
+- A registry line with `mode=compose` watches a Docker Compose installation: `update.deploy_<oid>`, `sensor.deploy_<oid>_status`, an `image_available` event, `ha-deploy status <id>`, and `doctor` show what its containers run and whether an image's tag points at a newer image on Docker Hub or GHCR, and without a request nothing is pulled or restarted (#47).
+- Compose projects can be upgraded: the Install button of `update.deploy_<oid>`, `ha-deploy run <id> upgrade`, or the poll with `auto=yes` pull newer images, recreate what changed, and wait until it is healthy; when it is not, the previous images are put back by digest, and `ha-deploy run <id> rollback` does that by hand. Holds, events, and the result sensor work as in release mode, and `install.sh` writes the new doas rules (#48).
 - `ha-deploy doctor` asks GitHub whether it accepts `GITHUB_TOKEN` and how many requests are left, where it only said that a token was set.
 - An `update.deploy_self` entity and `status/self.json` show when ha-deploy itself is behind a green `main`; `install.sh` records the installed commit in `/opt/ha-deploy/COMMIT`, and nothing ever installs ha-deploy for you (#30).
 - `ha-deploy doctor` reports whether the deployer itself is healthy, and `ha-deploy list` shows release-mode state, with `--json` (#26).

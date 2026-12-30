@@ -389,25 +389,30 @@ loose=$(find /opt/web /opt/pkg ! -type l \( ! -user root -o -perm -0020 -o -perm
 [ -z "$loose" ] || fail "not root's, or writable by others: $loose"
 ok "npm, the tests, and the wheel's backend ran as the project's build user, and both apps were deployed"
 
-step "10. compose mode: deploy sees what runs through one read-only verb, and the poll reports a newer image"
-# The real `docker compose` reads the file here (it needs no engine for that). There is no engine in this
-# container, so what it would say about containers and images is canned, in the engine's own JSON.
+step "10. compose mode: deploy sees what runs through a read-only verb, and the poll reports a newer image"
+# The real `docker compose` reads the files here (it needs no engine for that). There is no engine in this
+# container, so tests/container/engine.py plays it: images, containers, pulls, and recreates.
 apk add --no-cache docker-cli docker-cli-compose >/dev/null
 mv /usr/bin/docker /usr/bin/docker.real
 dig() { printf 'sha256:%s' "$(printf '%s' "$1" | sha256sum | cut -d' ' -f1)"; }
-cat >/usr/bin/docker <<EOF
-#!/bin/sh
-echo "\$*" >>/tmp/docker-calls
-case "\$1 \$2" in
-	"compose -f") exec /usr/bin/docker.real "\$@" ;;
-	"ps -a") printf '%064d\n' 1 ;;
-	"inspect --type") printf '[{"Id": "%064d", "Image": "$(dig old-image)", "State": {"Status": "running", "Health": {"Status": "healthy"}}, "Config": {"Env": ["PASSWORD=hunter2"], "Labels": {"com.docker.compose.service": "app"}}}]\n' 1 ;;
-	"image inspect") [ "\$3" = "$(dig old-image)" ] || exit 1
-		echo '[{"Id": "$(dig old-image)", "RepoDigests": ["ghcr.io/example/app@$(dig old)"], "Os": "linux", "Architecture": "amd64"}]' ;;
-	*) exit 9 ;;
-esac
+install -m 0755 "$HERE/engine.py" /usr/bin/docker
+# start | release <version> <health>: what the stand-in engine and its registry have.
+cat >/tmp/engine.py <<'EOF'
+import hashlib, json, sys
+def dig(text):
+    return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
+def image(v):
+    return {"Id": dig(v + "-image"), "RepoDigests": ["ghcr.io/example/app@" + dig(v)], "Os": "linux",
+            "Architecture": "amd64", "Size": 1000000}
+ref = "ghcr.io/example/app:latest"
+if sys.argv[1] == "start":
+    w = {"registry": {ref: image("old")}, "health": {}, "images": [{**image("old"), "RepoTags": [ref]}], "containers": []}
+else:
+    w = json.load(open("/tmp/engine.json"))
+    w["registry"][ref] = image(sys.argv[2])
+    w["health"][dig(sys.argv[2] + "-image")] = sys.argv[3]
+json.dump(w, open("/tmp/engine.json", "w"))
 EOF
-chmod 0755 /usr/bin/docker
 mkdir -p /opt/box
 cat >/opt/box/compose.yaml <<'EOF'
 services:
@@ -423,18 +428,23 @@ services:
     profiles: [never]
 EOF
 echo 'APP_IMAGE=ghcr.io/example/app' >/opt/box/.env
+python3 /tmp/engine.py start
+docker compose -f /opt/box/compose.yaml up -d --no-deps app
+rm -f /tmp/docker-calls
 echo 'box name="Box" mode=compose compose=/opt/box/compose.yaml services=app' >>/etc/ha-deploy/projects.conf
 /opt/ha-deploy/bin/ha-deploy-root sync-doas >/dev/null
-[ "$(grep -c ' box$' /etc/doas.d/ha-deploy.conf)" = 1 ] || fail "doas rules for box: $(grep ' box$' /etc/doas.d/ha-deploy.conf)"
+[ "$(sed -n 's/^permit nopass deploy as root cmd .* args \(.*\) box$/\1/p' /etc/doas.d/ha-deploy.conf | xargs)" = \
+	"compose-inspect compose-upgrade compose-rollback compose-confirm" ] || fail "doas rules for box: $(grep ' box$' /etc/doas.d/ha-deploy.conf)"
 VERB="doas -n /opt/ha-deploy/bin/ha-deploy-root compose-inspect box"
 as_deploy "$VERB" >/tmp/box.json || fail "deploy cannot run compose-inspect"
 python3 - /tmp/box.json "$(dig old)" <<'EOF' || { cat /tmp/box.json; fail "compose-inspect printed something else"; }
 import json, sys
 doc = json.load(open(sys.argv[1]))
 app, = doc["services"]
-assert set(app) == {"name", "image", "container", "installed", "local"}
+assert set(app) == {"name", "image", "edited", "container", "installed", "local"}
+assert doc["blocked"] is None and doc["upgrade"] is None and app["edited"] is False
 assert app["image"] == "ghcr.io/example/app:latest", "interpolated from .env"
-assert app["container"] == {"state": "running", "health": "healthy"} and app["installed"]["digests"] == [sys.argv[2]]
+assert app["container"] == {"state": "running", "health": "healthy", "restarts": 0} and app["installed"]["digests"] == [sys.argv[2]]
 EOF
 if grep -q hunter2 /tmp/box.json; then fail "compose-inspect printed a secret of the compose file"; fi
 if as_deploy "$VERB extra" 2>/dev/null; then fail "doas let deploy add an argument to compose-inspect"; fi
@@ -450,7 +460,7 @@ try:
 except OSError:
     data = {}
 digest, manifest, config = sys.argv[1:]
-data["compose"] = {"hosts": {}, "images": {"ghcr.io/example/app:latest": {
+data["compose"] = {"hosts": {"ghcr.io": {"until": time.time() + 3600, "fails": 1, "reason": "not asked here"}}, "images": {"ghcr.io/example/app:latest": {
     "at": time.time(), "digest": digest, "problem": None,
     "platforms": {"linux/amd64": {"manifest": manifest, "config": config, "problem": None}}}}}
 json.dump(data, open(path, "w"))
@@ -464,7 +474,7 @@ as_deploy "ha-deploy poll" >/tmp/poll.out 2>/dev/null || fail "the second poll e
 [ ! -s /tmp/poll.out ] || { cat /tmp/poll.out; fail "the same image was reported twice"; }
 as_deploy "ha-deploy status box" >/tmp/box.out 2>&1 || { cat /tmp/box.out; fail "ha-deploy status box failed"; }
 grep -q "containers running, images behind" /tmp/box.out || { cat /tmp/box.out; fail "ha-deploy status box said something else"; }
-if grep -Ev '^(compose -f /opt/box/compose.yaml config --format json|ps -a -q |inspect --type container |image inspect )' /tmp/docker-calls; then
+if grep -Ev '^(compose -f /opt/box/compose.yaml config --format json|compose -f /opt/box/compose.yaml config --hash|ps -a -q |inspect --type container |image inspect )' /tmp/docker-calls; then
 	fail "docker was asked for more than it takes to read"
 fi
 ok "one image_available event, the state file, and status agree; docker was only read"
@@ -478,5 +488,53 @@ as_deploy "ha-deploy list" >/tmp/box.out 2>&1 || { cat /tmp/box.out; fail "one r
 chmod g-w /opt/box/compose.yaml
 as_deploy "$VERB" >/dev/null || fail "the repaired file is still refused"
 ok "a compose file its group can write is refused with its path and mode, and only that project is affected"
+
+step "11. compose mode: an upgrade, one that is not healthy and is rolled back, and a refusal"
+file_sum=$(sha256sum /opt/box/compose.yaml)
+runs() { python3 -c 'import json; c, = json.load(open("/tmp/engine.json"))["containers"]; print(c["Image"])'; }
+on_disk() { python3 -c 'import json; print(*[i["Id"] for i in json.load(open("/tmp/engine.json"))["images"]], sep="\n")' | grep -qx "$1"; }
+result() { python3 -c 'import json; s = json.load(open("/var/lib/ha-deploy-status/box.json")); print(s["result"], s["failed_step"])'; }
+python3 /tmp/engine.py release good healthy
+as_deploy "ha-deploy run box upgrade" >/tmp/box.out 2>&1 || { cat /tmp/box.out; fail "the upgrade failed"; }
+[ "$(runs)" = "$(dig good-image)" ] || { cat /tmp/box.out; fail "the new image does not run"; }
+[ "$(result)" = "deployed None" ] || fail "result after an upgrade: $(result)"
+on_disk "$(dig old-image)" || fail "the previous image was not kept"
+if grep -q hunter2 /tmp/box.out; then fail "the job printed a secret"; fi
+as_deploy "ha-deploy run box upgrade" >/tmp/box.out 2>&1 || { cat /tmp/box.out; fail "a second upgrade failed"; }
+[ "$(result)" = "current None" ] || fail "result with nothing new: $(result)"
+ok "a newer image runs, and the one before is still there"
+
+python3 /tmp/engine.py release broken unhealthy
+if as_deploy "ha-deploy run box upgrade" >/tmp/box.out 2>&1; then cat /tmp/box.out; fail "an unhealthy image counted as a success"; fi
+[ "$(runs)" = "$(dig good-image)" ] || { cat /tmp/box.out; fail "the previous image was not put back"; }
+[ "$(result)" = "rolled_back verify" ] || { cat /tmp/box.out; fail "result after an unhealthy image: $(result)"; }
+grep -q "app: its health check says unhealthy" /tmp/box.out || { cat /tmp/box.out; fail "the job does not say why"; }
+grep -q '"rolled_back"' /var/lib/ha-deploy/outbox.json || fail "no event was left for Home Assistant"
+if on_disk "$(dig broken-image)"; then fail "the image that failed is still on disk"; fi
+[ "$(stat -c '%U %a' /var/lib/ha-deploy-compose /var/lib/ha-deploy-compose/box/last.log | xargs)" = "root 700 root 600" ] ||
+	fail "others can read root's record"
+[ "$(sha256sum /opt/box/compose.yaml)" = "$file_sum" ] || fail "the compose file was changed"
+as_deploy "$VERB" | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["blocked"] is None and d["services"][0]["edited"] is False, d' ||
+	fail "the deployer's own override is in the way of the next upgrade"
+ok "an unhealthy image was replaced by the previous one, pinned by digest in root's own override"
+
+python3 /tmp/engine.py release better healthy
+as_deploy "ha-deploy run box upgrade" >/tmp/box.out 2>&1 || { cat /tmp/box.out; fail "the upgrade after a rollback failed"; }
+[ "$(runs)" = "$(dig better-image)" ] || fail "the upgrade after a rollback did not run the new image"
+[ ! -e /var/lib/ha-deploy-compose/box/override.yaml ] || fail "the override outlived the next upgrade"
+as_deploy "ha-deploy run box rollback" >/tmp/box.out 2>&1 || { cat /tmp/box.out; fail "the rollback by hand failed"; }
+[ "$(runs)" = "$(dig good-image)" ] || fail "the rollback by hand did not put the previous image back"
+ok "the next upgrade works, and so does a rollback by hand"
+
+if grep -E 'prune|--force| -f$' /tmp/docker-calls; then fail "something was pruned or forced"; fi
+printf 'services:\n  app:\n    mem_limit: 64m\n' >/opt/box/compose.override.yaml
+docker compose -f /opt/box/compose.yaml pull --quiet app
+docker compose -f /opt/box/compose.yaml -f /opt/box/compose.override.yaml up -d --no-deps app
+: >/tmp/docker-calls
+if as_deploy "ha-deploy run box upgrade" >/tmp/box.out 2>&1; then fail "a container of two compose files was recreated from one"; fi
+grep -q "was created from /opt/box/compose.yaml and /opt/box/compose.override.yaml, not from /opt/box/compose.yaml alone" /tmp/box.out ||
+	{ cat /tmp/box.out; fail "refused for another reason"; }
+if grep -E '(^| )(pull|up|tag|rm) ' /tmp/docker-calls; then fail "docker was changed before the refusal"; fi
+ok "a container that was started from two compose files is left alone, before anything is pulled"
 
 printf '\nALL OK\n'

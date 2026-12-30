@@ -6,6 +6,9 @@ import re
 from dataclasses import dataclass
 
 from . import ACTIONS
+from .registry import HOLD_MODES
+
+COMPOSE_COMMANDS = ("upgrade",)      # rollback of a compose project is for `ha-deploy run` on the host
 
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}\Z")
 MAX_PAYLOAD = 1024
@@ -42,7 +45,10 @@ def parse_topic(topic: str, base: str) -> str | None:
 
 
 def validate(topic: str, payload: bytes, retain: bool, projects, now: float,
-             base: str = "homelab/deploy", max_age: float = 30.0) -> Command | Rejection:
+             base: str = "homelab/deploy", max_age: float = 30.0, offer=None) -> Command | Rejection:
+    """`offer(project)` names the update that waits for a compose project (compose.offer). Home Assistant's
+    Install button sends a fixed text and cannot put the time in it, so instead of `ts` it may carry the name of
+    the update it is for: that is good once, and only while exactly that update is waiting."""
     pid = parse_topic(topic, base)
     if pid is None:
         return Rejection(f"unexpected topic {topic!r}")
@@ -51,8 +57,6 @@ def validate(topic: str, payload: bytes, retain: bool, projects, now: float,
         return Rejection("retained message (commands must never be retained)", known)
     if known is None:
         return Rejection(f"unknown project {pid!r}")
-    if projects[pid].mode == "compose":
-        return Rejection(f"{pid!r} is a compose project, which is only reported on and takes no commands", known)
     if len(payload) > MAX_PAYLOAD:
         return Rejection(f"payload too large ({len(payload)} bytes)", known)
     try:
@@ -64,10 +68,16 @@ def validate(topic: str, payload: bytes, retain: bool, projects, now: float,
     rid = data.get("request_id")
     rid = rid if isinstance(rid, str) and REQUEST_ID_RE.match(rid) else None
     action = data.get("action")
-    if action not in ACTIONS:
+    composed = projects[pid].mode == "compose"
+    if action not in (COMPOSE_COMMANDS if composed else ACTIONS):
         return Rejection(f"unknown action {action!r}", known, rid)
     if rid is None:
         return Rejection("missing or invalid request_id", known)
+    if composed and "offer" in data and "ts" not in data:
+        current = offer(projects[pid]) if offer else None
+        if current is None or data["offer"] != current:
+            return Rejection("stale command: there is no such update waiting any more", known, rid)
+        return Command(pid, action, rid, now)
     ts = data.get("ts")
     if isinstance(ts, bool) or not isinstance(ts, (int, float)):
         return Rejection("missing or invalid ts", known, rid)
@@ -94,7 +104,7 @@ def is_hold_topic(topic: str, base: str) -> bool:
 
 def validate_hold(topic: str, payload: bytes, retain: bool, projects,
                   base: str = "homelab/deploy") -> HoldCommand | Rejection:
-    """A hold switch command: exactly ON or OFF, for a known release-mode project, never retained.
+    """A hold switch command: exactly ON or OFF, for a known release-mode or compose project, never retained.
 
     The topic carries no `ts`, so a replayed command cannot be told from a fresh one by age.
     The protection is what the command does: a retained message is refused (so a broker restart
@@ -108,8 +118,8 @@ def validate_hold(topic: str, payload: bytes, retain: bool, projects,
         return Rejection("retained message (commands must never be retained)", known)
     if known is None:
         return Rejection(f"unknown project {pid!r}")
-    if projects[pid].mode != "release":
-        return Rejection(f"{pid!r} is not a release-mode project, so it has no hold", known)
+    if projects[pid].mode not in HOLD_MODES:
+        return Rejection(f"{pid!r} is not a release-mode or compose project, so it has no hold", known)
     if len(payload) > MAX_PAYLOAD:
         return Rejection(f"payload too large ({len(payload)} bytes)", known)
     if payload == b"ON":

@@ -1,4 +1,4 @@
-"""Actions: status / pull / build / restart / deploy / rollback.
+"""Actions: status / pull / build / restart / deploy / rollback, and upgrade / rollback of a compose project.
 
 Runs as the unprivileged `deploy` user. The privileged steps go through doas
 (see rootctl.doas_rules). Recipe mode permits build (which runs npm, pip, and tests
@@ -9,6 +9,7 @@ each of its services:
     doas -n /sbin/rc-service <service> restart
 Release mode permits six root verbs per project instead: build, apply-system,
 snapshot, restore, activate and migrate, each run as `ha-deploy-root <verb> <id>`.
+Compose mode permits compose-inspect, compose-upgrade, compose-rollback, and compose-confirm.
 """
 from __future__ import annotations
 
@@ -245,6 +246,7 @@ class Job:
         self.extra: dict = {}
         self.echo = False              # also print each log line (attended commands such as adopt)
         self.adopt_sha: str | None = None
+        self.result = None             # of a compose project's job: an upgrade.Result
         self._last_pub = 0.0
         self._pub_lock = threading.Lock()
         logdir = os.path.join(LOG_DIR, p.id)
@@ -269,26 +271,34 @@ class Job:
             self._last_pub = time.monotonic()
             self.publish(self.p, self.state())
 
-    def state(self) -> dict:
-        persisted = self.store.load()
-        info = git_info(self.p)
-        finished = None if self.status == "running" else utcnow()
+    def record(self) -> dict:
+        """What is known about the job itself, whatever the project is."""
         return {
             "status": self.status, "action": self.action, "request_id": self.request_id,
-            "sha": info.get("sha"), "branch": info.get("branch"),
+            "started": self.started, "finished": None if self.status == "running" else utcnow(),
+            "duration_s": round(time.monotonic() - self.t0, 1), "error": self.error,
+            "log": list(self.tail), "logfile": self.logfile,
+        }
+
+    def state(self, record: dict | None = None) -> dict:
+        record = record or self.record()
+        if self.p.mode == "compose":
+            from . import compose
+            return {**compose.snapshot(self.p), "in_progress": self.status == "running", "job": compose.job_facts(record)}
+        persisted = self.store.load()
+        info = git_info(self.p)
+        return {
+            **record, "sha": info.get("sha"), "branch": info.get("branch"),
             "remote_sha": info.get("remote_sha"), "behind": info.get("behind"),
             "dirty": info.get("dirty"),
             "deployed_sha": persisted.get("deployed_sha"), "prev_sha": persisted.get("prev_sha"),
             "deployed_at": persisted.get("deployed_at"),
-            "started": self.started, "finished": finished,
-            "duration_s": round(time.monotonic() - self.t0, 1),
-            "error": self.error, "rejected": None,
-            "log": list(self.tail), "logfile": self.logfile, **self.extra,
+            "rejected": None, **self.extra,
         }
 
     # -- commands
     def run(self, argv: list[str], cwd: str | None = None, env: dict | None = None,
-            timeout: int = CMD_TIMEOUT) -> list[str]:
+            timeout: int = CMD_TIMEOUT, lines: list[str] | None = None) -> list[str]:
         """Run argv, logging its output (stderr included); the output lines when it exits 0.
 
         The limit is kept by the clock, whether or not output arrives. The command runs in its
@@ -296,7 +306,9 @@ class Job:
         root and cannot be signalled from here: the step still fails on time, and the job goes on
         without waiting for it. Once the command exits, its output is read for EXIT_GRACE more
         seconds at most: anything it left running that still holds the pipe is killed where it
-        can be, and never waited for."""
+        can be, and never waited for.
+
+        The lines go into `lines` when the caller passes a list, so that it has them after a failure."""
         self.log("$ " + " ".join(argv))
         proc = subprocess.Popen(argv, cwd=cwd, env=env or git_env(self.p), stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
@@ -304,7 +316,7 @@ class Job:
         assert proc.stdout is not None
         deadline = time.monotonic() + timeout
         decoder = io.IncrementalNewlineDecoder(_utf8_decoder(), translate=True)
-        lines: list[str] = []
+        lines = [] if lines is None else lines
         pending = ""
 
         def take(text: str, final: bool = False) -> None:
@@ -407,10 +419,9 @@ class Job:
             try:
                 if blk:
                     blk.release()
-                final = self.state()
-                self.store.update(last={k: final[k] for k in (
-                    "status", "action", "request_id", "started", "finished", "duration_s",
-                    "error", "log", "logfile")})
+                record = self.record()
+                self.store.update(last=record)
+                final = self.state(record)
                 self.publish(self.p, final)
             finally:                    # the listener lives on, and would hold the lock for ever
                 plock.release()
@@ -552,7 +563,24 @@ class Job:
                           prev_sha=old if old != head else persisted.get("prev_sha"),
                           rolled_back_from=None)
 
+    def do_upgrade(self) -> None:
+        """Compose mode only: `ha-deploy run`, or the Install button of the update entity."""
+        from . import holds, upgrade
+        if self.judge and (hold := holds.get(self.p)):
+            self._refuse(f"the project is held ({hold['reason']})")
+        self.result = upgrade.upgrade(self)
+        self._compose_outcome("deployed", "current")
+
+    def _compose_outcome(self, *wanted: str) -> None:
+        if self.result.outcome not in wanted:
+            raise StepFailed(f"{self.action} ended {self.result.outcome.replace('_', ' ')}: {self.result.reason}")
+
     def do_rollback(self) -> None:
+        if self.p.mode == "compose":
+            from . import upgrade
+            self.result = upgrade.rollback(self)
+            self._compose_outcome("rolled_back")
+            return
         if self.p.mode == "release":
             from . import release
             if self.judge:
