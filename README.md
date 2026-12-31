@@ -484,7 +484,8 @@ each image's registry what the tag points at now, with a `HEAD` request that dow
 
 - Docker Hub and GHCR, public images only. No credential is read, sent, or stored. An image from any other
   registry is `unknown`.
-- An answer is used for an hour. A registry that gives none is asked again after 5 minutes, then 10, up to an
+- An answer is used for an hour. After pushing a release, `ha-deploy poll --fresh` asks again at once; it does
+  not ask a registry that is in one of the waits below. A registry that gives none is asked again after 5 minutes, then 10, up to an
   hour; one that answers 429 after an hour or when it says, then after twice that, up to a day.
 - The digest compared is the one the tag points at, which Docker recorded when it pulled the image. When it
   differs, the new image index is resolved to the platform the container runs, and compared by manifest and
@@ -776,7 +777,7 @@ ha-deploy adopt <id> [--sha SHA]       # release mode, once per app (see above)
 ha-deploy hold <id> [--reason TEXT]    # release mode: stop automatic deploys of one app; compose mode: stop upgrades
 ha-deploy release <id>                 # ... and lift that
 ha-deploy reset <id> [--yes]           # release mode: clear running, target, and waiting so adopt is accepted
-ha-deploy poll [--dry-run]             # one poll run; cron does this every 5 minutes (also notes whether ha-deploy is behind main, and newer images of compose projects, which auto=yes installs)
+ha-deploy poll [--dry-run | --fresh]   # one poll run; cron does this every 5 minutes (also notes whether ha-deploy is behind main, and newer images of compose projects, which auto=yes installs); --fresh asks the image registries again
 ha-deploy pub <id> <action> [--age S] [--retain] [--raw JSON]   # test publishes
 ```
 

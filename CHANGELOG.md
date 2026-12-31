@@ -12,6 +12,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Added
 
+- `ha-deploy poll --fresh` asks the registries about the images of compose projects now, instead of using an answer of the last hour; a registry that is in a wait after a failure or a 429 is still not asked, and `auto=yes` still takes two sightings an hour apart (#51).
 - A registry line with `mode=compose` watches a Docker Compose installation: `update.deploy_<oid>`, `sensor.deploy_<oid>_status`, an `image_available` event, `ha-deploy status <id>`, and `doctor` show what its containers run and whether an image's tag points at a newer image on Docker Hub or GHCR, and without a request nothing is pulled or restarted (#47).
 - Compose projects can be upgraded: the Install button of `update.deploy_<oid>`, `ha-deploy run <id> upgrade`, or the poll with `auto=yes` pull newer images, recreate what changed, and wait until it is healthy; when it is not, the previous images are put back by digest, and `ha-deploy run <id> rollback` does that by hand. Holds, events, and the result sensor work as in release mode, and `install.sh` writes the new doas rules (#48).
 - `ha-deploy doctor` asks GitHub whether it accepts `GITHUB_TOKEN` and how many requests are left, where it only said that a token was set.
@@ -47,6 +48,8 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Fixed
 
+- While an upgrade waits for a container without a health check, the log says how long it has been up instead of `it did not stay up for 30 s`, which now only names a failure (#51).
+- The wait after an image registry failed or answered 429 is no longer dropped when another image of the same registry is answered out of the cache (#51).
 - The slow-answer tests no longer fail now and then because the server of an earlier test answers; nothing in ha-deploy itself changes.
 - `update.deploy_self` turns off once the update is installed: its state always carries a valid `release_url`, where a null one made Home Assistant reject the whole message and go on offering the old update.
 - The example phone alert in `docs/home-assistant.md` accepts only the known event kinds and never uses a field as the whole message, because any broker login can publish an event; paste it again if you use it.

@@ -171,6 +171,32 @@ No `deployed` event, no `stuck` event, and a new commit is not going out. A heal
 - `ha-deploy poll` runs one real poll at a terminal and prints its events, which shows whether the
   cause is gone.
 
+## I pushed a release and the poll still says current
+
+The image of a compose project was pushed, the registry has the new digest, and `ha-deploy status sample` and
+Home Assistant still say `current`.
+
+A registry's answer about a tag is used for an hour, so a poll that looked just before the push goes on with
+the old digest. As root:
+
+```sh
+su -s /bin/sh deploy -c 'ha-deploy poll --fresh'
+```
+
+It asks about the images of every compose project now. It is otherwise a normal poll run: it also deploys what is
+due, and publishes to Home Assistant. It prints to the terminal, not to `poll.log`.
+
+- `another run holds the lock; exiting`: nothing was asked. Run it again when the other run is over.
+- `fresh look: ghcr.io limits the number of requests (HTTP 429); not asked before <time>`, or a line like it: the
+  registry failed or refused more requests earlier, and is left alone until then. Wait; the flag does not get
+  around that.
+- `images unknown`: the registry gave no usable answer. The log line above it says why.
+- Still `current`: the tag does not point at another image for this platform. Check the tag in the compose file,
+  and that the push moved that tag.
+
+With `auto=yes` the new image is not installed sooner: that still takes two runs at least an hour apart that saw
+it. To install it now: `su -s /bin/sh deploy -c 'ha-deploy run sample upgrade'`.
+
 ## A compose upgrade that rolled back
 
 A new image of a compose project was not healthy, and the one before runs again. Nothing is broken now.

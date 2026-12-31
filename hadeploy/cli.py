@@ -38,7 +38,7 @@
                                           (running, target, and waiting become null; previous, bad, result,
                                           and the hold stay) so `adopt` is accepted again; nothing under
                                           the destination, the backups, or /etc is touched
-  ha-deploy poll [--dry-run]              one poll run (cron does this every 5 minutes): deploy the
+  ha-deploy poll [--dry-run | --fresh]    one poll run (cron does this every 5 minutes): deploy the
                                           newest green commit of every adopted release-mode project
                                           (passing over commits that only change ignore_paths),
                                           skipping held and known-bad ones, then publish failures and
@@ -429,7 +429,7 @@ def cmd_reset(p: registry.Project, yes: bool) -> int:
     return 0
 
 
-def cmd_poll(projects, dry_run: bool) -> int:
+def cmd_poll(projects, dry_run: bool, fresh: bool = False) -> int:
     """One poll run with the real git, GitHub, clock, and deploy. Exit 0 whenever the run
     completed or quietly yielded to another; what needs a person is in the events and heartbeat.
     The events and any changed state go to the broker afterwards, after the outbox of events an
@@ -446,7 +446,7 @@ def cmd_poll(projects, dry_run: bool) -> int:
     events = poll.run_once(projects, env, remote_head=poll.git_remote_head,
                            deploy=poll.run_deploy, fetch=github.http_fetch, now=time.time,
                            dry_run=dry_run, self_probe=selfupdate.Probe(), compose_probe=compose.Probe(),
-                           upgrader=poll.run_upgrade)
+                           upgrader=poll.run_upgrade, fresh=fresh)
     for e in events:
         print(f"{e.kind} {e.project or '-'} {json.dumps(e.fields, sort_keys=True)}")
     if before is not None:
@@ -863,7 +863,9 @@ def main(argv: list[str] | None = None) -> int:
     rs.add_argument("project")
     rs.add_argument("--yes", action="store_true")
     po = sub.add_parser("poll")
-    po.add_argument("--dry-run", action="store_true")
+    how = po.add_mutually_exclusive_group()      # a dry run keeps no record of what it asked, nor of a 429
+    how.add_argument("--dry-run", action="store_true")
+    how.add_argument("--fresh", action="store_true")
     mc = sub.add_parser("manifest-check")
     mc.add_argument("path")
     mc.add_argument("--project")
@@ -887,7 +889,7 @@ def main(argv: list[str] | None = None) -> int:
     projects = registry.load(REGISTRY)
 
     if a.cmd == "poll":
-        return cmd_poll(projects, a.dry_run)
+        return cmd_poll(projects, a.dry_run, a.fresh)
     if a.cmd == "serve":
         from .listener import Listener, load_env
         Listener(load_env(ENV_FILE)).serve()

@@ -2,6 +2,7 @@
 images and containers in a file, the job (hadeploy/upgrade.py) against a fake root helper and a fake clock, and who
 may start one: the poll, the Install button, and the command line. Nothing here reaches a container engine."""
 import json
+import pathlib
 import subprocess
 import sys
 import time
@@ -620,6 +621,29 @@ def test_without_a_health_check_a_container_has_to_stay_up(box):
     assert box.h.now == 5 + upgrade.SETTLE               # counted from the restart
 
 
+def test_waiting_and_failing_to_stay_up_have_their_own_words():
+    w, c = upgrade._Watch(True), {"state": "running", "health": None, "restarts": 0}
+    assert w.look(c, 100.0) == ("wait", "it did not stay up for 30 s") and w.progress == "up for 0 s of 30 s"
+    assert w.look(c, 112.0)[0] == "wait" and w.progress == "up for 12 s of 30 s"
+    assert w.look(c, 129.9)[0] == "wait" and w.progress == "up for 29 s of 30 s"
+    assert w.look(c, 130.0) == ("ok", "") and w.progress is None
+
+
+def test_the_log_of_a_good_upgrade_does_not_read_as_a_failure(box):
+    box.h.latest["app"] = "v2"
+    assert box.run() == "deployed"
+    text = pathlib.Path(box.status()["log"]).read_text()
+    assert text.count("waiting: app: up for 0 s of 30 s") == 1 and "did not stay up" not in text
+
+
+def test_a_wait_that_runs_out_says_that_it_did_not_stay_up(box, monkeypatch):
+    monkeypatch.setattr(upgrade, "HEALTH_LIMIT", 10.0)
+    box.h.latest["app"] = "v2"
+    box.h.behaves["v2"] = [("running", None, 0)]
+    box.run()
+    assert "== rolling back sample (app: it did not stay up for 30 s after 10 s)" in pathlib.Path(box.status()["log"]).read_text()
+
+
 def test_nothing_new_is_current(box):
     assert box.run() == "current" and box.h.log == ["compose-upgrade"]
     assert box.status()["result"] == "current" and box.final["job"]["status"] == "succeeded"
@@ -854,6 +878,15 @@ def test_the_registry_is_asked_again_right_before(auto):
     auto.t += 1
     auto.run()
     assert auto.started == []
+
+
+def test_fresh_sightings_inside_the_hour_install_nothing(auto):
+    assert [e.kind for e in auto.run(fresh=True)] == ["image_available"]
+    auto.t += 60
+    assert auto.run(fresh=True) == [] and auto.started == []
+    auto.t += HOUR - 60
+    auto.run()                                           # the first sighting is an hour old now
+    assert auto.started == [auto.t]
 
 
 def test_without_auto_the_poll_only_reports(auto):

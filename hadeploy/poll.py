@@ -45,6 +45,10 @@ does not touch the other projects. With auto=yes on its registry line, a newer i
 (hadeploy/upgrade.py) once it was there for AUTO_AFTER, unless the project is held, does not run well as it is, or
 that image failed here before. An upgrade that something cut off is finished whatever auto= says.
 
+`ha-deploy poll --fresh` asks the registries about those images now, instead of using an answer of the last
+hour. It changes nothing else: a registry that is in a wait is not asked, and a sighting of a new image counts
+like any other, so auto=yes is not sped up.
+
 Once per run, after the projects, the poll also looks at ha-deploy itself (hadeploy/selfupdate.py):
 whether `main` has a green commit that is not installed. That is only reported (status/self.json and
 the update entity), never acted on, and a failure in it is logged and changes nothing else. `ha-deploy poll` hands the
@@ -58,6 +62,7 @@ import copy
 import datetime as dt
 import json
 import logging
+import math
 import os
 import subprocess
 import time
@@ -349,7 +354,7 @@ def run_once(projects, env: dict, *, remote_head: Callable[[Project], str],
              now: Callable[[], float], checkout: Checkout | None = None,
              dry_run: bool = False, self_probe: selfupdate.Probe | None = None,
              compose_probe: compose.Probe | None = None,
-             upgrader: Callable[[Project], upgrade.Result] | None = None) -> list[Event]:
+             upgrader: Callable[[Project], upgrade.Result] | None = None, fresh: bool = False) -> list[Event]:
     """One poll run over `projects` (a registry dict or an iterable of Projects).
 
     `remote_head(p)` is the branch head on the remote, `deploy(p, sha)` runs the deploy and
@@ -358,7 +363,8 @@ def run_once(projects, env: dict, *, remote_head: Callable[[Project], str],
     deployed: the events say what would happen. `self_probe` reads what ha-deploy itself has
     installed and what its remote head is; without one the self update check is skipped. `compose_probe`
     reads what the compose projects run and what the registries have; without one they are skipped. `upgrader(p)`
-    upgrades one, or finishes what was cut off; without one they are only looked at."""
+    upgrades one, or finishes what was cut off; without one they are only looked at. With `fresh` the image
+    registries are asked again, unless they are in a wait."""
     run = _Run(env, remote_head, deploy, fetch, now, checkout or Checkout(), dry_run)
     lock = _RunLock()
     if not dry_run and not lock.acquire(now()):
@@ -369,6 +375,8 @@ def run_once(projects, env: dict, *, remote_head: Callable[[Project], str],
         else:
             log.info("another run holds the lock; exiting")
         return run.events
+    if fresh:
+        log.info("fresh look: the image registries are asked again, unless they are in a wait")
     projects = list(projects.values() if hasattr(projects, "values") else projects)
     try:
         for p in projects:
@@ -390,7 +398,7 @@ def run_once(projects, env: dict, *, remote_head: Callable[[Project], str],
                 log.error("could not write the registry summary: %r", e)
         if compose_probe is not None:
             known = set(run.problems)
-            run.compose_projects([p for p in projects if p.mode == "compose"], compose_probe, upgrader)
+            run.compose_projects([p for p in projects if p.mode == "compose"], compose_probe, upgrader, fresh)
             if run.problems != known and not dry_run:
                 try:
                     status.heartbeat(False, sorted(run.problems))
@@ -750,13 +758,16 @@ class _Run:
         except Exception as e:  # noqa: BLE001 - never stops the run
             log.error("self update check failed: %r", e)
 
-    def compose_projects(self, projects: list[Project], probe: compose.Probe, upgrader) -> None:
+    def compose_projects(self, projects: list[Project], probe: compose.Probe, upgrader, fresh: bool) -> None:
         """Look at every compose project once per run, and upgrade the ones that are due. Whatever goes wrong is
         logged and stays with the project."""
         if not projects:
             return
         cache, before = compose_cache()
-        up = compose.Upstream(cache, self.now, probe.fetch)
+        up = compose.Upstream(cache, self.now, probe.fetch, fresh)
+        if fresh:
+            for until, why in up.waits().values():
+                log.info("fresh look: %s; not asked before %s", why, _iso(math.ceil(until)))
         used: set[str] | None = set()
         for p in projects:
             try:
