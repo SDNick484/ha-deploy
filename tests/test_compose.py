@@ -654,6 +654,16 @@ def test_a_429_backs_off_for_the_whole_registry(server, ask, kind):
     assert ask.judge(HUB, installed(digest))["state"] == "current" and ask.cache["hosts"] == {}
 
 
+def test_an_answer_out_of_the_cache_does_not_end_a_wait(server, ask):
+    digest = server.tags["ghcr/example/app:latest"] = server.index(amd64="v1")
+    ask.judge(GHCR, installed(digest))
+    server.fail["ghcr", "*"] = (429, {})
+    assert ask.judge("ghcr.io/example/other", installed(d("x")))["state"] == "unknown"
+    assert ask.judge(GHCR, installed(digest))["state"] == "current"       # out of the cache
+    n = len(server.log)
+    assert "429" in ask.judge("ghcr.io/example/other", installed(d("x")))["reason"] and len(server.log) == n
+
+
 def test_retry_after_is_honoured_up_to_a_day(server, ask):
     for asked, wait in (("7200", 2 * HOUR), ("999999999", DAY), ("10", HOUR), ("Wed, 21 Oct 2026 07:28:00 GMT", HOUR)):
         ask.cache.clear()
@@ -1056,6 +1066,71 @@ def test_the_listener_publishes_a_compose_project(world, monkeypatch):
     assert broker.sent[1] == ("homelab/deploy/sample/hold/state", "OFF", True)
 
 
+# ---------------------------------------------------------------- poll --fresh
+
+def test_fresh_replaces_an_answer_younger_than_an_hour(world, caplog):
+    caplog.set_level("INFO")
+    world.run()
+    world.move()
+    world.t -= HOUR - 60
+    n = len(world.server.log)
+    assert world.run() == [] and len(world.server.log) == n          # cron, as before: the answer of the last hour
+    assert world.section()["image_state"] == "current" and "fresh look" not in caplog.text
+    assert [e.kind for e in world.run(fresh=True)] == ["image_available"]
+    assert world.section()["image_state"] == "behind" and "fresh look" in caplog.text
+    assert world.poll_json()["compose"]["images"]["ghcr.io/example/app:latest"]["digest"] == world.new
+    n = len(world.server.asked("HEAD"))
+    world.run()
+    assert len(world.server.asked("HEAD")) == n                      # and the new answer is used for an hour
+
+
+def test_fresh_asks_once_about_each_image_of_every_project(world):
+    world.projects = registry.parse(f"{LINE}\nother name=Other mode=compose compose=/opt/other/compose.yaml\n")
+    world.server.tags["hub/library/nginx:1.27"] = hub = world.server.index(amd64="n1")
+    world.probe.services["other"] = [service(GHCR, world.inst), service(HUB, installed(hub), name="web")]
+    world.run()
+    n = len(world.server.asked("HEAD"))
+    world.run(fresh=True)
+    assert sorted(world.server.asked("HEAD")[n:]) == [
+        "/ghcr/v2/example/app/manifests/latest", "/hub/v2/library/nginx/manifests/1.27"]
+
+
+@pytest.mark.parametrize("status_, why, wait", [(429, "ghcr.io limits the number of requests (HTTP 429)", HOUR),
+                                                (503, "ghcr.io answered HTTP 503", compose.RETRY)])
+def test_fresh_does_not_ask_a_registry_that_is_in_a_wait(world, caplog, status_, why, wait):
+    caplog.set_level("INFO")
+    world.run()
+    world.server.fail["ghcr", "*"] = (status_, {})
+    world.run(fresh=True)                                            # the failure that starts the wait
+    world.server.fail.clear()
+    world.move()
+    world.t -= HOUR - 60
+    n = len(world.server.log)
+    for _ in range(3):
+        caplog.clear()
+        world.run(fresh=True)
+        said = [r.getMessage() for r in caplog.records if "not asked before" in r.getMessage()]
+        assert said == [f"fresh look: {why}; not asked before {poll._iso(T0 + wait)}"]
+    assert len(world.server.log) == n
+    world.t = T0 + wait
+    assert [e.kind for e in world.run(fresh=True)] == ["image_available"] and len(world.server.log) > n
+
+
+def test_fresh_keeps_the_answer_it_has_for_a_registry_in_a_wait(world):
+    world.run()
+    cache = world.poll_json()
+    cache["compose"]["hosts"]["ghcr.io"] = {"until": world.t + 600, "fails": 1, "reason": "ghcr.io answered HTTP 503"}
+    (world.tmp / "state" / "poll.json").write_text(json.dumps(cache))
+    n = len(world.server.log)
+    world.run(fresh=True)
+    assert len(world.server.log) == n and world.section()["image_state"] == "current"
+
+
+def test_fresh_without_a_compose_project_is_no_error(world):
+    world.projects = {}
+    assert world.run(fresh=True) == [] and world.server.log == []
+
+
 # ---------------------------------------------------------------- the command line
 
 @pytest.fixture
@@ -1077,6 +1152,21 @@ def test_status_shows_now_and_writes_nothing(command, capsys, argv):
     assert "sample: containers running, images behind, http://127.0.0.1:8900/healthz -> 200" in out
     assert f"app: {GHCR} is behind, container running, healthy" in out and command.new in out and command.old in out
     assert {f: f.read_bytes() for f in command.tmp.rglob("*") if f.is_file()} == files
+
+
+@pytest.mark.parametrize("argv, fresh", [(["poll"], False), (["poll", "--fresh"], True)])
+def test_the_flag_reaches_the_run(command, monkeypatch, argv, fresh):
+    seen = []
+    monkeypatch.setattr(poll, "run_once", lambda *_a, **kw: seen.append(kw["fresh"]) or [])
+    monkeypatch.setattr(notify, "publish", lambda *_a, **_kw: None)
+    assert cli.main(argv) == 0 and seen == [fresh]
+
+
+def test_fresh_is_refused_with_a_dry_run(command, monkeypatch, capsys):
+    monkeypatch.setattr(poll, "run_once", lambda *_a, **_kw: pytest.fail("no run"))
+    with pytest.raises(SystemExit) as e:
+        cli.main(["poll", "--dry-run", "--fresh"])
+    assert e.value.code == 2 and "not allowed with argument" in capsys.readouterr().err
 
 
 def test_status_of_a_project_that_cannot_be_inspected(command, capsys):

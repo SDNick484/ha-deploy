@@ -36,6 +36,9 @@ An answer is kept for an hour in poll.json, in this module's slice of it:
 `problem` is an answer too (no such tag, not public). A registry that gives none (a timeout, a 5xx) is left
 alone for 5 minutes, then 10, up to an hour, and one that says 429 for an hour or for as long as it asks, then
 twice that, up to a day. That counts for every image from it, so an outage costs a run one timeout.
+
+`ha-deploy poll --fresh` does not use the hour: each image is asked about once in that run. The waits above hold
+for it all the same, and an image from a registry that is in one keeps the answer it has.
 """
 from __future__ import annotations
 
@@ -165,15 +168,22 @@ def _json(body: bytes) -> dict:
 
 class Upstream:
     """What the registries say, for one poll run. `cache` is this module's slice of poll.json and is updated
-    in place. A pull token is kept for the run only."""
+    in place. A pull token is kept for the run only. With `fresh` the first question about an image goes to the
+    registry however new the cached answer is, but never to a registry that is in a wait."""
 
-    def __init__(self, cache: dict, now: Callable[[], float], fetch: Fetch = http_fetch):
+    def __init__(self, cache: dict, now: Callable[[], float], fetch: Fetch = http_fetch, fresh: bool = False):
         for part in ("images", "hosts"):
             if not isinstance(cache.get(part), dict):
                 cache[part] = {}
         self.images, self.hosts = cache["images"], cache["hosts"]
         self.now, self.fetch = now, fetch
         self.tokens: dict[tuple[str, str], str] = {}
+        self.fresh, self.asked = fresh, set()
+
+    def waits(self) -> dict[str, tuple[float, str]]:
+        """The registries that are not asked for now: {host: (until when, why)}."""
+        return {host: (_num(_dict(h).get("until")), why) for host, h in sorted(self.hosts.items())
+                if (why := self._waiting(host))}
 
     def forget_others(self, keys: set[str]) -> None:
         """Drop the answers about images that no project uses any more."""
@@ -188,8 +198,10 @@ class Upstream:
 
     # -- waiting
     def answered(self, host: str) -> None:
-        """The registry answered all that was asked about an image, so the next failure is a first one."""
-        self.hosts.pop(host, None)
+        """All that was asked about an image was answered, so the next failure is a first one. An answer out of
+        the cache says nothing about a registry that is in a wait, and does not end it."""
+        if not self._waiting(host):
+            self.hosts.pop(host, None)
 
     def _waiting(self, host: str) -> str | None:
         h = _dict(self.hosts.get(host))
@@ -242,12 +254,14 @@ class Upstream:
         return r
 
     def tag_digest(self, ref: Ref) -> str:
-        """The digest the tag points at now, from an answer of the last hour or a new one."""
+        """The digest the tag points at now, from an answer of the last hour or a new one (see `fresh`)."""
         if ref.registry not in REGISTRIES:
             raise Refused(f"{ref.registry} is not supported (only Docker Hub and GHCR are)")
         e = _dict(self.images.get(ref.key))
         at = _num(e.get("at"))
-        if at is None or not 0 <= self.now() - at < FRESH or not (_digest(e.get("digest")) or e.get("problem")):
+        again = self.fresh and ref.key not in self.asked and not self._waiting(ref.registry)
+        if again or at is None or not 0 <= self.now() - at < FRESH or not (_digest(e.get("digest")) or e.get("problem")):
+            self.asked.add(ref.key)
             e = self._refresh(ref, e)
         if e.get("problem"):
             raise Refused(str(e["problem"])[:150])

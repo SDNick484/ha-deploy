@@ -91,9 +91,12 @@ class _Watch:
     def __init__(self, fresh: bool):
         self.first: int | None = 0 if fresh else None       # restarts before it was watched
         self.restarts, self.since, self.down = 0, None, 0
+        self.progress: str | None = None        # what to say while it waits, when not `why`
 
     def look(self, c: dict | None, t: float) -> tuple[str, str]:
-        """("ok" | "wait" | "failed", why)."""
+        """("ok" | "wait" | "failed", why). `why` of a "wait" is the reason for the failure it becomes when the
+        time for it runs out."""
+        self.progress = None
         state, health = (c["state"], c["health"]) if c else ("missing", None)
         restarts = c.get("restarts", 0) if c else 0
         if self.first is None:
@@ -117,7 +120,10 @@ class _Watch:
         if health is not None:
             return "wait", f"its health check still says {health}"
         self.since = t if self.since is None else self.since
-        return ("ok" if t - self.since >= SETTLE else "wait"), f"it did not stay up for {SETTLE:.0f} s"
+        if t - self.since >= SETTLE:
+            return "ok", ""
+        self.progress = f"up for {int(t - self.since)} s of {SETTLE:.0f} s"
+        return "wait", f"it did not stay up for {SETTLE:.0f} s"
 
 
 def _unhealthy(job: Job, names, fresh: bool = True) -> tuple[str | None, str] | None:
@@ -126,23 +132,24 @@ def _unhealthy(job: Job, names, fresh: bool = True) -> tuple[str | None, str] | 
     start, watches, said = _clock(), {n: _Watch(fresh) for n in names}, None
     while True:
         left: tuple[str | None, str] | None = None
+        shown = ""
         try:
             found = {s.get("name"): s.get("container") for s in compose.inspect(job.p)["services"]}
         except compose.ComposeError as e:
-            left = (None, str(e))
+            left, shown = (None, str(e)), str(e)
         else:
             for n, w in watches.items():
                 verdict, why = w.look(found.get(n), _clock())
                 if verdict == "failed":
                     return n, why
                 if verdict == "wait" and left is None:
-                    left = (n, why)
+                    left, shown = (n, why), w.progress or why
         if left is None:
             break
         if _clock() - start >= HEALTH_LIMIT:
             return left[0], f"{left[1]} after {HEALTH_LIMIT:.0f} s"
         if left != said:
-            job.log(f"waiting: {left[0] or job.p.id}: {left[1]}")
+            job.log(f"waiting: {left[0] or job.p.id}: {shown}")
             said = left
         _sleep(LOOK_EVERY)
     if not (url := job.p.health):
