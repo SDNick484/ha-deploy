@@ -1,0 +1,10 @@
+#!/sbin/openrc-run
+description="Sidecar of the sample app for the ha-deploy container rehearsal"
+command=/usr/bin/python3
+command_args="/opt/sample-mcp/current/server.py"
+command_user="sample-mcp:sample-mcp"
+command_background=true
+pidfile=/run/sample-mcp.pid
+directory=/opt/sample-mcp/current
+output_log=/var/log/sample-mcp/sample-mcp.log
+error_log=/var/log/sample-mcp/sample-mcp.log

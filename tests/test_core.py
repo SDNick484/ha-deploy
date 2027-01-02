@@ -36,7 +36,9 @@ def test_shipped_example_has_no_live_project_and_every_example_line_parses():
     examples = [l[1:] for l in text.splitlines() if re.match(r"#[a-z0-9-]+ +name=", l)]
     parsed = registry.parse("\n".join(examples))
     assert {p.recipe for p in parsed.values() if p.mode == "recipe"} == {"copy", "node", "wheel"}
-    assert [p.id for p in parsed.values() if p.mode == "release"] == ["sample"]
+    assert [p.id for p in parsed.values() if p.mode == "release"] == ["sample", "sample-mcp"]
+    assert parsed["sample-mcp"].repo == parsed["sample"].repo
+    assert parsed["sample-mcp"].manifest == "deploy/mcp/app.toml"
     assert [(p.id, p.compose) for p in parsed.values() if p.mode == "compose"] == [("box", "/opt/box/compose.yaml")]
     assert parsed["private-app"].ssh_key == "/etc/ha-deploy/keys/private-app"
 
@@ -147,7 +149,8 @@ def test_release_mode_rejects(edit, msg):
         registry.parse_line(REL.replace(*edit), 1)
 
 
-@pytest.mark.parametrize("extra", ["repo=example/app", "user=sample", "data=/var/lib/x", 'checks="a,b"'])
+@pytest.mark.parametrize("extra", ["repo=example/app", "user=sample", "data=/var/lib/x", 'checks="a,b"',
+                                   "manifest=deploy/mcp/app.toml"])
 def test_release_keys_are_refused_in_recipe_mode(extra):
     line = f"x name=X recipe=copy src=/srv/apps/x dest=/opt/x service=x files=a.py {extra}"
     with pytest.raises(registry.RegistryError, match=extra.split("=")[0]):
@@ -175,6 +178,110 @@ def test_example_release_line_parses_when_uncommented():
     assert len(lines) == 1
     p = registry.parse_line(lines[0], 1)
     assert p.mode == "release" and p.repo and p.user and p.health
+
+
+# ---------------------------------------------------------------- registry: two projects from one repository
+
+MCP = ('sample-mcp name="Sample MCP" mode=release repo=example/app manifest=deploy/mcp/app.toml src=/srv/apps/app-mcp '
+       'dest=/opt/sample-mcp service=sample-mcp user=sample-mcp health=http://127.0.0.1:8901/healthz')
+OTHER = MCP.replace("repo=example/app", "repo=example/other")
+RECIPE = ("plain name=Plain recipe=copy src=/srv/apps/plain dest=/opt/plain service=plain files=a.py "
+          "db_dir=/var/lib/plain health=http://127.0.0.1:8902/")
+
+
+def test_the_manifest_key_defaults_to_deploy_app_toml():
+    assert registry.parse_line(REL, 1).manifest == "deploy/app.toml"
+    assert registry.parse_line(REL + " manifest=deploy/app.toml", 1) == registry.parse_line(REL, 1)
+    assert registry.parse_line(MCP, 1).manifest == "deploy/mcp/app.toml"
+    assert registry.parse_line(RECIPE, 1).manifest == ""
+
+
+@pytest.mark.parametrize("path", ["", "/etc/app.toml", "../app.toml", "deploy/../app.toml", "./deploy/app.toml", ".",
+                                  "deploy//app.toml", "deploy/app.toml/", "deploy/./app.toml"])
+def test_a_manifest_path_outside_the_repo_or_not_normalised_is_refused(path):
+    with pytest.raises(registry.RegistryError, match=r"line 7 \(sample\): manifest"):
+        registry.parse_line(f'{REL} "manifest={path}"', 7)
+
+
+def test_two_projects_share_a_repository_when_nothing_else_is_shared():
+    for lines in ((REL, MCP, RECIPE), (MCP, RECIPE, REL)):
+        projects = registry.parse("\n".join(lines))
+        assert projects["sample"].repo == projects["sample-mcp"].repo == "example/app"
+    key = " ssh_key=/etc/ha-deploy/keys/app"         # GitHub takes a deploy key for one repository, so both use it
+    assert len(registry.parse(f"{REL}{key}\n{MCP}{key}")) == 2
+
+
+@pytest.mark.parametrize("old, new, named", [
+    ("dest=/opt/sample-mcp", "dest=/opt/sample data=/var/lib/sample-mcp", "dest /opt/sample"),
+    ("dest=/opt/sample-mcp", "dest=/opt/sample/ data=/var/lib/sample-mcp", "dest /opt/sample"),
+    ("user=sample-mcp", "user=sample", "user sample"),
+    ("service=sample-mcp", "service=sample", "service sample"),
+    ("service=sample-mcp", "service=sample-mcp,sample", "service sample"),
+    ("service=sample-mcp", "service=sample.mcp", "service sample.mcp and sample, which both read /etc/conf.d/sample"),
+    ("src=/srv/apps/app-mcp", "src=/srv/apps/app", "src /srv/apps/app"),
+    ("src=/srv/apps/app-mcp", "src=/srv/apps/app/", "src /srv/apps/app"),
+    ("src=/srv/apps/app-mcp", "src=/srv/apps/app/mcp", "one inside the other"),
+    ("user=", "data=/var/lib/sample user=", "data /var/lib/sample"),
+    ("user=", "data=/var/lib/sample/ user=", "data /var/lib/sample"),
+    ("user=", "data=/var/lib/sample-mcp,/var/lib/sample/mcp user=", "one inside the other"),
+    (":8901/", ":8900/", "health http://127.0.0.1:8900/healthz"),
+    ("127.0.0.1:8901/", "localhost:8900/", "health http://localhost:8900/healthz and http://127.0.0.1:8900/"),
+])
+@pytest.mark.parametrize("manifest", ["manifest=deploy/mcp/app.toml ", ""])
+@pytest.mark.parametrize("repo", ["example/app", "Example/APP", "example/app.git"])
+def test_two_projects_of_one_repository_share_nothing_else(old, new, named, manifest, repo):
+    assert old in MCP
+    mcp = (MCP.replace(old, new).replace("manifest=deploy/mcp/app.toml ", manifest)
+           .replace("repo=example/app", f"repo={repo}"))
+    for lines in ((REL, mcp), (mcp, REL)):           # whichever comes first
+        with pytest.raises(registry.RegistryError, match=r"^line 2: sample(-mcp)? and sample(-mcp)? must be") as e:
+            registry.parse("\n".join(lines))
+        assert lines[0] is mcp or named in str(e.value)
+
+
+@pytest.mark.parametrize("old, new", [
+    ("src=/srv/apps/app-mcp", "src=/srv/apps/../apps/app"), ("src=/srv/apps/app-mcp", "src=/srv/apps//app"),
+    ("src=/srv/apps/app-mcp", "src=/srv/apps/./app"), ("user=", "data=/var/lib/x/../sample user="),
+    ("user=", "data=/var/lib//sample user="), ("dest=/opt/sample-mcp", "dest=/opt/x/../sample"),
+    ("dest=/opt/sample-mcp", "dest=/opt/sample/mcp"), ("dest=/opt/sample-mcp", "dest=//opt/sample"),
+    ("service=sample-mcp", "service=Sample"), ("service=sample-mcp", '"service= sample"'),
+    ("service=sample-mcp", "service=./sample"), ("user=sample-mcp", "user=Sample"),
+    ("user=sample-mcp", "user=deploy-build-sample"),
+])
+def test_another_spelling_of_a_pinned_value_is_refused_on_its_own_line(old, new):
+    with pytest.raises(registry.RegistryError):
+        registry.parse_line(MCP.replace(old, new), 1)
+
+
+def test_a_line_with_its_own_manifest_shares_nothing_with_any_project():
+    assert len(registry.parse(f"{RECIPE}\n{OTHER}\n{REL}")) == 3
+    for old, new in (("service=sample-mcp", "service=sample-mcp,plain"), ("src=/srv/apps/app-mcp", "src=/srv/apps/plain"),
+                     ("user=", "data=/var/lib/plain/mcp user="), (":8901/healthz", ":8902")):
+        with pytest.raises(registry.RegistryError, match="sample-mcp and plain must be separate"):
+            registry.parse(f"{RECIPE}\n{OTHER.replace(old, new)}")
+
+
+def test_projects_of_different_repositories_may_still_share_what_they_did():
+    other = ('other name="Other" mode=release repo=example/other src=/srv/apps/app dest=/opt/other service=sample '
+             'user=sample data=/var/lib/sample/other health=http://127.0.0.1:8900/healthz')
+    plain = "plain name=Plain recipe=copy src=/srv/apps/app dest=/opt/plain service=sample files=a.py db_dir=/var/lib/sample"
+    for last in ("", MCP):                           # and a sidecar beside them does not change that
+        assert len(registry.parse("\n".join((REL, other, plain, last)))) == 3 + bool(last)
+
+
+def test_check_warns_when_two_checkouts_are_one_directory(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "subprocess", types.SimpleNamespace(
+        run=lambda *a, **k: types.SimpleNamespace(returncode=1)))
+    env = {"MQTT_HOST": "127.0.0.1", "MQTT_USER": "u", "MQTT_PASSWORD": "p"}
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app-mcp").symlink_to("app")
+    projects = {p.id: dataclasses.replace(p, src=str(tmp_path / os.path.basename(p.src)))
+                for p in registry.parse(f"{REL}\n{MCP}").values()}
+    assert cli.cmd_check(projects, env) == 0
+    assert f"WARNING sample-mcp: {tmp_path}/app-mcp is the same directory as {tmp_path}/app" in capsys.readouterr().out
+    (tmp_path / "app-mcp").unlink()
+    cli.cmd_check(projects, env)
+    assert "same directory" not in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------- validation

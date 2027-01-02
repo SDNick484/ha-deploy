@@ -24,8 +24,8 @@
 #        (see docs/contract.md). These keys are the pins the manifest must stay inside:
 #        repo=owner/name  user=<service user>  health=<loopback URL>  data=<dirs under /var/lib/,
 #        comma separated, default /var/lib/<basename of dest>>  checks="<CI check>,<CI check>"
-#        (names may contain spaces). recipe=, files=, noship=, venv=, guard= and db_dir= are
-#        not allowed in release mode.
+#        (names may contain spaces)  manifest=<path in the repo, default deploy/app.toml>.
+#        recipe=, files=, noship=, venv=, guard= and db_dir= are not allowed in release mode.
 #
 # mode=compose  report when a newer image is available for a Docker Compose installation, install it on
 #        request, and put the previous one back when it is not healthy (see "Compose projects" in the README).
@@ -44,6 +44,9 @@
 
 # ---------------------------------------------------------------- release mode (every green merge to main)
 #sample      name="Sample"      mode=release repo=example/app  src=/srv/apps/app  dest=/opt/sample  service=sample  user=sample  health=http://127.0.0.1:8900/healthz  checks="test (3.12),test (3.13)"
+# The app's MCP sidecar, from the same repository: another manifest=, and nothing else in common (see "Two projects
+# from one repository" in docs/contract.md)
+#sample-mcp  name="Sample MCP"  mode=release repo=example/app  manifest=deploy/mcp/app.toml  src=/srv/apps/app-mcp  dest=/opt/sample-mcp  service=sample-mcp  user=sample-mcp  health=http://127.0.0.1:8905/healthz  checks="test (3.12),test (3.13)"
 
 # ---------------------------------------------------------------- compose mode (newer images of a Compose installation)
 #box         name="Box"         mode=compose compose=/opt/box/compose.yaml  health=http://127.0.0.1:8901/healthz

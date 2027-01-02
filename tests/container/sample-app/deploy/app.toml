@@ -5,6 +5,7 @@ apk_packages = ["python3"]
 data_dirs = ["/var/lib/sample"]
 build = ["sh", "deploy/build.sh"]
 health_timeout_s = 10
+ignore_paths = ["mcp", "deploy/mcp"]
 
 [init_scripts]
 sample = "deploy/sample.initd"

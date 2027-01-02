@@ -27,10 +27,11 @@
   ha-deploy adopt <id> [--sha SHA]        bring an installed release-mode app under the deployer:
                                           build release zero from the commit it reports (or SHA),
                                           snapshot, switch, restart, verify; attended, prints each step
-  ha-deploy manifest-check PATH [--project ID]
+  ha-deploy manifest-check [PATH] [--project ID]
                                           validate a repo's deploy/app.toml; with --project also check it
                                           against that release-mode project's registry pins (exit 0 only
-                                          when valid and inside the pins; problems on stderr)
+                                          when valid and inside the pins; problems on stderr), and without
+                                          PATH read the manifest the registry names, in its checkout
   ha-deploy hold <id> [--reason TEXT]     stop automatic deploys of a release-mode app, or upgrades of a
                                           compose project, until released
   ha-deploy release <id>                  clear that hold
@@ -55,6 +56,7 @@ from __future__ import annotations
 import argparse
 import glob
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -167,6 +169,10 @@ def cmd_check(projects, env) -> int:
             print(f"  WARNING {p.id}: no checkout at {p.src}")
         if not os.path.isdir(p.dest):
             print(f"  WARNING {p.id}: {p.dest} does not exist yet")
+    for a, b in itertools.combinations(projects.values(), 2):
+        if (a.src and b.src and registry.must_be_separate(a, b)
+                and os.path.realpath(a.src) == os.path.realpath(b.src)):
+            print(f"  WARNING {b.id}: {b.src} is the same directory as {a.src} of {a.id}; give each its own checkout")
     checked, warnings = lint_registry(projects)     # warnings only: they never change the exit status
     for w in warnings:
         print(f"  {w}")
@@ -456,9 +462,29 @@ def cmd_poll(projects, dry_run: bool, fresh: bool = False) -> int:
     return 0
 
 
-def cmd_manifest_check(path: str, project_id: str | None) -> int:
+def cmd_manifest_check(path: str | None, project_id: str | None) -> int:
     """Validate a manifest file, and with a project id also check it against that project's pins.
-    Needs no registry unless --project is given, so a repo's own CI can run it."""
+    Needs no registry unless --project is given, so a repo's own CI can run it. Without a path it is the
+    file that the project's registry line names, in the project's checkout."""
+    p = None
+    if project_id is not None:
+        try:
+            projects = registry.load(REGISTRY)
+        except (OSError, registry.RegistryError) as e:
+            print(f"cannot use the registry {REGISTRY}: {e}", file=sys.stderr)
+            return 1
+        if project_id not in projects:
+            print(f"unknown project {project_id!r}; known: {', '.join(projects)}", file=sys.stderr)
+            return 1
+        p = projects[project_id]
+    if path is None:
+        if p is None:
+            print("manifest-check needs a PATH, a --project, or both", file=sys.stderr)
+            return 2
+        if p.mode != "release":
+            print(f"{p.id} is not a release-mode project, so it has no manifest", file=sys.stderr)
+            return 1
+        path = os.path.join(p.src, p.manifest)
     try:
         with open(path, "rb") as f:
             raw = f.read(manifest.MAX_BYTES + 1)
@@ -472,18 +498,10 @@ def cmd_manifest_check(path: str, project_id: str | None) -> int:
     except manifest.ManifestError as e:
         print(f"{path}: {e}", file=sys.stderr)
         return 1
-    if project_id is None:
+    if p is None:
         print(f"{path}: manifest OK")
         return 0
-    try:
-        projects = registry.load(REGISTRY)
-    except (OSError, registry.RegistryError) as e:
-        print(f"cannot use the registry {REGISTRY}: {e}", file=sys.stderr)
-        return 1
-    if project_id not in projects:
-        print(f"unknown project {project_id!r}; known: {', '.join(projects)}", file=sys.stderr)
-        return 1
-    problems = manifest.check_pins(m, projects[project_id])
+    problems = manifest.check_pins(m, p)
     for problem in problems:
         print(f"{path}: {problem}", file=sys.stderr)
     if problems:
@@ -867,7 +885,7 @@ def main(argv: list[str] | None = None) -> int:
     how.add_argument("--dry-run", action="store_true")
     how.add_argument("--fresh", action="store_true")
     mc = sub.add_parser("manifest-check")
-    mc.add_argument("path")
+    mc.add_argument("path", nargs="?")
     mc.add_argument("--project")
     pb = sub.add_parser("pub")
     pb.add_argument("project")

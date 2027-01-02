@@ -77,7 +77,8 @@ def test_a_compose_line():
 
 @pytest.mark.parametrize("key", ["src=/srv/apps/x", "recipe=copy", "service=x", "dest=/opt/x", "files=a", "branch=main",
                                  "db_dir=/var/lib/x", "venv=/opt/x/venv", "test=true", "ssh_key=/etc/ha-deploy/keys/x",
-                                 "guard=x", "noship=x", "repo=example/x", "user=x", "data=/var/lib/x", "checks=x"])
+                                 "guard=x", "noship=x", "repo=example/x", "user=x", "data=/var/lib/x", "checks=x",
+                                 "manifest=deploy/app.toml"])
 def test_compose_mode_refuses_the_keys_of_the_other_modes(key):
     with pytest.raises(registry.RegistryError, match=f"{key.split('=')[0]}= is not allowed with mode=compose"):
         registry.parse_line(f"{LINE} {key}", 1)

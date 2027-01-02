@@ -12,6 +12,7 @@ Each change adds one line under `[Unreleased]`, in the Added, Changed, or Fixed 
 
 ### Added
 
+- A second service from the same repository, such as an MCP sidecar, can be a release-mode project of its own: `manifest=` on its registry line names its manifest, the registry refuses it when it shares a destination, checkout, user, service, data directory, or health URL with another project, and `ha-deploy manifest-check --project <id>` without a path checks the manifest that line names (#46).
 - `ha-deploy poll --fresh` asks the registries about the images of compose projects now, instead of using an answer of the last hour; a registry that is in a wait after a failure or a 429 is still not asked, and `auto=yes` still takes two sightings an hour apart (#51).
 - A registry line with `mode=compose` watches a Docker Compose installation: `update.deploy_<oid>`, `sensor.deploy_<oid>_status`, an `image_available` event, `ha-deploy status <id>`, and `doctor` show what its containers run and whether an image's tag points at a newer image on Docker Hub or GHCR, and without a request nothing is pulled or restarted (#47).
 - Compose projects can be upgraded: the Install button of `update.deploy_<oid>`, `ha-deploy run <id> upgrade`, or the poll with `auto=yes` pull newer images, recreate what changed, and wait until it is healthy; when it is not, the previous images are put back by digest, and `ha-deploy run <id> rollback` does that by hand. Holds, events, and the result sensor work as in release mode, and `install.sh` writes the new doas rules (#48).

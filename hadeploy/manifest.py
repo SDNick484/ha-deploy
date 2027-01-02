@@ -1,4 +1,4 @@
-"""The per-repo deploy manifest: deploy/app.toml.
+"""The per-repo deploy manifest: deploy/app.toml, or the path that manifest= in the registry names.
 
 A release-mode repo describes the system side of its deployment here (service user, services and
 their init scripts, apk packages, data directories, build and migrate commands, cron jobs). The
@@ -27,9 +27,9 @@ import re
 import tomllib
 from dataclasses import dataclass
 
-from .registry import RESERVED_USERS, SVC_RE, USER_RE, Project, reserved_user
+from .registry import MANIFEST_PATH as MANIFEST_PATH     # the default; a project's own is Project.manifest
+from .registry import RESERVED_USERS, SVC_RE, USER_RE, Project, repo_path, reserved_user
 
-MANIFEST_PATH = "deploy/app.toml"
 MAX_BYTES = 64 * 1024
 
 SCHEMA = 1
@@ -88,14 +88,10 @@ def _argv(value, key: str, *, allow_empty: bool) -> tuple[str, ...]:
 
 
 def _repo_path(value, key: str) -> str:
-    """A path inside the repo: relative, normalised, no '..'. Returned unchanged."""
-    if not isinstance(value, str) or not value:
-        raise ManifestError(f"{key} must be a non-empty repo path")
-    if value.startswith("/") or "\0" in value:
-        raise ManifestError(f"{key} path {value!r} must be relative to the repo")
-    if ".." in value.split("/") or value == "." or os.path.normpath(value) != value:
-        raise ManifestError(f"{key} path {value!r} must be normalised and stay inside the repo")
-    return value
+    try:
+        return repo_path(value, key)
+    except ValueError as e:
+        raise ManifestError(str(e)) from None
 
 
 def _abs_path(value: str, key: str) -> str:

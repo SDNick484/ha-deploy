@@ -16,8 +16,11 @@ the manifest is checked against; only the root-owned registry can widen them.
   Required: name, src, service, dest, repo (owner/name), user (the service user), health
   Optional: data (comma separated directories under /var/lib/, default /var/lib/<basename of
             dest>), checks (comma separated CI check names that must pass, names may contain
-            spaces), branch, test, ssh_key
+            spaces), branch, test, ssh_key, manifest (the manifest's path in the repo, default
+            deploy/app.toml)
   Rejected: recipe, files, noship, venv, guard, db_dir (they belong to recipe mode)
+A second service of a repository, such as an MCP sidecar, is a project of its own: the same repo= and another
+manifest=. `parse` refuses it unless nothing else it pins is another project's (see `must_be_separate`).
 
 Compose mode (mode=compose) watches a Docker Compose installation and reports when a newer image is
 available for it (hadeploy/compose.py). Nothing is deployed, so it has no checkout and no destination.
@@ -37,6 +40,7 @@ import os
 import re
 import shlex
 import stat
+import urllib.parse
 from dataclasses import dataclass, field, replace
 
 from . import REGISTRY
@@ -50,8 +54,9 @@ MODES = ("recipe", "release", "compose")
 HOLD_MODES = ("release", "compose")       # the ones the poll may change something in by itself
 KNOWN_KEYS = {"name", "src", "recipe", "service", "dest", "files", "health",
               "branch", "db_dir", "venv", "test", "ssh_key", "guard", "noship",
-              "mode", "repo", "user", "data", "checks", "compose", "services", "auto"}
-RELEASE_ONLY_KEYS = ("repo", "user", "data", "checks")
+              "mode", "repo", "user", "data", "checks", "manifest", "compose", "services", "auto"}
+RELEASE_ONLY_KEYS = ("repo", "user", "data", "checks", "manifest")
+MANIFEST_PATH = "deploy/app.toml"         # where a release-mode project's manifest is without manifest=
 RECIPE_ONLY_KEYS = ("recipe", "files", "noship", "venv", "guard", "db_dir")
 COMPOSE_KEYS = ("mode", "name", "compose", "health", "services", "auto")      # all that mode=compose takes
 COMPOSE_ONLY_KEYS = ("compose", "services", "auto")
@@ -97,6 +102,7 @@ class Project:
     user: str | None = None                   # release mode: the service user the manifest must name
     data: tuple[str, ...] = ()                # release mode: data directories under /var/lib/
     checks: tuple[str, ...] = ()              # release mode: CI check names that must have passed
+    manifest: str = ""                        # release mode: the manifest's path in the repo
     compose: str = ""                         # compose mode: the compose file (recipe, src, and dest mean nothing there)
     compose_services: tuple[str, ...] = ()    # compose mode: the services to look at, () for every one
     auto: bool = False                        # compose mode: the poll installs a newer image by itself
@@ -122,6 +128,17 @@ def _clean_path(value: str, prefixes: tuple[str, ...], key: str, lineno: int) ->
     if not any(norm.startswith(p) and len(norm) > len(p) for p in prefixes):
         raise RegistryError(f"line {lineno}: {key}={value} must be under {' or '.join(prefixes)}")
     return norm
+
+
+def repo_path(value, key: str) -> str:
+    """A path inside a repo: relative, normalised, no '..'. Returned unchanged, or a ValueError."""
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{key} must be a non-empty repo path")
+    if value.startswith("/") or "\0" in value:
+        raise ValueError(f"{key} path {value!r} must be relative to the repo")
+    if ".." in value.split("/") or value == "." or os.path.normpath(value) != value:
+        raise ValueError(f"{key} path {value!r} must be normalised and stay inside the repo")
+    return value
 
 
 def reserved_user(user: str) -> bool:
@@ -275,7 +292,11 @@ def parse_line(line: str, lineno: int) -> Project:
         for c in checks:
             if not CHECK_RE.match(c):
                 raise RegistryError(f"line {lineno} ({pid}): bad check name {c!r}")
-        extra = dict(repo=repo, user=user, data=data, checks=checks)
+        try:
+            manifest = repo_path(kv.get("manifest", MANIFEST_PATH), "manifest")
+        except ValueError as e:
+            raise RegistryError(f"line {lineno} ({pid}): {e}") from None
+        extra = dict(repo=repo, user=user, data=data, checks=checks, manifest=manifest)
     return Project(
         id=pid, name=kv["name"], recipe=recipe, services=services,
         src=_clean_path(kv["src"], SRC_PREFIXES, "src", lineno),
@@ -283,6 +304,53 @@ def parse_line(line: str, lineno: int) -> Project:
         venv=venv, test=tuple(shlex.split(kv.get("test", ""))), ssh_key=ssh_key,
         guard=tuple(kv.get("guard", "").split()), noship=noship, mode=mode, **extra,
     )
+
+
+def must_be_separate(a: Project, b: Project) -> bool:
+    """Whether two projects may have nothing pinned in common. So it is for two projects of one repository, and for
+    one that names its own manifest and any other project. Everybody else is left alone: registries from before
+    manifest= may share, say, a user between two apps on purpose."""
+    own = any(p.mode == "release" and p.manifest != MANIFEST_PATH for p in (a, b))
+    return own or (a.repo is not None and b.repo is not None and _repo_key(a.repo) == _repo_key(b.repo))
+
+
+def _repo_key(repo: str) -> str:
+    """GitHub ignores case in owner/name, and a .git at the end."""
+    return repo.lower().removesuffix(".git")
+
+
+def _health_key(url: str) -> tuple:
+    try:
+        u = urllib.parse.urlsplit(url)
+        return ("loopback" if u.hostname in ("localhost", "127.0.0.1", "::1") else u.hostname,
+                u.port or {"http": 80, "https": 443}[u.scheme], u.path or "/", u.query)
+    except ValueError:                          # a port that is no port: it never answers
+        return (url,)
+
+
+def shared_pins(a: Project, b: Project) -> list[str]:
+    """What `a` pins that `b` pins too, one line each. Paths were normalised when they were read, and the registry
+    never looks at the disk: the root helper refuses a dest or a data directory that is a link."""
+    found = []
+    for key, mine, theirs in (("dest", (a.dest,), (b.dest,)), ("src", (a.src,), (b.src,)),
+                              ("data", a.data or (a.db_dir,), b.data or (b.db_dir,))):
+        for x in filter(None, mine):
+            for y in filter(None, theirs):
+                if x == y:
+                    found.append(f"{key} {x}")
+                elif x.startswith(y + "/") or y.startswith(x + "/"):
+                    found.append(f"{key} {x} and {y}, one inside the other")
+    if a.user and a.user == b.user:
+        found.append(f"user {a.user}")
+    for x in a.services:
+        for y in b.services:
+            if x == y:
+                found.append(f"service {x}")
+            elif (base := x.split(".")[0]) == y.split(".")[0]:      # openrc-run.sh: net.eth0 loads conf.d/net too
+                found.append(f"service {x} and {y}, which both read /etc/conf.d/{base}")
+    if a.health and b.health and _health_key(a.health) == _health_key(b.health):
+        found.append(f"health {a.health}" + (f" and {b.health}" if a.health != b.health else ""))
+    return found
 
 
 def parse(text: str) -> dict[str, Project]:
@@ -295,6 +363,10 @@ def parse(text: str) -> dict[str, Project]:
         p = parse_line(line, lineno)
         if p.id in projects:
             raise RegistryError(f"line {lineno}: duplicate project {p.id}")
+        for other in projects.values():
+            if must_be_separate(p, other) and (shared := shared_pins(p, other)):
+                raise RegistryError(f"line {lineno}: {p.id} and {other.id} must be separate projects, but share "
+                                    + "; ".join(shared))
         place = p.compose or p.dest
         if place in dests:
             raise RegistryError(f"line {lineno}: {'compose' if p.compose else 'dest'} {place} already used by {dests[place]}")

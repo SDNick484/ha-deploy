@@ -133,19 +133,19 @@ def _one_line(s: str, limit: int = 200) -> str:
     return " ".join(str(s).split())[:limit] or "no detail"
 
 
-def _ignores(m: mf.Manifest | None, f: str) -> bool:
+def _ignores(p: Project, m: mf.Manifest | None, f: str) -> bool:
     """True when `f` is one of the manifest's ignore_paths or under one, and is not something the
-    deployer itself reads, runs, or installs."""
-    if m is None or f in (mf.MANIFEST_PATH, *m.build, *(m.migrate or ()), *m.init_scripts.values(),
+    deployer itself reads, runs, or installs for `p`."""
+    if m is None or f in (p.manifest, *m.build, *(m.migrate or ()), *m.init_scripts.values(),
                           *(job.script for job in m.cron)):
         return False
     return any(f == ip or f.startswith(ip + "/") for ip in m.ignore_paths)
 
 
-def _ignored(ms: tuple[mf.Manifest | None, ...], files: list[str]) -> bool:
+def _ignored(p: Project, ms: tuple[mf.Manifest | None, ...], files: list[str]) -> bool:
     """True when every manifest ignores every one of `files`. The poll passes the head's manifest
     and the running release's: a commit cannot widen what is ignored about the commits before it."""
-    return all(_ignores(m, f) for f in files for m in ms)
+    return all(_ignores(p, m, f) for f in files for m in ms)
 
 
 def _load_json(path: str) -> dict:
@@ -247,8 +247,8 @@ class Checkout:
         jobs.git(p, "fetch", "--prune", "origin", f"+refs/heads/{p.branch}:refs/remotes/origin/{p.branch}")
 
     def manifest(self, p: Project, sha: str) -> str | None:
-        """deploy/app.toml as committed at `sha`, or None when the commit has none."""
-        proc = subprocess.Popen(["git", "-C", p.src, "show", f"{sha}:{mf.MANIFEST_PATH}"],
+        """The project's manifest as committed at `sha`, or None when the commit has none."""
+        proc = subprocess.Popen(["git", "-C", p.src, "show", f"{sha}:{p.manifest}"],
                                 env=jobs.git_env(p), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         assert proc.stdout is not None
         data = proc.stdout.read(mf.MAX_BYTES + 1)
@@ -599,7 +599,7 @@ class _Run:
 
         try:
             ms = (m, self.manifest(p, running)[0])
-            nothing = _ignored(ms, self.checkout.changed(p, running, head))
+            nothing = _ignored(p, ms, self.checkout.changed(p, running, head))
             older = not nothing and self.checkout.contains(p, running, head)
             sha = head if nothing or older else self.walk(p, st, ms, head)
         except Exception as e:  # noqa: BLE001 - not remembered, so the next run looks again
@@ -638,7 +638,7 @@ class _Run:
         for sha in commits[:WALK_LIMIT]:
             # Up to here only ignored paths changed, so a bad commit carries the candidate's code:
             # deploying the candidate would retry what failed, or undo a rollback made by hand.
-            if sha in st["bad"] or not _ignored(ms, self.checkout.changed(p, f"{sha}^1", sha)):
+            if sha in st["bad"] or not _ignored(p, ms, self.checkout.changed(p, f"{sha}^1", sha)):
                 break
         else:
             log.warning("%s: no candidate in the newest %d commits up to %s; judging the head", p.id,
@@ -904,13 +904,13 @@ class _Run:
         it is valid and inside the registry pins)."""
         text = self.checkout.manifest(p, sha)
         if text is None:
-            return None, f"{mf.MANIFEST_PATH} does not exist at {sha[:7]}"
+            return None, f"{p.manifest} does not exist at {sha[:7]}"
         try:
             m = mf.parse(text)
         except mf.ManifestError as e:
-            return None, f"{mf.MANIFEST_PATH} at {sha[:7]} is not valid: {e}"
+            return None, f"{p.manifest} at {sha[:7]} is not valid: {e}"
         if issues := mf.check_pins(m, p):
-            return m, f"{mf.MANIFEST_PATH} at {sha[:7]} is outside the registry pins: {issues[0]}"
+            return m, f"{p.manifest} at {sha[:7]} is outside the registry pins: {issues[0]}"
         return m, None
 
     def bad_manifest(self, p: Project, st: dict, problem: str, since: str) -> None:

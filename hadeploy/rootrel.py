@@ -686,10 +686,10 @@ def build(pid: str) -> int:
             src_fd = _open_dir(src)
             try:
                 try:
-                    text, _ = _read_file(src_fd, mf.MANIFEST_PATH, mf.MAX_BYTES)
+                    text, _ = _read_file(src_fd, p.manifest, mf.MAX_BYTES)
                 except FileNotFoundError:
-                    raise RelError(f"the commit has no {mf.MANIFEST_PATH}") from None
-                m = _parse_checked(text, p, mf.MANIFEST_PATH)
+                    raise RelError(f"the commit has no {p.manifest}") from None
+                m = _parse_checked(text, p, p.manifest)
 
                 for d in (out, home):
                     os.mkdir(d, 0o700)

@@ -1477,3 +1477,120 @@ def test_a_later_deploy_saves_no_init_script(built):
     (built.initd / "sample").write_text("#!/sbin/openrc-run\n# the release before\n")
     rootrel.apply_system("sample")
     assert not (built.backups / "sample" / "init.d").exists()
+
+
+# ---------------------------------------------------------------- two projects from one repository
+
+MCP_MANIFEST = (MANIFEST.replace("sample", "sample-mcp").replace("deploy/", "deploy/mcp/"))
+MCP_FILES = {"deploy/mcp/app.toml": (MCP_MANIFEST.encode(), 0o644),
+             **{f"deploy/mcp/{n}": (b"#!/bin/sh\n# the sidecar's\n", 0o755)
+                for n in ("build.sh", "sample-mcp.initd", "backup.sh")}}
+
+
+@pytest.fixture
+def pair(world):
+    """`sample`, and `sample-mcp` from the same repository and commit."""
+    line = (REL.replace("sample", "sample-mcp").replace("apps/app", "apps/app-mcp").replace(":8900", ":8901")
+            + " manifest=deploy/mcp/app.toml")
+    world.projects = registry.parse(f"{REL}\n{line}")
+    art = world.state / "artifacts" / "sample-mcp"
+    art.mkdir()
+    world.mcp_dest, world.mcp_data = world.root / "opt/sample-mcp", world.root / "var/lib/sample-mcp"
+    world.mcp_request = lambda sha=SHA, **kw: (art / "request.json").write_text(
+        json.dumps({"id": "sample-mcp", "sha": sha, **kw}))
+    world.source(extra=MCP_FILES)
+    world.mcp_request()
+    return world
+
+
+def _tree(*roots):
+    return {str(f): (os.lstat(f).st_mtime_ns, os.readlink(f) if f.is_symlink() else f.is_file() and f.read_bytes())
+            for root in roots for f in sorted(root.rglob("*"))}
+
+
+def test_each_project_is_built_from_the_manifest_its_line_names(pair):
+    assert rootrel.build("sample") == rootrel.build("sample-mcp") == 0
+    assert pair.exports == [("sample", SHA), ("sample-mcp", SHA)]
+    assert (pair.release / ".ha-deploy/app.toml").read_text() == MANIFEST
+    rel = pair.mcp_dest / "releases" / SHA
+    assert (rel / ".ha-deploy/app.toml").read_text() == MCP_MANIFEST
+    assert (rel / "deploy/mcp/sample-mcp.initd").exists() and not (rel / "deploy/sample.initd").exists()
+    builds = [(argv[1], argv[2:], kw["env"]["HADEPLOY_OUT"]) for argv, kw in pair.runs if argv[0] == SU_EXEC]
+    assert builds == [("deploy-build-sample", ["sh", "deploy/build.sh"], f"{pair.build_dir}/sample/out"),
+                      ("deploy-build-sample-mcp", ["sh", "deploy/mcp/build.sh"], f"{pair.build_dir}/sample-mcp/out")]
+
+
+def test_a_commit_without_the_named_manifest_is_refused_by_its_path(pair):
+    pair.source()
+    with pytest.raises(rootrel.RelError, match="the commit has no deploy/mcp/app.toml"):
+        rootrel.build("sample-mcp")
+    assert rootrel.build("sample") == 0
+
+
+def test_a_sidecar_cannot_use_the_manifest_of_the_app(pair):
+    pair.source(extra={**MCP_FILES, "deploy/mcp/app.toml": (MANIFEST.encode(), 0o644)})
+    with pytest.raises(rootrel.RelError, match="deploy/mcp/app.toml is outside the registry pins for sample-mcp"):
+        rootrel.build("sample-mcp")
+    assert not _commands(pair, "su-exec")
+
+
+def test_the_verbs_of_one_project_leave_the_other_alone(pair):
+    for verb in (rootrel.build, rootrel.apply_system, rootrel.activate):
+        assert verb("sample") == 0
+    (pair.data / "notes.txt").write_text("the app's")
+    assert rootrel.snapshot("sample") == 0
+    places = (pair.dest, pair.data, pair.backups / "sample", pair.state / "artifacts" / "sample")
+    before = _tree(*places)
+    system = {f: f.read_bytes() for f in (pair.initd / "sample", pair.periodic / "daily" / "sample-backup")}
+
+    for verb in (rootrel.build, rootrel.apply_system, rootrel.activate):
+        assert verb("sample-mcp") == 0
+    (pair.mcp_data / "notes.txt").write_text("before")
+    assert rootrel.snapshot("sample-mcp") == 0
+    name, = os.listdir(pair.backups / "sample-mcp")
+    (pair.mcp_data / "notes.txt").write_text("after")
+    for sha in (SHA2, SHA3, SHA2):                       # activate prunes its own releases
+        pair.mcp_request(sha)
+        assert rootrel.build("sample-mcp") == rootrel.activate("sample-mcp") == 0
+    pair.mcp_request(SHA2, snapshot=name)
+    pair.runs.clear()
+    assert rootrel.restore("sample-mcp") == rootrel.migrate("sample-mcp") == 0
+    assert (pair.mcp_data / "notes.txt").read_text() == "before"
+    assert [argv[1:] for argv in _commands(pair, "rc-service")] == [["sample-mcp", "stop"]]
+    assert _tree(*places) == before and {f: f.read_bytes() for f in system} == system
+    assert sorted(os.listdir(pair.periodic / "daily")) == ["sample-backup", "sample-mcp-backup"]
+
+
+def test_a_destination_or_data_directory_that_links_to_the_other_project_is_refused(pair):
+    for verb in (rootrel.build, rootrel.apply_system, rootrel.activate):
+        assert verb("sample") == 0
+    (pair.data / "notes.txt").write_text("the app's")
+    before = _tree(pair.dest, pair.data)
+    pair.mcp_dest.symlink_to("sample")
+    for verb in (rootrel.build, rootrel.activate):
+        with pytest.raises(rootrel.RelError, match="sample-mcp is not a directory"):
+            verb("sample-mcp")
+    pair.mcp_dest.unlink()
+    pair.mcp_data.symlink_to("sample")
+    assert rootrel.build("sample-mcp") == rootrel.apply_system("sample-mcp") == 0
+    with pytest.raises(OSError):
+        rootrel.snapshot("sample-mcp")
+    assert os.listdir(pair.backups / "sample-mcp") == []
+    (pair.backups / "sample-mcp" / "20261203-100000-0123456" / "0").mkdir(parents=True)
+    pair.mcp_request(snapshot="20261203-100000-0123456")
+    with pytest.raises(OSError):
+        rootrel.restore("sample-mcp")
+    assert _tree(pair.dest, pair.data) == before
+
+
+@pytest.mark.parametrize("name, target", [("deploy/mcp", "/etc"), ("deploy/mcp/app.toml", "/etc/passwd"),
+                                          ("deploy/mcp", "."), ("deploy/mcp/app.toml", "../app.toml")])
+def test_a_named_manifest_behind_a_link_is_refused(pair, name, target):
+    pair.source()
+    with tarfile.open(pair.github, "a") as t:
+        ti = tarfile.TarInfo(name)
+        ti.type, ti.linkname = tarfile.SYMTYPE, target
+        t.addfile(ti)
+    with pytest.raises((rootrel.RelError, OSError, tarfile.TarError)):
+        rootrel.build("sample-mcp")
+    assert not _commands(pair, "su-exec") and not (pair.mcp_dest / "releases" / SHA).exists()

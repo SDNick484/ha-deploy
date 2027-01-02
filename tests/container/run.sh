@@ -32,8 +32,8 @@ fail() { printf '\nFAIL: %s\n' "$*" >&2; dump; exit 1; }
 ok() { printf 'ok: %s\n' "$*"; }
 as_deploy() { su -s /bin/sh deploy -c "cd / && $*"; }
 git_deploy() { as_deploy "git -c user.name=Rehearsal -c user.email=rehearsal@example.com $*"; }
-health_commit() {
-	wget -q -T 5 -O - "$HEALTH" 2>/dev/null |
+health_commit() {	# [<url>], the app's without one
+	wget -q -T 5 -O - "${1:-$HEALTH}" 2>/dev/null |
 		python3 -c 'import json, sys; print(json.load(sys.stdin).get("commit", ""))' 2>/dev/null || true
 }
 state() { python3 -c 'import json, sys; print(eval(sys.argv[2], {"s": json.load(open(sys.argv[1]))}))' "$STATE" "$1"; }
@@ -212,6 +212,72 @@ as_deploy "rm -f $ART/source.tar"
 git_deploy "-C $CHECKOUT reset -q --hard origin/main"
 [ "$(health_commit)" = "$B" ] || fail "the refused builds changed what runs"
 ok "a commit that is not on the pinned branch is refused, whatever deploy hands over"
+
+step "5c. a sidecar from the same repository: a project of its own, deployed and rolled back without the app"
+REGISTRY=/etc/ha-deploy/projects.conf
+MCPCHECKOUT=/srv/apps/app-mcp
+MCPHEALTH=http://127.0.0.1:8905/healthz
+MCPSTATE=/var/lib/ha-deploy-status/sample-mcp.json
+MCP="sample-mcp name=\"Sample MCP\" mode=release repo=example/app manifest=deploy/mcp/app.toml src=$MCPCHECKOUT dest=/opt/sample-mcp service=sample-mcp user=sample-mcp health=$MCPHEALTH"
+mcp_state() { python3 -c 'import json, sys; print(eval(sys.argv[2], {"s": json.load(open(sys.argv[1]))}))' "$MCPSTATE" "$1"; }
+app_facts() {	# everything of the app that a job of its sidecar must leave alone
+	cat /run/sample.pid "$STATE"; readlink /opt/sample/current
+	find /opt/sample /var/lib/sample /var/backups/ha-deploy/sample /var/lib/ha-deploy/sample /var/lib/ha-deploy/artifacts/sample \
+		-type f -exec md5sum {} + | sort
+}
+cp "$REGISTRY" /tmp/projects.conf
+rules=$(md5sum </etc/doas.d/ha-deploy.conf)
+for bad in "user=sample-mcp user=sample" "service=sample-mcp service=sample" "src=$MCPCHECKOUT src=$CHECKOUT/" \
+	"dest=/opt/sample-mcp dest=/opt/sample" "user=sample-mcp data=/var/lib/sample/mcp@user=sample-mcp"; do
+	{ cat /tmp/projects.conf; echo "$MCP" | sed "s|${bad%% *}|${bad#* }|" | tr @ ' '; } >"$REGISTRY"
+	if /opt/ha-deploy/bin/ha-deploy-root sync-doas >/tmp/shared.out 2>&1; then fail "the helper took a sidecar with $bad"; fi
+	grep -q "sample-mcp and sample must be separate projects" /tmp/shared.out || { cat /tmp/shared.out; fail "refused for another reason: $bad"; }
+done
+[ "$(md5sum </etc/doas.d/ha-deploy.conf)" = "$rules" ] || fail "a refused registry changed the doas rules"
+{ cat /tmp/projects.conf; echo "$MCP"; } >"$REGISTRY"
+/opt/ha-deploy/bin/ha-deploy-root sync-doas >/dev/null
+ok "a sidecar that shares the app's user, service, checkout, destination, or data is refused"
+
+git_deploy "clone -q $ORIGIN $MCPCHECKOUT"
+as_deploy "ha-deploy manifest-check --project sample-mcp" | grep -q "^$MCPCHECKOUT/deploy/mcp/app.toml: manifest OK" ||
+	fail "manifest-check did not read the sidecar's manifest"
+before=$(app_facts)
+as_deploy "ha-deploy adopt sample-mcp --sha $B" >/tmp/mcp.out 2>&1 || { cat /tmp/mcp.out; fail "adopting the sidecar failed"; }
+[ "$(health_commit $MCPHEALTH)" = "$B" ] || fail "the sidecar reports '$(health_commit $MCPHEALTH)', expected B"
+[ "$(cat /opt/sample-mcp/current/built-by)" = deploy-build-sample-mcp ] || fail "the sidecar was built by $(cat /opt/sample-mcp/current/built-by)"
+[ "$(stat -c %U "/proc/$(cat /run/sample-mcp.pid)")" = sample-mcp ] || fail "the sidecar does not run as its own user"
+cmp -s /opt/sample-mcp/current/.ha-deploy/app.toml "$MCPCHECKOUT/deploy/mcp/app.toml" || fail "the release holds another manifest"
+if su-exec sample-mcp ls /var/lib/sample >/dev/null 2>&1; then fail "the sidecar can read the app's data"; fi
+[ "$(app_facts)" = "$before" ] || fail "adopting the sidecar changed the app"
+ok "adopted beside the app, with its own user, build user, release tree, and manifest"
+
+# C, the head, changed only app.py, which the sidecar ignores: nothing to deploy, and GitHub is not asked.
+as_deploy "ha-deploy poll" >/tmp/poll.out 2>/tmp/poll.err || { cat /tmp/poll.err; fail "poll exited non-zero"; }
+[ ! -s /tmp/poll.out ] || { cat /tmp/poll.out /tmp/poll.err; fail "poll printed events for the app's own commit"; }
+[ "$(mcp_state '(s["result"], s["running"])')" = "('current', '$B')" ] || fail "the sidecar after a commit to the app: $(mcp_state s)"
+ok "a commit that changes only the app leaves the sidecar where it is"
+
+as_deploy "sed -i 's/^import json/import json  # release D/' $WORK/mcp/server.py"
+git_deploy "-C $WORK commit -q -am D"
+D=$(as_deploy "git -C $WORK rev-parse HEAD")
+git_deploy "-C $WORK push -q $ORIGIN $D:refs/heads/main"
+before=$(app_facts)
+as_deploy "ha-deploy run sample-mcp deploy" >/tmp/mcp.out 2>&1 || { cat /tmp/mcp.out; fail "deploying the sidecar failed"; }
+[ "$(health_commit $MCPHEALTH)" = "$D" ] || fail "the sidecar reports '$(health_commit $MCPHEALTH)', expected D"
+[ "$(app_facts)" = "$before" ] || fail "deploying the sidecar changed the app"
+as_deploy "ha-deploy poll" >/tmp/poll.out 2>/tmp/poll.err || { cat /tmp/poll.err; fail "poll exited non-zero"; }
+[ ! -s /tmp/poll.out ] || { cat /tmp/poll.out /tmp/poll.err; fail "poll printed events for the sidecar's own commit"; }
+[ "$(health_commit)" = "$B" ] || fail "the sidecar's commit moved the app"
+ok "a commit that changes only the sidecar deploys the sidecar, and the app stays on B"
+
+before=$(app_facts)
+su-exec sample-mcp sh -c 'echo marker >>/var/lib/sample-mcp/starts'
+as_deploy "ha-deploy run sample-mcp rollback" >/tmp/mcp.out 2>&1 || { cat /tmp/mcp.out; fail "rolling the sidecar back failed"; }
+[ "$(health_commit $MCPHEALTH)" = "$B" ] || fail "the sidecar reports '$(health_commit $MCPHEALTH)' after the rollback, expected B"
+if grep -q marker /var/lib/sample-mcp/starts; then fail "the sidecar's data was not restored"; fi
+[ "$(mcp_state '(s["running"], s["bad"])')" = "('$B', ['$D'])" ] || fail "the sidecar after the rollback: $(mcp_state s)"
+[ "$(app_facts)" = "$before" ] || fail "rolling the sidecar back changed the app"
+ok "the sidecar went back to B with its data, and nothing of the app moved"
 
 step "6. install.sh: a fresh install has the generic identity, and an upgrade keeps an older one"
 ENVF=/etc/ha-deploy/ha-deploy.env
