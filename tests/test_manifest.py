@@ -283,3 +283,26 @@ def test_cli_manifest_check_reads_at_most_the_size_limit(tmp_path, capsys):
     big = _write(tmp_path, GOOD + "# " + "x" * manifest.MAX_BYTES + "\n", "big.toml")
     assert cli.main(["manifest-check", big]) == 1
     assert "larger" in capsys.readouterr().err
+
+
+MCP = ('sample-mcp name="Sample MCP" mode=release repo=example/app manifest=deploy/mcp/app.toml src={src} '
+       'dest=/opt/sample-mcp service=sample-mcp user=sample-mcp health=http://127.0.0.1:8901/healthz')
+
+
+def test_cli_manifest_check_without_a_path_reads_the_manifest_the_registry_names(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(registry, "SRC_PREFIXES", (str(tmp_path) + "/",))
+    conf, src = tmp_path / "projects.conf", tmp_path / "app-mcp"
+    conf.write_text(MCP.format(src=src) + "\nx name=X recipe=copy dest=/opt/x service=x files=a.py "
+                    f"src={tmp_path}/x\n", encoding="utf-8")
+    monkeypatch.setattr(cli, "REGISTRY", str(conf))
+    (src / "deploy" / "mcp").mkdir(parents=True)
+    _write(src / "deploy")                                             # the app's own, which must not be read
+    assert cli.main(["manifest-check", "--project", "sample-mcp"]) == 1
+    assert f"cannot read {src}/deploy/mcp/app.toml" in capsys.readouterr().err
+    _write(src / "deploy" / "mcp", GOOD.replace("sample", "sample-mcp"))
+    assert cli.main(["manifest-check", "--project", "sample-mcp"]) == 0
+    assert f"{src}/deploy/mcp/app.toml: manifest OK, inside the pins of sample-mcp" in capsys.readouterr().out
+    assert cli.main(["manifest-check", str(src / "deploy/app.toml"), "--project", "sample-mcp"]) == 1
+    assert "service_user 'sample' is not the registered user 'sample-mcp'" in capsys.readouterr().err
+    assert cli.main(["manifest-check", "--project", "x"]) == 1
+    assert cli.main(["manifest-check"]) == 2

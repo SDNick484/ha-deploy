@@ -62,7 +62,7 @@ Unknown keys are an error, and so is a wrong type. The file is at most 64 KiB.
 | `migrate` | no | The argv of a command run as the service user before restart, for apps that do not migrate at start. Same shape as `build`. Default none. |
 | `cron` | no | Array of tables `{name, period, script}`. `name` matches `^[a-z0-9][a-z0-9-]{0,39}$` and is unique in the manifest. `period` is one of `15min`, `hourly`, `daily`, `weekly`, `monthly`. `script` is a path in the repo, run from `/opt/<name>/current` as the service user. Installed as `/etc/periodic/<period>/<project id>-<name>`, so two apps can each have a `backup` job and neither can write the other's file. Cron files the deployer wrote for the project that leave the manifest are removed. A file named `<project id>-*` that something else installed (an app's own installer, a root-run backup) is left alone, unless the manifest claims that exact name. Default none. |
 | `health_timeout_s` | no | How long to wait for health after a restart, an integer from 5 to 600. Default 60. The health URL itself is in the registry, not here. |
-| `ignore_paths` | no | Repo paths whose changes alone do not need a deploy, for example `["docs", "README.md"]`. Commits that change only these are passed over when the poll picks the commit to judge and deploy, so they need no CI of their own: the newest commit that changes anything else is deployed once its own checks are green, or once a later commit that changes only these paths has passed the checks it lacks. A path counts only when both the head of the branch and the running release list it, so an entry you add takes effect once a release that has it runs. `deploy/app.toml`, the init and cron scripts it names, and files named in `build` or `migrate` always count as a change, whatever the list says. A path belongs here only when the running app does not need its new content from a release. Default none. |
+| `ignore_paths` | no | Repo paths whose changes alone do not need a deploy, for example `["docs", "README.md"]`. Commits that change only these are passed over when the poll picks the commit to judge and deploy, so they need no CI of their own: the newest commit that changes anything else is deployed once its own checks are green, or once a later commit that changes only these paths has passed the checks it lacks. A path counts only when both the head of the branch and the running release list it, so an entry you add takes effect once a release that has it runs. The project's own manifest (`deploy/app.toml`, or the path in the registry's `manifest=`), the init and cron scripts it names, and files named in its `build` or `migrate` always count as a change, whatever the list says. A path belongs here only when the running app does not need its new content from a release. Default none. |
 
 Repo paths (`init_scripts` values, `cron` scripts, `ignore_paths`) are relative, normalised, and
 stay inside the repo: no leading `/`, no `..`, no `//`, no trailing `/`.
@@ -83,6 +83,7 @@ sample name="Sample" mode=release repo=example/app src=/srv/apps/app dest=/opt/s
 |---|---|
 | `mode=release` | Opt in. The default, `mode=recipe`, keeps the older `copy`, `node`, and `wheel` recipes. |
 | `repo` | `owner/name` on GitHub. Root fetches it itself and builds only commits on `branch`. |
+| `manifest` | The manifest's path in the repo, by the same rules as the repo paths above. Default `deploy/app.toml`. For [a second project from the same repository](#two-projects-from-one-repository). |
 | `ssh_key` | A read-only deploy key under `/etc/ha-deploy/keys/`. Required for a private repository. |
 | `user` | The one service user the manifest may name. |
 | `service` | Comma separated service names the manifest may use. |
@@ -97,11 +98,80 @@ sample name="Sample" mode=release repo=example/app src=/srv/apps/app dest=/opt/s
 ```
 ha-deploy manifest-check deploy/app.toml
 ha-deploy manifest-check deploy/app.toml --project sample
+ha-deploy manifest-check --project sample
 ```
 
 The first form checks the file alone and needs no registry, so a repo's own CI can run it. The
-second also checks it against the pins of that project on the host. Exit status is 0 when the
+second also checks it against the pins of that project on the host. The third does the same with the
+file that the project's registry line names, in the project's checkout. Exit status is 0 when the
 manifest is valid and inside the pins, and 1 otherwise, with each problem on stderr.
+
+## Two projects from one repository
+
+A repository may ship a second service beside its app, such as an MCP sidecar, that runs as a user of its
+own because it holds a narrower credential. A manifest has one `service_user`, so the sidecar is a second
+project: the same `repo=`, and a manifest of its own that `manifest=` names.
+
+`deploy/app.toml`, the app:
+
+```toml
+schema = 1
+service_user = "sample"
+services = ["sample"]
+data_dirs = ["/var/lib/sample"]
+build = ["sh", "deploy/build.sh"]
+ignore_paths = ["mcp", "deploy/mcp"]
+
+[init_scripts]
+sample = "deploy/sample.initd"
+```
+
+`deploy/mcp/app.toml`, the sidecar:
+
+```toml
+schema = 1
+service_user = "sample-mcp"
+services = ["sample-mcp"]
+data_dirs = ["/var/lib/sample-mcp"]
+build = ["sh", "deploy/mcp/build.sh"]
+ignore_paths = ["app.py", "templates", "static", "deploy"]
+
+[init_scripts]
+sample-mcp = "deploy/mcp/sample-mcp.initd"
+```
+
+The registry, one line each:
+
+```
+sample     name="Sample"     mode=release repo=example/app src=/srv/apps/app dest=/opt/sample service=sample user=sample health=http://127.0.0.1:8900/healthz
+sample-mcp name="Sample MCP" mode=release repo=example/app manifest=deploy/mcp/app.toml src=/srv/apps/app-mcp dest=/opt/sample-mcp service=sample-mcp user=sample-mcp health=http://127.0.0.1:8905/healthz
+```
+
+- **Nothing else is shared.** The registry is refused, by the root helper too, when two projects of one
+  repository have the same `dest`, `src`, `user`, or `health`, a `service` or a `data` directory in common, or
+  a `src` or `data` directory inside the other's. Services that differ only after the first dot, such as
+  `sample` and `sample.mcp`, count as the same, because OpenRC reads `/etc/conf.d/sample` for both. A line
+  whose `manifest=` is not the default is held to this against every project in the registry, whatever its
+  repository or mode. `ssh_key` may be the same, because GitHub takes a deploy key for one repository only.
+- **Each is deployed by itself.** It has its own checkout, root's own copy of the repository, build user,
+  releases, snapshots, state, bad list, and hold. `ignore_paths` is per manifest, so list in each what only the
+  other one uses: a commit that changes only the app then does not deploy the sidecar, and the reverse. A
+  manifest, and the scripts it names, always count for the project they belong to, and only for it, so the
+  sidecar above may ignore all of `deploy`. A file there that the sidecar's build uses but its manifest does not
+  name would be ignored too: then list the app's files one by one. A commit that changes both deploys both, one
+  after the other, and one can fail and go back while the other stays. They must work with each other's
+  previous release.
+- **The sidecar's `/healthz` reports its own commit**, from the `COMMIT` of its own release
+  (`/opt/sample-mcp/current/COMMIT`), on its own port. It never passes on the app's answer or reads the app's
+  `COMMIT`: the two releases are often at different commits, and a borrowed answer would call a broken
+  sidecar healthy, or a good one broken.
+- **The sidecar must not import or execute code from the app's release**, nor use its venv. A deploy of the
+  app would change the sidecar's code without its dependencies, its health check, or its rollback. What both
+  need goes into both builds from the repo. To reach the app's data, it asks the app over its API.
+- **The id decides who owns a cron file.** With the ids `sample` and `sample-mcp`, the file `sample-mcp-backup`
+  belongs to `sample-mcp`. If the app has a job named `mcp-backup`, give the sidecar an id that does not start
+  that way, or every deploy and rollback of the app fails at `apply_system`.
+- A changed `manifest=` counts from the next commit that is built. A release that exists is not built again.
 
 ## The build
 

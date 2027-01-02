@@ -178,7 +178,7 @@ Release mode adds six verbs. `deploy` names the commit in `artifacts/<id>/reques
 
 | verb | what it does |
 |---|---|
-| `build` | Refuses to start with less than 1 GiB free on the filesystem of the releases or of the build scratch directory. Fetches the registry's `repo=` and `branch=` from GitHub as `deploy-fetch`, refuses a SHA that is not on that branch, unpacks it read-only, checks `deploy/app.toml` against the registry's pins before running anything, then runs the manifest's `build` as the project's own build user, `deploy-build-<id>` (created when missing; an id over 19 characters is hashed in the name), with only `PATH`, `HOME`, `HADEPLOY_OUT`, and `HADEPLOY_SHA` set, for at most 15 minutes at lowered CPU priority and idle I/O priority, then kills every process still running as that user and removes a crontab it left. The output is copied, never moved, into a new root-owned `releases/<sha>`: links that leave the tree, anything that is not a file, directory, or link, files the build user did not write, and more than 2 GiB are refused, and setuid bits are dropped. Prints `exists` when that release is already built. |
+| `build` | Refuses to start with less than 1 GiB free on the filesystem of the releases or of the build scratch directory. Fetches the registry's `repo=` and `branch=` from GitHub as `deploy-fetch`, refuses a SHA that is not on that branch, unpacks it read-only, checks the manifest (`deploy/app.toml`, or the path in `manifest=`) against the registry's pins before running anything, then runs the manifest's `build` as the project's own build user, `deploy-build-<id>` (created when missing; an id over 19 characters is hashed in the name), with only `PATH`, `HOME`, `HADEPLOY_OUT`, and `HADEPLOY_SHA` set, for at most 15 minutes at lowered CPU priority and idle I/O priority, then kills every process still running as that user and removes a crontab it left. The output is copied, never moved, into a new root-owned `releases/<sha>`: links that leave the tree, anything that is not a file, directory, or link, files the build user did not write, and more than 2 GiB are refused, and setuid bits are dropped. Prints `exists` when that release is already built. |
 | `apply-system` | From the requested release's manifest: creates the service user and group when missing, adds missing apk packages (never removes one), installs init scripts as `/etc/init.d/<service>`, writes `/etc/periodic/<period>/<id>-<name>` cron files that run the script from `current` as the service user, removes cron files it wrote for this project that left the manifest (never a file someone else installed, whatever its name), and creates missing data and log directories (never re-owning one). Prints `{"changed": [...]}`. Never runs `rc-update`. |
 | `snapshot` | Refuses to start unless the backup filesystem has the newest snapshot's size plus 128 MiB free (256 MiB when there is none). Copies each data directory of the running release to `/var/backups/ha-deploy/<id>/<name>/<n>/`, stopping when less than 64 MiB would be left free, and keeping 5, the first of each of the last 7 days, and the one the request names, if any. SQLite files go through the online backup API, run as the service user, so a link planted under a database name reaches nothing the app cannot already read. Other files keep owner and mode; links, sockets, FIFOs, and devices are never followed or copied. Prints the name, `<YYYYmmdd>-<HHMMSS>-<sha7>`. |
 | `restore` | Stops the project's services, then makes each data directory match the requested snapshot (except `snapshot_exclude`) through directory descriptors, writing each file under a fresh name and renaming it into place, so it never writes through a link. Leaves the services stopped. |
@@ -216,7 +216,7 @@ compose file, so an image cannot grant itself more than the file does.
 ## Release mode: deploy, rollback, and adopt
 
 A release-mode project (`mode=release` in the registry; see `docs/contract.md`) is deployed from
-`deploy/app.toml` in its repo instead of a recipe. `ha-deploy run <id> deploy` deploys the head of
+`deploy/app.toml` in its repo, or the manifest that `manifest=` names, instead of a recipe. `ha-deploy run <id> deploy` deploys the head of
 `origin/<branch>`, whatever its CI, the bad list, or a hold says. The Home Assistant deploy button takes
 what the poll would deploy now (see [the poll](#release-mode-continuous-deploys-poll)), without waiting
 for the next run: it is refused while the project is held, or while that commit is marked bad, not
@@ -304,7 +304,7 @@ For each adopted release-mode project one run asks the remote for the branch hea
 |---|---|
 | head is what is running | nothing, with no fetch and no GitHub call |
 | head is on the state file's `bad` list | nothing; a failed SHA is never retried by the poll |
-| `deploy/app.toml` at the head is missing or invalid (or, in a project with `ignore_paths`, outside the registry pins) | `waiting` is `needs_registry_edit` and a `stuck` event, without waiting for CI; nothing is built |
+| the project's manifest at the head is missing or invalid (or, in a project with `ignore_paths`, outside the registry pins) | `waiting` is `needs_registry_edit` and a `stuck` event, without waiting for CI; nothing is built |
 | every changed file is under the manifest's `ignore_paths` | `running` is kept, `result` becomes `current`, nothing deploys, with no GitHub call |
 
 Otherwise the run picks the **candidate**, the one commit it judges and may deploy, and then:
@@ -319,7 +319,7 @@ Otherwise the run picks the **candidate**, the one commit it judges and may depl
 | GitHub did not answer usefully (403, 429, 5xx, timeout, bad body) | treated as "wait", never as green or failed; `waiting` is `github_unreachable` from the second run in a row, and a `stuck` event after 1 hour of it |
 | GitHub rejects `GITHUB_TOKEN` (401) | `waiting` is `token_rejected` and a `stuck` event; nothing deploys until the token is replaced or removed |
 | the merged pull request carries the `hold-deploy` label | a hold is set (by `label`, naming the PR) and nothing deploys |
-| `deploy/app.toml` at the candidate is outside the registry pins | `waiting` is `needs_registry_edit` and a `stuck` event; nothing is built |
+| the project's manifest at the candidate is outside the registry pins | `waiting` is `needs_registry_edit` and a `stuck` event; nothing is built |
 | otherwise | `release.deploy` of the candidate, then an event for what came back |
 
 The candidate is the newest commit that changes something outside `ignore_paths`, looking only at
@@ -353,6 +353,9 @@ only while the candidate is not green). One of them has to be green itself, and 
 `success`, every check that failed, was cancelled, has not finished, or is absent although `checks=`
 names it. The candidate is still what is deployed. A candidate with no check runs at all needs a
 `checks=` in the registry for this: without it, nothing says which checks matter.
+
+Two projects from one repository are judged one by one, each by its own manifest, `checks=`, bad list, and hold,
+and each asks GitHub for itself. A pull request with the `hold-deploy` label holds each project it changes.
 
 A run holds the global build lock without waiting, so a run that starts while another (or a
 button deploy) is going exits quietly. The lock file carries the pid and start time of a poll
@@ -731,6 +734,19 @@ world-readable on purpose and carries no tokens or paths. The id `self` is reser
    top-level file in the checkout that `files=` misses. Add it to `files=` (or `noship=`),
    reload again, and the warning goes away.
 
+A second service from the same repository, such as an app's MCP sidecar, is a project of its own in release mode,
+with its own line beside the app's:
+
+```
+sample     name="Sample"     mode=release repo=example/app src=/srv/apps/app dest=/opt/sample service=sample user=sample health=http://127.0.0.1:8900/healthz
+sample-mcp name="Sample MCP" mode=release repo=example/app manifest=deploy/mcp/app.toml src=/srv/apps/app-mcp dest=/opt/sample-mcp service=sample-mcp user=sample-mcp health=http://127.0.0.1:8905/healthz
+```
+
+The two lines may share `repo=`, `branch=`, `checks=`, and `ssh_key=`, and nothing else. Clone the repository a second
+time for it, check its manifest with `ha-deploy manifest-check --project sample-mcp`, and adopt it like any other app
+(see [Adopting an installed app](#adopting-an-installed-app-attended)). What the sidecar has to provide is in
+`docs/contract.md`, section "Two projects from one repository".
+
 The ids `heartbeat`, `registry`, and `self` are reserved: their state files would clash with the status
 directory's own files.
 
@@ -774,6 +790,7 @@ ha-deploy run <id> upgrade | rollback  # compose mode: install newer images, or 
 ha-deploy status <id>                  # run <id> status; for a compose project, its containers and images as they are now
 ha-deploy baseline <id> [--sha SHA]
 ha-deploy adopt <id> [--sha SHA]       # release mode, once per app (see above)
+ha-deploy manifest-check [PATH] [--project ID]   # is a manifest valid, and inside the project's pins? without PATH, the one its registry line names
 ha-deploy hold <id> [--reason TEXT]    # release mode: stop automatic deploys of one app; compose mode: stop upgrades
 ha-deploy release <id>                 # ... and lift that
 ha-deploy reset <id> [--yes]           # release mode: clear running, target, and waiting so adopt is accepted
@@ -798,7 +815,8 @@ shellcheck -s sh --exclude=SC2034 openrc/ha-deploy.initd   # openrc-run sets the
 `docker run --rm -v "$PWD":/src:ro alpine:3.24 sh /src/tests/container/run.sh` is the release-mode
 rehearsal (the CI check `container`): it runs `install.sh` in a throwaway Alpine container, adopts
 a sample app, deploys a good commit, then deploys one that exits at start and checks that it was
-rolled back with its data restored. It also upgrades a compose project, and rolls it back from an image that is
+rolled back with its data restored. It adopts, deploys, and rolls back the app's sidecar, a second project from the
+same repository, and checks that nothing of the app moves. It also upgrades a compose project, and rolls it back from an image that is
 not healthy, with the real `docker compose` reading the files and `tests/container/engine.py` in place of a container
 engine, which cannot run there. It prints `ALL OK` last. OpenRC is not PID 1 there, so
 `tests/container/rc-service` stands in for `/sbin/rc-service`, inside that container only.

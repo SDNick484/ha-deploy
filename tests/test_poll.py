@@ -1565,3 +1565,82 @@ def test_a_full_disk_in_one_project_does_not_stop_the_others(world, monkeypatch)
     monkeypatch.setattr(poll, "_save_json", full)
     events = world.run()
     assert [(e.kind, e.project) for e in events] == [("stuck", "sample"), ("deployed", "other")]
+
+
+# ---------------------------------------------------------------- two projects from one repository
+
+@pytest.fixture
+def pair(world, app, repo):
+    """The app of `app` and its sidecar, each with its own checkout, both running the newest commit."""
+    clone = world.tmp / "clone-mcp"
+    subprocess.run(["git", "clone", "-q", str(repo.origin), str(clone)], check=True)
+    line = LINE.format(id="sample-mcp").replace("repo=example/sample-mcp", "repo=example/sample") \
+        + " manifest=deploy/mcp/app.toml"
+    both = registry.parse(LINE.format(id="sample") + "\n" + line.replace(":8900/", ":8901/"))
+    world.mcp = dataclasses.replace(both["sample-mcp"], src=str(clone))
+    world.projects = {"sample": world.p, "sample-mcp": world.mcp}
+    (repo.work / "deploy" / "mcp").mkdir()
+    app.commit("app manifest", "deploy/app.toml", text=manifest(extra='ignore_paths = ["mcp", "deploy"]'))
+    base = app.commit("mcp manifest", "deploy/mcp/app.toml",
+                      text=manifest("sample-mcp", extra='ignore_paths = ["app.py", "deploy"]')
+                      .replace("deploy/build.sh", "deploy/mcp/build.sh"))
+    for p in world.projects.values():
+        poll.Checkout().fetch(p)
+        status.write(p, running=base, result="deployed")
+    return types.SimpleNamespace(base=base, running=lambda: tuple(
+        world.status(p)["running"] for p in world.projects.values()))
+
+
+@pytest.mark.parametrize("path, moved", [
+    ("app.py", "sample"), ("mcp/server.py", "sample-mcp"),
+    # Both manifests ignore all of deploy/. What a project itself is deployed from counts all the same, and
+    # only for that project.
+    ("deploy/app.toml", "sample"), ("deploy/build.sh", "sample"), ("deploy/sample.initd", "sample"),
+    ("deploy/mcp/app.toml", "sample-mcp"), ("deploy/mcp/build.sh", "sample-mcp"),
+    ("deploy/sample-mcp.initd", "sample-mcp"),
+])
+def test_a_commit_for_one_of_two_projects_deploys_exactly_that_one(world, app, pair, path, moved):
+    text = (world.tmp / "work" / path).read_text() + "# changed\n" if path.endswith("app.toml") else None
+    new = app.commit("change", path, text=text)
+    world.ci(new, "green")
+    assert [(e.kind, e.project) for e in app.run()] == [("deployed", moved)]
+    assert world.deploys == [(moved, new)]
+    other = world.mcp if moved == "sample" else world.p
+    assert (world.status(other)["running"], world.status(other)["result"]) == (pair.base, "current")
+    assert app.run() == [] and world.deploys == [(moved, new)]
+
+
+def test_a_commit_for_both_deploys_both_and_a_failure_or_hold_stays_with_its_project(world, app, pair):
+    new = app.commit("both", "app.py", "mcp/server.py")
+    world.ci(new, "green")
+    holds.set(world.p, "busy", "cli")
+    world.outcomes[new] = Outcome.ROLLED_BACK
+    assert [(e.kind, e.project) for e in app.run()] == [("held", "sample"), ("rolled_back", "sample-mcp")]
+    assert world.status(world.mcp)["bad"] == [new] and world.status()["bad"] == []
+    assert holds.get(world.mcp) is None and world.status(world.mcp)["hold"] is None
+    holds.clear(world.p)
+    del world.outcomes[new]
+    assert [(e.kind, e.project) for e in app.run()] == [("deployed", "sample")]
+    assert pair.running() == (new, pair.base)
+
+
+def test_a_missing_sidecar_manifest_is_named_and_stops_only_the_sidecar(world, app, pair):
+    app.git("rm", "-q", "deploy/mcp/app.toml")
+    new = app.commit("gone", "app.py")
+    world.ci(new, "green")
+    events = app.run()
+    assert [(e.kind, e.project) for e in events] == [("deployed", "sample"), ("stuck", "sample-mcp")]
+    assert events[1].fields["detail"].startswith("deploy/mcp/app.toml does not exist at")
+
+
+def test_nothing_on_disk_is_keyed_by_the_repository(world, pair):
+    a, b = world.p, world.mcp
+    assert a.repo == b.repo
+    for path in (jobs.project_dir, jobs.artifact_dir, status._path, holds._path, lambda p: jobs.StateStore(p).path):
+        assert path(a) != path(b) and os.path.basename(path(a)).replace("sample", "sample-mcp") in path(b)
+    lock = jobs.FileLock(os.path.join(jobs.project_dir(a), "lock"))
+    assert lock.acquire()
+    try:
+        assert cli.cmd_reset(a, True) == 3 and cli.cmd_reset(b, True) == 0
+    finally:
+        lock.release()

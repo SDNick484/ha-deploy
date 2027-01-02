@@ -1,0 +1,11 @@
+schema = 1
+service_user = "sample-mcp"
+services = ["sample-mcp"]
+apk_packages = ["python3"]
+data_dirs = ["/var/lib/sample-mcp"]
+build = ["sh", "deploy/mcp/build.sh"]
+health_timeout_s = 10
+ignore_paths = ["app.py", "deploy"]
+
+[init_scripts]
+sample-mcp = "deploy/mcp/sample-mcp.initd"
